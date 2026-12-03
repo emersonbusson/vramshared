@@ -19,12 +19,13 @@ CHANGELOG=""
 PREV_TAG=""
 GENERATED_NOTES_FILE=""
 GIT_DIR_ARG=""
+TARGET_COMMIT=""
 
 usage() {
   cat >&2 <<'EOF'
 Usage: render-release-notes.sh --tag <vX.Y.Z> --repo <owner/repo> --out <file>
   [--changelog <path>] [--previous-tag <vA.B.C>]
-  [--generated-notes-file <path>] [--git-dir <repo-root>]
+  [--generated-notes-file <path>] [--git-dir <repo-root>] [--target-commit <sha>]
 EOF
   exit 64
 }
@@ -53,6 +54,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --generated-notes-file)
       GENERATED_NOTES_FILE="${2:-}"
+      shift 2
+      ;;
+    --target-commit)
+      TARGET_COMMIT="${2:-}"
       shift 2
       ;;
     --git-dir)
@@ -84,6 +89,11 @@ if [[ -n "$PREV_TAG" && ! "$PREV_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
+if [[ -n "$TARGET_COMMIT" && ! "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+  printf 'refused: invalid target commit\n' >&2
+  exit 2
+fi
+
 if [[ -z "$PREV_TAG" && -n "$GIT_DIR_ARG" ]]; then
   PREV_TAG=$(git -C "$GIT_DIR_ARG" tag --list 'v*' --sort=-v:refname | awk -v cur="$TAG" '$0 != cur { print; exit }')
 fi
@@ -96,14 +106,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-PYTHONDONTWRITEBYTECODE=1 python3 - "$TAG" "$REPO" "$OUT" "$CHANGELOG" "$PREV_TAG" "$GENERATED_NOTES_FILE" <<'PY'
+PYTHONDONTWRITEBYTECODE=1 python3 - "$TAG" "$REPO" "$OUT" "$CHANGELOG" "$PREV_TAG" "$GENERATED_NOTES_FILE" "$TARGET_COMMIT" <<'PY'
 import json
 import os
 import re
 import subprocess
 import sys
 
-tag, repo, out_path, changelog_path, prev_tag, gen_file = sys.argv[1:7]
+tag, repo, out_path, changelog_path, prev_tag, gen_file, target_commit = sys.argv[1:8]
 version = tag[1:]
 
 def extract_changelog_section(path: str, ver: str) -> str:
@@ -153,11 +163,35 @@ def load_generated_notes() -> str:
     ]
     if prev_tag:
         cmd.extend(["-f", f"previous_tag_name={prev_tag}"])
+    if target_commit:
+        cmd.extend(["-f", f"target_commitish={target_commit}"])
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(res.stdout)
     return str(data.get("body", "")).strip()
 
-def format_fallback_body(raw_body: str, fallback_prev: str) -> tuple[str, str]:
+def generated_changes(raw_body: str) -> list[tuple[str, str, str, str]]:
+    bullet_re = re.compile(r"^[*-]\s+(.+)$")
+    pr_re = re.compile(
+        r"(?:\s+by\s+@([A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?))?\s+in\s+"
+        r"(https://github\.com/[^/\s]+/[^/\s]+/pull/([0-9]+))\s*$"
+    )
+    changes = []
+    for line in raw_body.splitlines():
+        if line.strip().casefold() == "## new contributors":
+            break
+        bullet = bullet_re.fullmatch(line.strip())
+        if not bullet:
+            continue
+        item = bullet[1]
+        pr = pr_re.search(item)
+        if pr:
+            changes.append((item[:pr.start()].rstrip(), pr[1] or "", pr[2], pr[3]))
+        else:
+            changes.append((item, "", "", ""))
+    return changes
+
+
+def format_fallback_body(raw_body: str, fallback_prev: str, changes: list[tuple[str, str]]) -> tuple[str, str]:
     compare_prev = fallback_prev
     compare_match = re.search(
         r"https://github\.com/[^/\s]+/[^/\s]+/compare/(v[0-9]+\.[0-9]+\.[0-9]+)\.\.\.",
@@ -172,27 +206,9 @@ def format_fallback_body(raw_body: str, fallback_prev: str) -> tuple[str, str]:
     other = []
     release_chores = []
 
-    bullet_re = re.compile(r"^\*\s+(.*)$")
-    pr_tail_re = re.compile(
-        r"\s+by\s+@[^\s]+\s+in\s+(https://github\.com/[^/\s]+/[^/\s]+/pull/([0-9]+))\s*$"
-    )
-    pr_only_re = re.compile(
-        r"\s+in\s+(https://github\.com/[^/\s]+/[^/\s]+/pull/([0-9]+))\s*$"
-    )
     cc_re = re.compile(r"^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
 
-    for line in raw_body.splitlines():
-        m = bullet_re.match(line.strip())
-        if not m:
-            continue
-        item = m.group(1).strip()
-        pr_suffix = ""
-        pm = pr_tail_re.search(item) or pr_only_re.search(item)
-        if pm:
-            pr_url, pr_num = pm.group(1), pm.group(2)
-            item = item[:pm.start()].strip()
-            pr_suffix = f" ([#{pr_num}]({pr_url}))"
-
+    for item, pr_suffix in changes:
         cm = cc_re.match(item)
         if cm:
             kind, scope, _bang, desc = cm.group(1), cm.group(2) or "", cm.group(3), cm.group(4).strip()
@@ -231,14 +247,30 @@ def format_fallback_body(raw_body: str, fallback_prev: str) -> tuple[str, str]:
     return "## Highlights\n\n" + "\n\n".join(sections), compare_prev
 
 curated = extract_changelog_section(changelog_path, version)
+raw = ""
+if not curated or gen_file:
+    raw = load_generated_notes()
+elif target_commit:
+    try:
+        raw = load_generated_notes()
+    except subprocess.CalledProcessError:
+        print("warning: release attribution metadata unavailable; using curated notes", file=sys.stderr)
+changes = generated_changes(raw)
+known = {author.casefold(): author for _, author, _, _ in changes if author}
+complete_attribution = bool(changes) and all(author for _, author, _, _ in changes)
+single_author = next(iter(known.values())) if complete_attribution and len(known) == 1 else ""
 compare_prev = prev_tag
 if curated:
     highlights_block = curated
 else:
-    raw = load_generated_notes()
     if not raw:
         raise SystemExit("refused: empty release notes from both CHANGELOG.md and GitHub API")
-    highlights_block, compare_prev = format_fallback_body(raw, prev_tag)
+    highlighted_changes = []
+    for item, author, url, number in changes:
+        credit = f" by @{author}" if author and not single_author else ""
+        link = f" ([#{number}]({url}))" if url else ""
+        highlighted_changes.append((item, credit + link))
+    highlights_block, compare_prev = format_fallback_body(raw, prev_tag, highlighted_changes)
 
 parts = [
     f"# vRamShared {tag}",
@@ -263,6 +295,12 @@ if compare_prev:
         "",
         f"**Full Changelog**: https://github.com/{repo}/compare/{compare_prev}...{tag}",
     ])
+
+if single_author:
+    parts.extend(["", f"*Changes by @{single_author}.*"])
+elif curated and complete_attribution:
+    credits = ", ".join(f"@{known[key]}" for key in sorted(known))
+    parts.extend(["", f"*Contributors: {credits}.*"])
 
 output_text = "\n".join(parts).rstrip() + "\n"
 os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)

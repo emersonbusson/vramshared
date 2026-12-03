@@ -233,6 +233,7 @@ jobs:
             --repo "$GH_REPO" \
             --changelog ../source/CHANGELOG.md \
             --git-dir ../source \
+            --target-commit "$TARGET_COMMIT" \
             --out ../release-notes.md
 
           shopt -s failglob

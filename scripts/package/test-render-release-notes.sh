@@ -68,12 +68,63 @@ grep -Fq "### Fixes" "$TMP/fallback.md"
 grep -Fq "### Security, CI & Packaging" "$TMP/fallback.md"
 grep -Fq "[#40](https://github.com/emersonbusson/vramshared/pull/40)" "$TMP/fallback.md"
 grep -Fq "[#41](https://github.com/emersonbusson/vramshared/pull/41)" "$TMP/fallback.md"
-! grep -Fq "by @emersonbusson" "$TMP/fallback.md"
+test "$(grep -c '@emersonbusson' "$TMP/fallback.md")" = 1
+test "$(tail -n1 "$TMP/fallback.md")" = '*Changes by @emersonbusson.*'
 ! grep -Fq "prepare RamShared 1.0.7" "$TMP/fallback.md"
 grep -Fq "https://github.com/emersonbusson/vramshared/compare/v1.0.6...v1.0.7" "$TMP/fallback.md"
 echo "PASS render-release-notes formats fallback generated notes cleanly"
 
-# 3. Refusal tests (#13): invalid tags, invalid repo, empty generated notes
+# 3. Keep authorship accurate when a change has another or unknown author.
+cat > "$TMP/mixed.md" <<'EOF'
+## What's Changed
+* fix(installer): keep prior evidence by @EmersonBusson in https://github.com/emersonbusson/vramshared/pull/50
+* feat(monitor): show progress by @another-author in https://github.com/emersonbusson/vramshared/pull/51
+
+## New Contributors
+* @another-author made their first contribution in https://github.com/emersonbusson/vramshared/pull/51
+EOF
+bash "$SCRIPT" --tag v1.0.7 --repo emersonbusson/vramshared --generated-notes-file "$TMP/mixed.md" --out "$TMP/mixed-out.md"
+grep -Fq 'Keep prior evidence by @EmersonBusson ([#50]' "$TMP/mixed-out.md"
+grep -Fq 'Show progress by @another-author ([#51]' "$TMP/mixed-out.md"
+! grep -Fq 'first contribution' "$TMP/mixed-out.md"
+! grep -Fq 'Changes by @' "$TMP/mixed-out.md"
+sed 's/ by @another-author//' "$TMP/mixed.md" > "$TMP/unknown.md"
+bash "$SCRIPT" --tag v1.0.7 --repo emersonbusson/vramshared --generated-notes-file "$TMP/unknown.md" --out "$TMP/unknown-out.md"
+! grep -Fq 'Changes by @' "$TMP/unknown-out.md"
+grep -Fq 'Keep prior evidence by @EmersonBusson ([#50]' "$TMP/unknown-out.md"
+
+# 4. Curated highlights use the same credit when release metadata is supplied.
+bash "$SCRIPT" --tag v1.0.6 --repo emersonbusson/vramshared --changelog "$TMP/CHANGELOG.md" \
+  --generated-notes-file "$TMP/generated.json" --out "$TMP/curated-credit.md"
+grep -Fq 'Standardize automated release notes' "$TMP/curated-credit.md"
+test "$(tail -n1 "$TMP/curated-credit.md")" = '*Changes by @emersonbusson.*'
+echo 'PASS single, mixed, missing and curated release attribution'
+
+mkdir "$TMP/bin"
+cat > "$TMP/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == "api repos/emersonbusson/vramshared/releases/generate-notes -f tag_name=v1.0.6 -f previous_tag_name=v1.0.5 -f target_commitish=$FIXTURE_COMMIT" ]]
+if [[ ${FIXTURE_OFFLINE:-0} == 1 ]]; then exit 1; fi
+cat "$FIXTURE_NOTES"
+EOF
+chmod 0755 "$TMP/bin/gh"
+FIXTURE_COMMIT=1234567890123456789012345678901234567890
+FIXTURE_NOTES="$TMP/generated.json" FIXTURE_COMMIT="$FIXTURE_COMMIT" PATH="$TMP/bin:$PATH" \
+  bash "$SCRIPT" --tag v1.0.6 --repo emersonbusson/vramshared --changelog "$TMP/CHANGELOG.md" \
+  --previous-tag v1.0.5 --target-commit "$FIXTURE_COMMIT" --out "$TMP/curated-target.md"
+test "$(tail -n1 "$TMP/curated-target.md")" = '*Changes by @emersonbusson.*'
+
+FIXTURE_OFFLINE=1 FIXTURE_COMMIT="$FIXTURE_COMMIT" PATH="$TMP/bin:$PATH" \
+  bash "$SCRIPT" --tag v1.0.6 --repo emersonbusson/vramshared --changelog "$TMP/CHANGELOG.md" \
+  --previous-tag v1.0.5 --target-commit "$FIXTURE_COMMIT" --out "$TMP/curated-offline.md" 2> "$TMP/curated-offline.log"
+grep -Fq 'Standardize automated release notes' "$TMP/curated-offline.md"
+grep -Fq 'release attribution metadata unavailable' "$TMP/curated-offline.log"
+! grep -Fq 'Changes by @' "$TMP/curated-offline.md"
+
+
+
+# 5. Refusal tests (#13): invalid tags, invalid repo, empty generated notes
 for bad_tag in "v1.0.6-dirty" "1.0.6" "v0.14.1" "../v1.0.6"; do
   if bash "$SCRIPT" --tag "$bad_tag" --repo emersonbusson/vramshared --generated-notes-file "$TMP/generated.json" --out "$TMP/bad.md" 2>/dev/null; then
     echo "FAIL expected refusal for bad tag: $bad_tag" >&2
