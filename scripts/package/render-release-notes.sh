@@ -247,7 +247,14 @@ def format_fallback_body(raw_body: str, fallback_prev: str, changes: list[tuple[
     return "## Highlights\n\n" + "\n\n".join(sections), compare_prev
 
 curated = extract_changelog_section(changelog_path, version)
-raw = load_generated_notes() if not curated or gen_file or target_commit else ""
+raw = ""
+if not curated or gen_file:
+    raw = load_generated_notes()
+elif target_commit:
+    try:
+        raw = load_generated_notes()
+    except subprocess.CalledProcessError:
+        print("warning: release attribution metadata unavailable; using curated notes", file=sys.stderr)
 changes = generated_changes(raw)
 known = {author.casefold(): author for _, author, _, _ in changes if author}
 complete_attribution = bool(changes) and all(author for _, author, _, _ in changes)

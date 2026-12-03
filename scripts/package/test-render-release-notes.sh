@@ -105,6 +105,7 @@ cat > "$TMP/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$*" == "api repos/emersonbusson/vramshared/releases/generate-notes -f tag_name=v1.0.6 -f previous_tag_name=v1.0.5 -f target_commitish=$FIXTURE_COMMIT" ]]
+if [[ ${FIXTURE_OFFLINE:-0} == 1 ]]; then exit 1; fi
 cat "$FIXTURE_NOTES"
 EOF
 chmod 0755 "$TMP/bin/gh"
@@ -113,6 +114,14 @@ FIXTURE_NOTES="$TMP/generated.json" FIXTURE_COMMIT="$FIXTURE_COMMIT" PATH="$TMP/
   bash "$SCRIPT" --tag v1.0.6 --repo emersonbusson/vramshared --changelog "$TMP/CHANGELOG.md" \
   --previous-tag v1.0.5 --target-commit "$FIXTURE_COMMIT" --out "$TMP/curated-target.md"
 test "$(tail -n1 "$TMP/curated-target.md")" = '*Changes by @emersonbusson.*'
+
+FIXTURE_OFFLINE=1 FIXTURE_COMMIT="$FIXTURE_COMMIT" PATH="$TMP/bin:$PATH" \
+  bash "$SCRIPT" --tag v1.0.6 --repo emersonbusson/vramshared --changelog "$TMP/CHANGELOG.md" \
+  --previous-tag v1.0.5 --target-commit "$FIXTURE_COMMIT" --out "$TMP/curated-offline.md" 2> "$TMP/curated-offline.log"
+grep -Fq 'Standardize automated release notes' "$TMP/curated-offline.md"
+grep -Fq 'release attribution metadata unavailable' "$TMP/curated-offline.log"
+! grep -Fq 'Changes by @' "$TMP/curated-offline.md"
+
 
 
 # 5. Refusal tests (#13): invalid tags, invalid repo, empty generated notes
