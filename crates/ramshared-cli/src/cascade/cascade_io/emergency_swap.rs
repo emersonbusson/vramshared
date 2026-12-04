@@ -75,7 +75,11 @@ impl EmergencySwap {
 
     /// Unlink only after successful release and a fresh proof of inactivity.
     /// Failure or an unreadable swap table retains the backing (DT-3).
-    pub(super) fn remove<R: CommandRunner>(&self, runner: &R) -> bool {
+    pub(super) fn remove<R: CommandRunner>(
+        &self,
+        runner: &R,
+        mark_inactive: impl FnOnce(&SwapAbsorber) -> std::io::Result<()>,
+    ) -> bool {
         let release = self
             .backing
             .validate()
@@ -92,22 +96,51 @@ impl EmergencySwap {
             );
             return false;
         }
-        let inactive = crate::cascade::read_swaps().is_ok_and(|swaps| {
-            swaps
-                .iter()
-                .all(|entry| Path::new(&entry.bare_path()) != self.path)
-        });
-        if !inactive {
+        let swaps = match crate::cascade::read_swaps() {
+            Ok(swaps) => swaps,
+            Err(error) => {
+                eprintln!(
+                    "[down] emergency swap cleanup incomplete (swap table unreadable): {}: {error}",
+                    self.path.display(),
+                );
+                return false;
+            }
+        };
+        if let Err(error) = prove_not_active(&self.backing, &swaps) {
             eprintln!(
-                "[down] emergency swap cleanup incomplete (inactivity unproven): {}",
-                self.path.display()
+                "[down] emergency swap cleanup incomplete (active alias or identity unproven): {}: {error}",
+                self.path.display(),
             );
             return false;
         }
-        if self.backing.remove_inactive(|| inactive).is_err() {
+        if let Err(error) = mark_inactive(&self.backing) {
             eprintln!(
-                "[down] emergency swap cleanup incomplete (unlink failed): {}",
-                self.path.display()
+                "[down] emergency swap cleanup incomplete (inactive receipt failed): {}: {error}",
+                self.path.display(),
+            );
+            return false;
+        }
+        let fresh = match crate::cascade::read_swaps() {
+            Ok(swaps) => swaps,
+            Err(error) => {
+                eprintln!(
+                    "[down] emergency swap cleanup incomplete (final swap table unreadable): {}: {error}",
+                    self.path.display(),
+                );
+                return false;
+            }
+        };
+        if let Err(error) = prove_not_active(&self.backing, &fresh) {
+            eprintln!(
+                "[down] emergency swap cleanup incomplete (reactivation or active alias): {}: {error}",
+                self.path.display(),
+            );
+            return false;
+        }
+        if remove_if_inactive(&self.backing).is_err() {
+            eprintln!(
+                "[down] emergency swap cleanup incomplete (final inactivity proof or unlink failed): {}",
+                self.path.display(),
             );
             return false;
         }
@@ -178,18 +211,18 @@ pub(super) fn retained(
             "retained emergency absorber became active again".into(),
         ));
     }
-    if !is_present && held.can_finish_cleanup() {
+    if !is_present && held.inactive_verified() {
         let backing = match SwapAbsorber::reopen_retained(expected) {
             Ok(backing) => Some(backing),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                expected.prove_absent().map_err(invalid)?;
+                expected
+                    .prove_absent_and_inactive(swaps.iter().map(|row| row.filename.as_str()))
+                    .map_err(invalid)?;
                 None
             }
             Err(error) => return Err(invalid(error)),
         };
-        if held.inactive_verified()
-            && let Some(backing) = &backing
-        {
+        if let Some(backing) = &backing {
             prove_not_active(backing, swaps).map_err(invalid)?;
         }
         if reconcile {
@@ -204,14 +237,16 @@ pub(super) fn retained(
                 ));
             }
             if let Some(backing) = backing {
-                if held.inactive_verified() {
-                    prove_not_active(&backing, &fresh).map_err(invalid)?;
-                }
-                backing.remove_inactive(|| true).map_err(invalid)?;
+                prove_not_active(&backing, &fresh).map_err(invalid)?;
+                remove_if_inactive(&backing).map_err(invalid)?;
             } else {
+                expected
+                    .prove_absent_and_inactive(fresh.iter().map(|row| row.filename.as_str()))
+                    .map_err(invalid)?;
                 expected.sync_absence().map_err(invalid)?;
             }
-            held.clear(&store).map_err(invalid)?;
+            let after_unlink = crate::cascade::read_swaps()?;
+            held.clear(&store, &after_unlink).map_err(invalid)?;
         }
         return Ok(None);
     }
@@ -267,8 +302,15 @@ fn reconcile_prior_boot(
             "retained absorber identity changed before unlink",
         ));
     }
-    backing.remove_inactive(|| true)?;
-    rebound.clear(store)
+    remove_if_inactive(&backing)?;
+    let after_unlink = crate::cascade::read_swaps().map_err(std::io::Error::other)?;
+    rebound.clear(store, &after_unlink)
+}
+
+fn remove_if_inactive(backing: &SwapAbsorber) -> std::io::Result<()> {
+    backing.remove_inactive(|| {
+        crate::cascade::read_swaps().is_ok_and(|rows| prove_not_active(backing, &rows).is_ok())
+    })
 }
 
 fn prove_not_active(backing: &SwapAbsorber, swaps: &[SwapEntry]) -> std::io::Result<()> {
@@ -276,7 +318,7 @@ fn prove_not_active(backing: &SwapAbsorber, swaps: &[SwapEntry]) -> std::io::Res
         let path = entry.bare_path();
         if backing.matches_file(Path::new(&path))? {
             return Err(std::io::Error::other(
-                "prior-boot absorber is active in the current kernel",
+                "absorber is active in the current kernel",
             ));
         }
     }

@@ -134,6 +134,25 @@ impl AbsorberRecordStore {
         self.persist(&next, Some(&held))
     }
 
+    /// Persist the post-swapoff boundary before unlinking the named backing.
+    pub(super) fn mark_inactive_verified(&self, backing: &SwapAbsorber) -> io::Result<()> {
+        let held = self
+            .load()?
+            .ok_or_else(|| refusal("retained absorber record is missing"))?;
+        if held.record.backing != backing.retained_identity()? {
+            return Err(refusal("retained absorber record names different backing"));
+        }
+        if held.inactive_verified() {
+            return Ok(());
+        }
+        if held.record.phase != Phase::ActiveObserved {
+            return Err(refusal("active absorber observation is missing"));
+        }
+        let mut next = held.record.clone();
+        next.phase = Phase::InactiveVerified;
+        self.persist(&next, Some(&held))
+    }
+
     /// Replace the old receipt only after the caller has proven current
     /// inactivity and opened the exact file by its portable identity.
     pub(super) fn rebind_inactive(
@@ -275,11 +294,18 @@ impl HeldRecord {
         self.record.phase != Phase::Prepared
     }
 
-    /// Called only after a fresh proof of inactive cleanup.
-    pub(super) fn clear(&self, store: &AbsorberRecordStore) -> io::Result<()> {
-        if !self.can_finish_cleanup() || !self.current_boot()? {
+    /// Retire the receipt only after unlink and a fresh alias-aware absence proof.
+    pub(super) fn clear(
+        &self,
+        store: &AbsorberRecordStore,
+        swaps: &[crate::cascade::SwapEntry],
+    ) -> io::Result<()> {
+        if !self.inactive_verified() || !self.current_boot()? {
             return Err(refusal("activation or current boot is unproven"));
         }
+        self.record
+            .backing
+            .prove_absent_and_inactive(swaps.iter().map(|row| row.filename.as_str()))?;
         self.remove_record(store)
     }
 

@@ -100,6 +100,30 @@ impl RetainedAbsorberIdentity {
         self.absent_directory().map(drop)
     }
 
+    /// Prove this named backing is absent and none of the active swap paths
+    /// still resolves to its recorded inode.
+    pub fn prove_absent_and_inactive<'a>(
+        &self,
+        swap_paths: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<()> {
+        self.prove_absent()?;
+        for row in swap_paths {
+            let swap = Path::new(row);
+            if !swap.is_absolute() || row.contains('\\') || row.contains(char::is_whitespace) {
+                return Err(io::Error::other(
+                    "swap row cannot be resolved exactly for absorber absence",
+                ));
+            }
+            let observed = std::fs::metadata(swap)?;
+            if observed.dev() == self.dev && observed.ino() == self.ino {
+                return Err(io::Error::other(
+                    "retained absorber inode is still active through an alias",
+                ));
+            }
+        }
+        self.prove_absent()
+    }
+
     /// Commit a previously attempted unlink before retiring its receipt.
     pub fn sync_absence(&self) -> io::Result<()> {
         self.absent_directory()?.sync_all()

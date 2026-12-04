@@ -44,7 +44,10 @@ fn isolated_kernel_emergency_lifecycle() {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(emergency.remove(&runner), "remove real emergency swap");
+    assert!(
+        emergency.remove(&runner, |_| Ok(())),
+        "remove real emergency swap"
+    );
     assert!(!emergency.path.exists());
     std::fs::write("/tmp/emergency-removed", b"ok").unwrap();
 }
@@ -185,7 +188,7 @@ fn isolated_kernel_retained_absorber_across_real_boots() {
             std::fs::write(root.join("absent-boot-id"), boot_id).unwrap();
             std::fs::write(root.join("owned-path"), swap.path.to_str().unwrap()).unwrap();
             std::fs::write(root.join("unrelated"), b"keep this file").unwrap();
-            assert!(swap.remove(&SystemCommandRunner));
+            assert!(swap.remove(&SystemCommandRunner, |_| Ok(())));
             assert!(!swap.path.exists());
             assert!(store.load().unwrap().is_some());
             println!("KTEST-ABSORBER-ABSENCE-STAGED={boot_id}");

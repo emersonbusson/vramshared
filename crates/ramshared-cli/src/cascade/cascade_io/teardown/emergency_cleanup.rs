@@ -6,6 +6,8 @@
 // File: crates/ramshared-cli/src/cascade/cascade_io/teardown/emergency_cleanup.rs
 //! Retire a temporary swap only with live release evidence.
 
+use super::super::absorber_record::AbsorberRecordStore;
+
 use super::*;
 
 pub(super) fn retire_emergency_swap<R: CommandRunner>(
@@ -47,8 +49,9 @@ pub(super) fn retire_emergency_swap_with_budget<R: CommandRunner>(
             );
             return;
         }
-        if swap.remove(runner)
-            && let Err(error) = read_swaps().and_then(|entries| retained(paths, &entries, true))
+        if swap.remove(runner, |backing| {
+            AbsorberRecordStore::open(paths)?.mark_inactive_verified(backing)
+        }) && let Err(error) = read_swaps().and_then(|entries| retained(paths, &entries, true))
         {
             eprintln!("[down] emergency swap record retained after release: {error}");
         }
