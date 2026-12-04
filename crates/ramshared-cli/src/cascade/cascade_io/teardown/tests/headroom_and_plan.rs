@@ -219,7 +219,9 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
                     .unwrap();
             }
             if command == "swapoff" {
-                TEST_SWAPS.with(|cell| *cell.borrow_mut() = Some(FALLBACK_SWAPS.into()));
+                TEST_SWAPS.with(|cell| {
+                    *cell.borrow_mut() = Some("Filename Type Size Used Priority\n".into())
+                });
             }
             self.0.borrow_mut().push(command.to_owned());
             Ok(String::new())
