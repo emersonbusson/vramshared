@@ -346,3 +346,38 @@ fn wait_for_current_report_wakes_on_publish_and_respects_timeout() {
     .join();
     assert!(!shared.wait_for_current_report(Duration::from_millis(10)));
 }
+
+#[test]
+fn worker_catalog_drains_rapid_burst_without_parent_eviction() {
+    let shared = SharedHostCatalog::new();
+    let rx = shared.subscribe().unwrap();
+    let worker = WorkerHostCatalog::from_stream(rx).unwrap();
+
+    // Push >250 notices (~500 KiB total, well above the default Unix socket
+    // receive buffer) without calling `current_report()` in between. The
+    // background poll reader must drain continuously so the parent never hits
+    // `EAGAIN` and never evicts the subscriber.
+    let mut last_report = None;
+    for seq in 0u16..260 {
+        let report = sample_report(
+            ((seq % 255) + 1) as u8,
+            &format!(r"\\?\PCI#VEN_10DE&DEV_1F08#burst-{seq:04}"),
+        );
+        let catalog = mint_catalog(report.clone(), 50);
+        shared.publish(Some(&catalog));
+        last_report = Some(report);
+        if seq % 32 == 31 {
+            // Brief yield lets the kernel deliver queued bytes to the reader thread.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    assert_eq!(worker.current_report(), last_report);
+    // Clean Drop joins the background drain thread deterministically.
+    drop(worker);
+    // After the worker exits and closes its socket, parent publishing must
+    // prune the dead subscriber without stalling.
+    let after = mint_catalog(sample_report(9, "after-drop"), 50);
+    shared.publish(Some(&after));
+    assert_eq!(shared.inner.lock().unwrap().subscribers.len(), 0);
+}

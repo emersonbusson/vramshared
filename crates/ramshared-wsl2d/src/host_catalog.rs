@@ -13,11 +13,13 @@ use std::io::{self, ErrorKind, Read};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ramshared_ipc::gpu_catalog::AuthenticatedCatalog;
 use ramshared_vram::GPU_BUDGET_MAX_AGE_MS;
 use ramshared_vram::host_identity::{HostGpuIdentityReport, MAX_IDENTITY_REPORT_BYTES};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::net::{SendFlags, send};
 use serde::{Deserialize, Serialize};
 
@@ -230,23 +232,80 @@ struct WorkerCatalogState {
     closed: bool,
 }
 
-/// Child-process non-blocking consumer of parent host GPU catalog notices.
-/// Fails permanently closed on EOF, protocol corruption, or lock poisoning.
+/// Child-process consumer of parent host GPU catalog notices.
+///
+/// A dedicated `poll(2)`-backed reader thread drains incoming notices as soon
+/// as the parent publishes them so the Unix socket receive buffer never fills
+/// during long stretches between budget checks (which would otherwise cause
+/// parent-side nonblocking `EAGAIN` eviction). `current_report()` also performs
+/// a synchronous nonblocking drain so newly written notices are immediately
+/// observable. Fails permanently closed on EOF, protocol corruption, or lock
+/// poisoning.
 pub struct WorkerHostCatalog {
-    state: Mutex<WorkerCatalogState>,
+    state: Arc<Mutex<WorkerCatalogState>>,
+    stop_tx: Option<UnixStream>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl WorkerHostCatalog {
     pub fn from_stream(stream: UnixStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
+        let poll_stream = stream.try_clone()?;
+        let (stop_tx, stop_rx) = UnixStream::pair()?;
+        let state = Arc::new(Mutex::new(WorkerCatalogState {
+            stream: Some(stream),
+            rx_buf: Vec::new(),
+            current: None,
+            closed: false,
+        }));
+        let state_bg = Arc::clone(&state);
+        let reader = std::thread::Builder::new()
+            .name("ramshared-worker-catalog".into())
+            .spawn(move || {
+                loop {
+                    let mut fds = [
+                        PollFd::new(&poll_stream, PollFlags::IN),
+                        PollFd::new(&stop_rx, PollFlags::IN),
+                    ];
+                    match poll(&mut fds, None) {
+                        Ok(_) => {}
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => break,
+                    }
+                    if !fds[1].revents().is_empty() {
+                        break;
+                    }
+                    let Ok(mut locked) = state_bg.lock() else {
+                        break;
+                    };
+                    if locked.closed {
+                        break;
+                    }
+                    drain_worker_stream(&mut locked);
+                    if locked.closed {
+                        locked.current = None;
+                        locked.stream = None;
+                        locked.rx_buf.clear();
+                        break;
+                    }
+                }
+            })?;
         Ok(Self {
-            state: Mutex::new(WorkerCatalogState {
-                stream: Some(stream),
-                rx_buf: Vec::new(),
-                current: None,
-                closed: false,
-            }),
+            state,
+            stop_tx: Some(stop_tx),
+            reader: Some(reader),
         })
+    }
+}
+
+impl Drop for WorkerHostCatalog {
+    fn drop(&mut self) {
+        // Closing the wakeup socket makes `stop_rx` immediately report HUP in
+        // `poll(2)`, terminating the background drain thread deterministically.
+        self.stop_tx.take();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
     }
 }
 
