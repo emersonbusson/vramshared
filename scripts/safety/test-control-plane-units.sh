@@ -196,6 +196,8 @@ for file in "$cron_template"; do
   }
 done
 require_text "$host_gate_unit" 'Slice=ramshared-control.slice'
+require_text "$host_gate_unit" 'Wants=ramshared-cascade-health.service'
+require_text "$host_gate_unit" 'After=local-fs.target ramshared-cascade-health.service'
 # DT-4/DT-14: the main process must return the classifier's refusal before
 # any best-effort preparation. The gate still runs after a failed preparation.
 start_prefix="ExecStart=/bin/sh -ec '"
