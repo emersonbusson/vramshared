@@ -673,6 +673,29 @@ fn codec_subdeadline_falls_through_to_raw_or_miss() {
     assert_eq!(worker.codec_decode_errors(), 0);
 }
 
+#[test]
+fn codec_subdeadline_strictly_below_read_budget_and_ipc_timeout() {
+    assert!(gpu_cache_worker::CODEC_SUBDEADLINE >= std::time::Duration::from_millis(100));
+    assert!(gpu_cache_worker::CODEC_SUBDEADLINE < gpu_cache_worker::CACHE_READ_BUDGET);
+    assert!(gpu_cache_worker::CACHE_READ_BUDGET < ramshared_block::DEFAULT_READ_TIMEOUT);
+
+    // Legitimate WSL2 WDDM wakeup-scale batch (~50-75 ms across checksum +
+    // decompress reads, which exceeded the legacy 20 ms limit) completes
+    // without false timeout under the calibrated 120 ms sub-deadline.
+    let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker =
+        gpu_cache_worker::GpuCacheWorker::new(&provider, compression_config(64 * 1024 * 1024, GIB));
+    let payload_a = vec![0x3Cu8; 4096];
+    let payload_b = vec![0x5Au8; 4096];
+    worker.handle_update(0, &payload_a);
+    worker.handle_update(4096, &payload_b);
+    provider.read_delay_ms.store(20, Ordering::Relaxed);
+    let mut expected = payload_a;
+    expected.extend_from_slice(&payload_b);
+    assert_eq!(worker.handle_read(0, 8192), Some(expected));
+    assert_eq!(worker.codec_timeouts(), 0);
+}
+
 /// `read_over_16_mib_refuses_before_allocation` — DT-4 (integration surface).
 #[test]
 fn read_over_16_mib_refuses_before_allocation() {

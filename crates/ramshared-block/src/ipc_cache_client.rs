@@ -32,10 +32,10 @@ use deferred_invalidations::DeferredInvalidations;
 
 /// Synchronous IPC read/heartbeat budget for production clients.
 ///
-/// Covers one GPU PTX decompress/compress batch (`CODEC_SUBDEADLINE = 20 ms`),
+/// Covers one GPU PTX decompress/compress batch (`CODEC_SUBDEADLINE = 120 ms`),
 /// bounded unacknowledged promotes, and DXCore/NVML telemetry snapshots under
-/// sustained swap pressure while still fail-closing a hung worker in 0.25 s.
-pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(250);
+/// sustained swap pressure while still fail-closing a hung worker in 0.35 s.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(350);
 /// Handshake covers worker **process startup**, not the IPC round-trip: the
 /// child must dlopen CUDA/NVML, create a context, and complete WDDM budget
 /// revalidation before it can answer. Measured 2.86 s at load 12 and past the
