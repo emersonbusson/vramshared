@@ -422,7 +422,7 @@ fn run_powershell_bounded(
     let wrapped_script = format!("$ProgressPreference='SilentlyContinue'; {script}");
     let encoded_script = encode_powershell_command(&wrapped_script);
     let environment = validate_powershell_environment(environment)?;
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let done = std::sync::Arc::new(AtomicBool::new(false));
     let done_w = std::sync::Arc::clone(&done);
     let worker = std::thread::spawn(move || {
