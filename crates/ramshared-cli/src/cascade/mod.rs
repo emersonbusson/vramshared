@@ -271,7 +271,9 @@ pub(in crate::cascade) use snapshot::{
     stress_continuation_from_snapshot, stress_readiness_from_snapshot, topology_facts,
     utilization_record,
 };
-pub use snapshot::{build_cascade_snapshot, stress_continuation, stress_readiness};
+pub use snapshot::{
+    build_cascade_snapshot, stress_continuation, stress_readiness, writeback_posture_active,
+};
 
 mod status_view;
 pub use status_view::status;

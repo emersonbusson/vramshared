@@ -348,6 +348,19 @@ pub(super) fn print_stress_summary(
         report.active_io_cycles_completed
     );
     println!(
+        "  • Fill-and-Drain Waves:    {}/{} completed (drain={}s, profile={})",
+        report.waves_completed,
+        report.waves_configured,
+        report.drain_sec,
+        report.entropy_profile
+    );
+    println!(
+        "  • SHA-256 Readback Proof:  {} chunks ({:.1} MiB verified, {} mismatches)",
+        report.sha256_chunks_verified,
+        report.sha256_bytes_verified as f64 / (1024.0 * 1024.0),
+        report.sha256_mismatches
+    );
+    println!(
         "  • Simultaneous full tiers: {}",
         report.simultaneous_full_tiers
     );

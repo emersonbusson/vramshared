@@ -42,8 +42,9 @@ use super::measure::{
     sustained_hold_deadline,
 };
 use super::model::GpuCacheRunTelemetry;
-use super::phase_ramp::{
-    RunExecutionContext, StressRunState, run_phase1_ramp, verify_sampled_chunk_pages,
+use super::phase_ramp::{RunExecutionContext, StressRunState, run_phase1_ramp};
+use super::waves::{
+    chunk_sha256, finalize_wave_and_drain, verify_sampled_chunk_pages, wave_duration_target_sec,
 };
 use super::{
     MemInfoKib, NORMAL_HOLD_INTERVAL_MS, NORMAL_TOUCH_BYTES, NORMAL_TOUCH_STRIDE_BYTES,
@@ -254,7 +255,7 @@ fn run_phase2_3_hold_cycler<E: StressEnvironment>(
             ctx.run_start,
             hold_start,
             ctx.opts.hold_sec,
-            ctx.opts.duration_sec,
+            ctx.wave_duration_sec,
         );
         let planned_hold_secs = hold_end.saturating_duration_since(hold_start).as_secs();
         if !ctx.opts.json {
@@ -369,16 +370,12 @@ fn run_phase2_3_hold_cycler<E: StressEnvironment>(
                     }
                 }
                 cycle_mismatches = total_mismatches;
-                let target_chunk = if hold_cap3_pct.is_some_and(|pct| pct >= TIER3_HEAVY_LOAD_PCT) {
-                    if let Some(last) = guard.last_mut() {
-                        last
-                    } else {
-                        continue;
-                    }
+                let target_idx = if hold_cap3_pct.is_some_and(|pct| pct >= TIER3_HEAVY_LOAD_PCT) {
+                    len - 1
                 } else {
-                    let idx = (cycle.wrapping_mul(7)) % len;
-                    &mut guard[idx]
+                    (cycle.wrapping_mul(7)) % len
                 };
+                let target_chunk = &mut guard[target_idx];
                 let chunk_len = target_chunk.len();
                 let (limit, stride) = if ctx.cascade_mode {
                     (chunk_len.min(2 * 1024 * 1024), 4096)
@@ -395,6 +392,9 @@ fn run_phase2_3_hold_cycler<E: StressEnvironment>(
                     let prev = std::hint::black_box(target_chunk[offset]).wrapping_add(cycle as u8);
                     target_chunk[offset] = prev.wrapping_add((offset & 0xFF) as u8);
                 }
+                if target_idx < state.chunk_digests.len() {
+                    state.chunk_digests[target_idx] = chunk_sha256(target_chunk);
+                }
                 if ctx.cascade_mode || ctx.opts.battery {
                     environment.pageout_buffer(&mut target_chunk[..limit]);
                 }
@@ -404,6 +404,7 @@ fn run_phase2_3_hold_cycler<E: StressEnvironment>(
                     "[stress] safety_halt: data_integrity_mismatch ({cycle_mismatches} bad page(s) in {verified_cycle_pages} checked)"
                 );
                 state.safety_halt = true;
+                state.fatal_halt = true;
                 break;
             }
             environment.report_progress(
@@ -486,10 +487,17 @@ fn run_phase2_3_hold_cycler<E: StressEnvironment>(
                 &mut state.peak_gpu_cache,
                 environment.read_gpu_cache_telemetry(),
             );
+            let tier2_snapshot_pct = cap2.pct().or_else(|| {
+                ctx.writeback_posture.then(|| {
+                    cache_sample
+                        .filter(|s| s.target_kib > 0)
+                        .map(|s| s.cached_kib.saturating_mul(100) / s.target_kib)
+                })?
+            });
             if !ctx.opts.tier3_only
                 && let Some(sample) = full_tier_snapshot(
                     cap1.pct(),
-                    cap2.pct(),
+                    tier2_snapshot_pct,
                     cap3.pct(),
                     ctx.qualification_opts,
                     cache_sample,
@@ -634,40 +642,87 @@ pub(super) fn run_with_environment<E: StressEnvironment>(
         );
     }
 
+    let writeback_posture = cascade_mode && cascade::writeback_posture_active();
+    let total_waves = opts.waves.max(1);
+    let per_wave_duration_sec = wave_duration_target_sec(opts);
     let run_start = Instant::now();
     let mut state = StressRunState::with_io(environment.read_tier_disk_io());
-    let ctx = RunExecutionContext {
-        opts,
-        qualification_opts: &qualification_opts,
-        cascade_mode,
-        required_psi,
-        ram_total_kib,
-        ram_total_mb,
-        initial_ssd_used_kib,
-        term_signal: &term_signal,
-        last_heartbeat: &last_heartbeat,
-        chunks: &chunks,
-        run_start,
-    };
+    let mut peak_wave_allocated_mb = 0u64;
+    let mut last_reclaim_duration = Duration::ZERO;
 
-    run_phase1_ramp(&ctx, environment, &mut state);
-    run_phase2_3_hold_cycler(&ctx, environment, &mut state);
+    for wave_number in 1..=total_waves {
+        if term_signal.load(Ordering::Relaxed) || state.fatal_halt {
+            break;
+        }
+        if total_waves > 1 && !opts.json {
+            println!(
+                "\n{}",
+                "═".repeat(105)
+            );
+            println!(
+                " 🌊 WAVE {wave_number}/{total_waves} — FILL, HOLD & SHA-256 VERIFY (Profile: {}, Drain: {}s)",
+                opts.entropy_profile.as_str(),
+                opts.drain_sec
+            );
+            println!("{}", "═".repeat(105));
+        }
+        let wave_start = Instant::now();
+        state.total_allocated_mb = 0;
+        let ctx = RunExecutionContext {
+            opts,
+            qualification_opts: &qualification_opts,
+            cascade_mode,
+            writeback_posture,
+            required_psi,
+            ram_total_kib,
+            ram_total_mb,
+            initial_ssd_used_kib,
+            term_signal: &term_signal,
+            last_heartbeat: &last_heartbeat,
+            chunks: &chunks,
+            run_start: wave_start,
+            wave_index: wave_number - 1,
+            wave_duration_sec: per_wave_duration_sec,
+        };
 
-    if term_signal.load(Ordering::Relaxed) {
-        state.safety_halt = true;
-    }
-    // Post-ramp structural check. The supervisor may still be in its recovery
-    // window after the pressure we just created; that is not a failed run.
-    if cascade_mode && cascade::stress_continuation().is_err() {
-        state.safety_halt = true;
-    }
+        run_phase1_ramp(&ctx, environment, &mut state);
+        if total_waves > 1 && state.safety_halt && !state.fatal_halt {
+            // In multi-wave mode, hitting the configured RAM/PSI/latency floor
+            // safely caps the wave's fill altitude before verifying & draining.
+            state.safety_halt = false;
+        }
+        run_phase2_3_hold_cycler(&ctx, environment, &mut state);
+        if total_waves > 1 && state.safety_halt && !state.fatal_halt {
+            state.safety_halt = false;
+        }
 
-    // Phase 4: drop the test buffers; this is not a physical reclaim benchmark.
-    let t_reclaim_start = Instant::now();
-    if let Ok(mut guard) = ctx.chunks.lock() {
-        guard.clear();
+        if term_signal.load(Ordering::Relaxed) {
+            state.safety_halt = true;
+            state.fatal_halt = true;
+        }
+        if cascade_mode && cascade::stress_continuation().is_err() {
+            state.safety_halt = true;
+            state.fatal_halt = true;
+        }
+
+        let wave_allocated_mb = state.total_allocated_mb;
+        peak_wave_allocated_mb = peak_wave_allocated_mb.max(wave_allocated_mb);
+        let drain_for_wave = if state.fatal_halt { 0 } else { opts.drain_sec };
+        let (summary, drop_duration) = finalize_wave_and_drain(
+            &ctx,
+            environment,
+            &mut state,
+            wave_number,
+            wave_start,
+            wave_allocated_mb,
+            drain_for_wave,
+        );
+        last_reclaim_duration = drop_duration;
+        state.waves_completed = state.waves_completed.saturating_add(1);
+        state.wave_summaries.push(summary);
     }
-    let reclaim_duration = t_reclaim_start.elapsed();
+    state.total_allocated_mb = peak_wave_allocated_mb;
+    let reclaim_duration = last_reclaim_duration;
 
     term_signal.store(true, Ordering::Relaxed);
     let _ = watchdog_handle.join();

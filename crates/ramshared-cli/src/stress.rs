@@ -92,6 +92,9 @@ pub struct StressOptions {
     pub json: bool,
     pub threads: u64,
     pub min_order_7_chunks: u64,
+    pub waves: u64,
+    pub drain_sec: u64,
+    pub entropy_profile: EntropyProfile,
 }
 
 impl Default for StressOptions {
@@ -118,6 +121,9 @@ impl Default for StressOptions {
             json: false,
             threads: 1,
             min_order_7_chunks: MIN_ORDER_7_BUDDY_CHUNKS,
+            waves: 1,
+            drain_sec: 0,
+            entropy_profile: EntropyProfile::Compressible,
         }
     }
 }
@@ -227,6 +233,7 @@ pub fn parse_stress_args(args: &[String]) -> Result<StressOptions, String> {
     let mut opts = StressOptions::default();
     let mut target_explicit = false;
     let mut cascade_explicit = false;
+    let mut drain_explicit = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -408,6 +415,41 @@ pub fn parse_stress_args(args: &[String]) -> Result<StressOptions, String> {
                     .parse()
                     .map_err(|_| "invalid --threads value")?;
             }
+            "--waves" => {
+                i += 1;
+                let waves: u64 = args
+                    .get(i)
+                    .ok_or_else(|| "--waves requires a value (1-100)".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --waves value")?;
+                if !(1..=100).contains(&waves) {
+                    return Err("--waves must be within 1-100".into());
+                }
+                opts.waves = waves;
+            }
+            "--drain-sec" => {
+                i += 1;
+                let secs: u64 = args
+                    .get(i)
+                    .ok_or_else(|| "--drain-sec requires a value (0-600)".to_string())?
+                    .parse()
+                    .map_err(|_| "invalid --drain-sec value")?;
+                if secs > 600 {
+                    return Err("--drain-sec must be within 0-600 seconds".into());
+                }
+                opts.drain_sec = secs;
+                drain_explicit = true;
+            }
+            "--entropy-profile" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| {
+                        "--entropy-profile requires a value (compressible|mixed|realistic)"
+                            .to_string()
+                    })?;
+                opts.entropy_profile = EntropyProfile::parse(raw)?;
+            }
             other => return Err(format!("unknown stress argument: {other}")),
         }
         i += 1;
@@ -427,6 +469,9 @@ pub fn parse_stress_args(args: &[String]) -> Result<StressOptions, String> {
     opts.start_pct = opts.start_pct.clamp(1, 200);
     opts.target_pct = opts.target_pct.clamp(opts.start_pct, 200);
     opts.step_pct = opts.step_pct.clamp(1, 25);
+    if opts.waves > 1 && !drain_explicit {
+        opts.drain_sec = 10;
+    }
     if opts.tier3_only {
         if cascade_explicit || opts.full_three_tier_profile {
             return Err(
@@ -504,7 +549,9 @@ use measure::{
 };
 mod phase_ramp;
 mod runner;
+mod waves;
 pub use runner::run;
+pub use waves::EntropyProfile;
 #[cfg(test)]
 use runner::{StressEnvironment, run_with_environment};
 

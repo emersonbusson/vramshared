@@ -234,6 +234,9 @@ const SURFACES: &[Surface] = &[
             "--interval-ms",
             "--hold-sec",
             "--duration-sec",
+            "--waves",
+            "--drain-sec",
+            "--entropy-profile",
             "--min-ram-mb",
             "--threads",
             "--battery",
@@ -460,6 +463,10 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     line(
         stderr,
         "                         [--start %] [--target %] [--step %] [--interval-ms N] [--hold-sec N] [--duration-sec N] \\",
+    );
+    line(
+        stderr,
+        "                         [--waves N] [--drain-sec N] [--entropy-profile <compressible|mixed|realistic>] \\",
     );
     line(
         stderr,

@@ -179,6 +179,7 @@ fn run_ramp_case(
         opts,
         qualification_opts: opts,
         cascade_mode,
+        writeback_posture: false,
         required_psi: true,
         ram_total_kib: 8 * 1024 * 1024,
         ram_total_mb: Some(8192),
@@ -187,6 +188,8 @@ fn run_ramp_case(
         last_heartbeat: &last_heartbeat,
         chunks: &chunks,
         run_start: std::time::Instant::now(),
+        wave_index: 0,
+        wave_duration_sec: opts.duration_sec,
     };
     run_phase1_ramp(&ctx, env, &mut state);
     let _ = fs::remove_file(&opts.telemetry_log);
