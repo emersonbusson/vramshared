@@ -655,10 +655,7 @@ pub(super) fn run_with_environment<E: StressEnvironment>(
             break;
         }
         if total_waves > 1 && !opts.json {
-            println!(
-                "\n{}",
-                "═".repeat(105)
-            );
+            println!("\n{}", "═".repeat(105));
             println!(
                 " 🌊 WAVE {wave_number}/{total_waves} — FILL, HOLD & SHA-256 VERIFY (Profile: {}, Drain: {}s)",
                 opts.entropy_profile.as_str(),

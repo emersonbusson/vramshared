@@ -17,9 +17,7 @@ use sha2::{Digest, Sha256};
 use super::budget::CacheSample;
 use super::format::{append_telemetry_log, compute_telemetry_reading};
 use super::host::{StressPsi, stress_psi_sample};
-use super::measure::{
-    fold_gpu_cache_run_telemetry, fold_peak_zram_compression, published_mib,
-};
+use super::measure::{fold_gpu_cache_run_telemetry, fold_peak_zram_compression, published_mib};
 use super::model::WaveSummary;
 use super::phase_ramp::{RunExecutionContext, StressRunState};
 use super::runner::StressEnvironment;
@@ -241,7 +239,8 @@ pub(super) fn verify_all_chunks_sha256(
         }
     }
     if chunks.len() != expected_digests.len() {
-        mismatches = mismatches.saturating_add(chunks.len().abs_diff(expected_digests.len()) as u64);
+        mismatches =
+            mismatches.saturating_add(chunks.len().abs_diff(expected_digests.len()) as u64);
     }
     (count as u64, bytes_verified, mismatches)
 }
@@ -336,8 +335,9 @@ pub(super) fn run_wave_drain<E: StressEnvironment>(
             StressPsi::Uninformed | StressPsi::Invalid => None,
         };
         let lat_ms = environment.probe_allocation_latency_ms();
-        let reading = compute_telemetry_reading(lat_ms, psi_full, 0, ctx.ram_total_mb, last_swap_mb)
-            .with_tier_pcts(cap1.pct(), cap2.pct(), cap3.pct());
+        let reading =
+            compute_telemetry_reading(lat_ms, psi_full, 0, ctx.ram_total_mb, last_swap_mb)
+                .with_tier_pcts(cap1.pct(), cap2.pct(), cap3.pct());
         state.readings_count += 1;
         append_telemetry_log(&ctx.opts.telemetry_log, &reading);
 
@@ -410,6 +410,8 @@ pub(super) fn finalize_wave_and_drain<E: StressEnvironment>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]
@@ -431,7 +433,12 @@ mod tests {
             EntropyProfile::Realistic,
         ] {
             let mut chunk = vec![0u8; 16 * STRESS_PAGE_BYTES];
-            for (page_idx, page) in chunk.chunks_exact_mut(STRESS_PAGE_BYTES).enumerate() {
+            for (page_idx, page) in chunk
+                .as_chunks_mut::<STRESS_PAGE_BYTES>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 fill_page_for_profile(page, profile, 1, 0, page_idx);
             }
             let (verified_pages, bad_pages) = verify_sampled_chunk_pages(&chunk, 0, 1);
@@ -456,10 +463,12 @@ mod tests {
 
     #[test]
     fn wave_duration_and_writeback_tier2_target_behave_deterministically() {
-        let mut opts = StressOptions::default();
-        opts.duration_sec = Some(210);
-        opts.waves = 3;
-        opts.drain_sec = 15;
+        let mut opts = StressOptions {
+            duration_sec: Some(210),
+            waves: 3,
+            drain_sec: 15,
+            ..StressOptions::default()
+        };
         // 210 - (3 * 15) = 165 active seconds -> 55s per wave.
         assert_eq!(wave_duration_target_sec(&opts), Some(55));
 

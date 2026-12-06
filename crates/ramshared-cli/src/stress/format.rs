@@ -349,10 +349,7 @@ pub(super) fn print_stress_summary(
     );
     println!(
         "  • Fill-and-Drain Waves:    {}/{} completed (drain={}s, profile={})",
-        report.waves_completed,
-        report.waves_configured,
-        report.drain_sec,
-        report.entropy_profile
+        report.waves_completed, report.waves_configured, report.drain_sec, report.entropy_profile
     );
     println!(
         "  • SHA-256 Readback Proof:  {} chunks ({:.1} MiB verified, {} mismatches)",

@@ -442,12 +442,9 @@ pub fn parse_stress_args(args: &[String]) -> Result<StressOptions, String> {
             }
             "--entropy-profile" => {
                 i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| {
-                        "--entropy-profile requires a value (compressible|mixed|realistic)"
-                            .to_string()
-                    })?;
+                let raw = args.get(i).ok_or_else(|| {
+                    "--entropy-profile requires a value (compressible|mixed|realistic)".to_string()
+                })?;
                 opts.entropy_profile = EntropyProfile::parse(raw)?;
             }
             other => return Err(format!("unknown stress argument: {other}")),
@@ -551,9 +548,9 @@ mod phase_ramp;
 mod runner;
 mod waves;
 pub use runner::run;
-pub use waves::EntropyProfile;
 #[cfg(test)]
 use runner::{StressEnvironment, run_with_environment};
+pub use waves::EntropyProfile;
 
 #[cfg(test)]
 #[path = "stress/tests.rs"]

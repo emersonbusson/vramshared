@@ -621,7 +621,9 @@ fn spill_pump_drains_huge_before_idle_within_single_budget() {
     let stopped_eio = runner_eio.step(
         |path, value| {
             let attr = path.file_name().unwrap().to_string_lossy().into_owned();
-            seen_eio.borrow_mut().push((attr.clone(), value.to_string()));
+            seen_eio
+                .borrow_mut()
+                .push((attr.clone(), value.to_string()));
             if attr == "writeback" && value == "huge" {
                 Err(io::Error::other("Input/output error"))
             } else {

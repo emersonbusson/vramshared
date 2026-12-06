@@ -557,8 +557,7 @@ pub(super) fn build_stress_report(inputs: ReportBuildInputs<'_>) -> StressReport
                     state.simultaneous_full_tiers
                 },
                 state.peak_pressure,
-            )
-        {
+            ) {
             "PASS_ZERO_PANIC".to_string()
         } else {
             "INCONCLUSIVE".to_string()

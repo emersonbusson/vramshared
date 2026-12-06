@@ -372,6 +372,7 @@ where
 /// across the `writeback` write and the write's duration. The clock is a
 /// closure so the measurement is deterministic in tests; production passes
 /// `Instant::now().elapsed()`.
+#[cfg(test)]
 pub fn tick_measured<W, R, N>(
     config: &PumpConfig,
     policy: &PumpPolicy,

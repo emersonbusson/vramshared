@@ -7,59 +7,36 @@
 // File: crates/ramshared-cli/src/customer/package_tree.rs
 //! Durable ownership of an exclusive private release directory tree.
 
+mod journal;
 pub(super) mod rollback;
 mod space;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{
     AtFlags, Dir, Mode, OFlags, XattrFlags, fgetxattr, fsetxattr, mkdirat, openat, statat,
 };
-use serde::{Deserialize, Serialize};
 
 use super::CustomerError;
 use super::package_source::DeclaredBundle;
 use super::package_stage::StageSlot;
 use super::package_stage_journal::inventory::verify_staged_inventory;
 use super::transition::{
-    CustomerTransitionGuard, OperationOwner, PackageAction, PackagePending, TransitionPaths,
-    read_journal_body, read_pending, recovery_refusal,
+    CustomerTransitionGuard, OperationOwner, PackageAction, PackagePending, read_pending,
+    recovery_refusal,
 };
 use super::transition_custody::{
     MAX_JOURNAL_BODY_BYTES, open_directory_no_follow, validate_directory,
 };
+use journal::{Identity, JOURNAL, Phase, Record, persist, read_history, valid_relative};
+pub(super) use journal::{clear_tree_journal, reconciliation_evidence, tree_journal_present};
 
-const JOURNAL: &str = "package-tree.json";
 const CREATION_ATTRIBUTE: &str = "user.ramshared.tree";
-type Identity = (u64, u64);
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Phase {
-    Intent,
-    Ready,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    pending: PackagePending,
-    parent: PathBuf,
-    parent_identity: Identity,
-    root_name: String,
-    relative: PathBuf,
-    directory_parent_identity: Identity,
-    mount_id: u64,
-    nonce: [u8; 32],
-    identity: Option<Identity>,
-    phase: Phase,
-}
 
 /// Identity established by the durable directory journal, not by a name alone.
 pub(super) struct OwnedTree {
@@ -74,174 +51,6 @@ impl OwnedTree {
     pub(super) fn identity(&self) -> Identity {
         self.identity
     }
-}
-
-pub(super) fn tree_journal_present(paths: &TransitionPaths) -> Result<bool, CustomerError> {
-    read_journal_body(paths, OsStr::new(JOURNAL), "package tree journal")
-        .map(|body| body.is_some())
-        .map_err(|_| recovery_refusal("package tree journal unavailable; retain evidence"))
-}
-
-/// Remove the tree journal only under `OperationOwner::Package` for a matching transaction.
-pub(super) fn clear_tree_journal(
-    guard: &CustomerTransitionGuard,
-    pending: &PackagePending,
-) -> Result<(), CustomerError> {
-    if guard.owner() != OperationOwner::Package {
-        return Err(recovery_refusal(
-            "clearing tree journal requires package transition owner",
-        ));
-    }
-    guard.revalidate()?;
-    if read_pending(guard.paths())?.as_ref() != Some(pending) {
-        return Err(recovery_refusal(
-            "pending record does not match tree journal clear target",
-        ));
-    }
-    if let Some(history) = read_history(guard.paths())?
-        && history.iter().any(|entry| &entry.pending != pending)
-    {
-        return Err(recovery_refusal(
-            "tree journal belongs to another transaction; retain evidence",
-        ));
-    }
-    super::transition_custody::clear_journal_file(
-        guard,
-        OsStr::new(JOURNAL),
-        "package tree journal",
-    )
-}
-
-/// Canonical validated evidence for the read-only reconciliation observation.
-pub(super) fn reconciliation_evidence(paths: &TransitionPaths) -> Result<Vec<u8>, CustomerError> {
-    let history =
-        read_history(paths)?.ok_or_else(|| recovery_refusal("package tree history is absent"))?;
-    serde_json::to_vec(&history)
-        .map_err(|_| recovery_refusal("cannot encode package tree evidence"))
-}
-
-fn valid_relative(path: &Path) -> bool {
-    path.components()
-        .all(|part| matches!(part, Component::Normal(_)))
-}
-
-fn validate(record: &Record) -> Result<(), CustomerError> {
-    if !record.parent.is_absolute()
-        || record
-            .parent
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
-        || !super::package::is_role(&record.root_name)
-        || record.root_name.contains('/')
-        || !valid_relative(&record.relative)
-        || record.parent_identity.1 == 0
-        || record.directory_parent_identity.1 == 0
-        || record.mount_id == 0
-        || record.nonce.iter().all(|byte| *byte == 0)
-        || !super::package::is_lowercase_sha256(&record.pending.old_hash)
-        || !super::package::is_lowercase_sha256(&record.pending.new_hash)
-        || record.pending.action == PackageAction::Remove
-        || match record.phase {
-            Phase::Intent => record.identity.is_some(),
-            Phase::Ready => record.identity.is_none_or(|id| id.1 == 0),
-        }
-    {
-        return Err(recovery_refusal("package tree journal identity is invalid"));
-    }
-    Ok(())
-}
-
-fn read_history(paths: &TransitionPaths) -> Result<Option<Vec<Record>>, CustomerError> {
-    let Some(body) = read_journal_body(paths, OsStr::new(JOURNAL), "package tree journal")? else {
-        return Ok(None);
-    };
-    if !body.ends_with('\n') {
-        return Err(recovery_refusal("package tree journal is incomplete"));
-    }
-    let mut entries: Vec<Record> = Vec::new();
-    let mut names = BTreeSet::new();
-    for line in body.lines() {
-        let entry: Record = serde_json::from_str(line)
-            .map_err(|_| recovery_refusal("package tree journal is malformed"))?;
-        validate(&entry)?;
-        if let Some(prior) = entries.last() {
-            if prior.pending != entry.pending
-                || prior.parent != entry.parent
-                || prior.parent_identity != entry.parent_identity
-                || prior.root_name != entry.root_name
-                || prior.mount_id != entry.mount_id
-            {
-                return Err(recovery_refusal("package tree transaction changed"));
-            }
-            match (prior.phase, entry.phase) {
-                (Phase::Intent, Phase::Ready) => {
-                    let mut expected = prior.clone();
-                    expected.phase = Phase::Ready;
-                    expected.identity = entry.identity;
-                    if expected != entry {
-                        return Err(recovery_refusal("package tree confirmation changed"));
-                    }
-                }
-                (Phase::Ready, Phase::Intent) => (),
-                _ => return Err(recovery_refusal("package tree journal sequence changed")),
-            }
-        } else if entry.phase != Phase::Intent || !entry.relative.as_os_str().is_empty() {
-            return Err(recovery_refusal("package tree root intent is absent"));
-        }
-        if entry.phase == Phase::Intent && !names.insert(entry.relative.clone()) {
-            return Err(recovery_refusal("package tree journal repeats a directory"));
-        }
-        entries.push(entry);
-    }
-    if entries.is_empty() {
-        return Err(recovery_refusal("package tree journal is empty"));
-    }
-    Ok(Some(entries))
-}
-
-fn persist(
-    guard: &CustomerTransitionGuard,
-    journal: &mut StageSlot,
-    record: &Record,
-) -> Result<(), CustomerError> {
-    let bytes =
-        serde_json::to_vec(record).map_err(|_| recovery_refusal("cannot encode tree journal"))?;
-    guard.revalidate()?;
-    journal
-        .revalidate()
-        .ok_or_else(|| recovery_refusal("tree journal identity changed"))?;
-    let file = journal.file_mut();
-    let used = file
-        .metadata()
-        .map_err(|_| recovery_refusal("tree journal unavailable"))?
-        .len();
-    if used
-        .checked_add(bytes.len() as u64)
-        .and_then(|n| n.checked_add(1))
-        .is_none_or(|n| n > MAX_JOURNAL_BODY_BYTES)
-    {
-        return Err(recovery_refusal("tree journal exceeds its limit"));
-    }
-    file.seek(SeekFrom::End(0))
-        .and_then(|_| file.write_all(&bytes))
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_all())
-        .map_err(|_| recovery_refusal("cannot persist tree journal; retain evidence"))?;
-    journal
-        .revalidate()
-        .ok_or_else(|| recovery_refusal("tree journal identity changed"))?;
-    journal
-        .sync_directory()
-        .ok_or_else(|| recovery_refusal("cannot sync tree journal directory"))?;
-    guard.revalidate()?;
-    if read_history(guard.paths())?
-        .and_then(|history| history.last().cloned())
-        .as_ref()
-        != Some(record)
-    {
-        return Err(recovery_refusal("tree journal readback changed"));
-    }
-    Ok(())
 }
 
 fn identity(file: &File) -> Result<Identity, CustomerError> {
