@@ -578,3 +578,95 @@ fn the_health_document_is_written_atomically_and_refuses_a_symlink() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn spill_pump_drains_huge_before_idle_within_single_budget() {
+    // Case 1 (legitimate): `huge` succeeds under budget and `idle` drains with remaining budget.
+    let config = pump_config_with_zram("/dev/zram0");
+    let mut runner = PumpRunner::new(config.clone(), PumpPolicy::default());
+    let seen = RefCell::new(Vec::new());
+    let counter = Cell::new(0u64);
+    let read = |_path: &Path| {
+        let v = counter.get();
+        counter.set(v + 4096);
+        Some(v)
+    };
+    let stopped = runner.step(
+        |path, value| {
+            seen.borrow_mut().push((
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                value.to_string(),
+            ));
+            Ok(String::new())
+        },
+        read,
+        || Duration::from_secs(1),
+    );
+    assert!(!stopped);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            ("idle".to_string(), "60".to_string()),
+            ("writeback_limit".to_string(), "8192".to_string()),
+            ("writeback".to_string(), "huge".to_string()),
+            ("writeback".to_string(), "idle".to_string()),
+        ]
+    );
+    assert_eq!(runner.health().state, PumpState::Bound);
+    assert_eq!(runner.health().last_cycle_mib, Some(16));
+
+    // Case 2 (budget exhaustion on `huge`): stops before `idle` so per-tick budget is never exceeded.
+    let mut runner_eio = PumpRunner::new(config.clone(), PumpPolicy::default());
+    let seen_eio = RefCell::new(Vec::new());
+    let stopped_eio = runner_eio.step(
+        |path, value| {
+            let attr = path.file_name().unwrap().to_string_lossy().into_owned();
+            seen_eio.borrow_mut().push((attr.clone(), value.to_string()));
+            if attr == "writeback" && value == "huge" {
+                Err(io::Error::other("Input/output error"))
+            } else {
+                Ok(String::new())
+            }
+        },
+        |_| Some(0),
+        || Duration::from_secs(1),
+    );
+    assert!(!stopped_eio);
+    assert_eq!(
+        *seen_eio.borrow(),
+        vec![
+            ("idle".to_string(), "60".to_string()),
+            ("writeback_limit".to_string(), "8192".to_string()),
+            ("writeback".to_string(), "huge".to_string()),
+        ]
+    );
+
+    // Case 3 (unsupported `huge` EINVAL): tolerates EINVAL and proceeds to `idle`.
+    let mut runner_einval = PumpRunner::new(config, PumpPolicy::default());
+    let seen_einval = RefCell::new(Vec::new());
+    let stopped_einval = runner_einval.step(
+        |path, value| {
+            let attr = path.file_name().unwrap().to_string_lossy().into_owned();
+            seen_einval
+                .borrow_mut()
+                .push((attr.clone(), value.to_string()));
+            if attr == "writeback" && value == "huge" {
+                Err(io::Error::other("Invalid argument"))
+            } else {
+                Ok(String::new())
+            }
+        },
+        |_| Some(0),
+        || Duration::from_secs(1),
+    );
+    assert!(!stopped_einval);
+    assert_eq!(
+        *seen_einval.borrow(),
+        vec![
+            ("idle".to_string(), "60".to_string()),
+            ("writeback_limit".to_string(), "8192".to_string()),
+            ("writeback".to_string(), "huge".to_string()),
+            ("writeback".to_string(), "idle".to_string()),
+        ]
+    );
+}

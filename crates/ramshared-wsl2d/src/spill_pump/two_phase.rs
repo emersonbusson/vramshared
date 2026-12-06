@@ -336,5 +336,94 @@ fn run_huge_cycle(
     (outcome, sample, done)
 }
 
+/// Direct `CONFIG_ZRAM_TRACK_ENTRY_ACTIME` tick that drains incompressible
+/// `huge` pages before aged `idle` pages under one shared per-tick budget.
+///
+/// Order contract:
+/// 1. `idle = <idle_seconds>` (if refused, returns `ProactiveUnavailable` so
+///    the runner activates the two-phase aging fallback).
+/// 2. `writeback_limit = <budget_pages>` (bounds both triggers together).
+/// 3. `writeback = huge` (tolerating `EINVAL`; stopping immediately on `EIO`
+///    budget exhaustion or any non-`EINVAL` tier error).
+/// 4. `writeback = idle` (only if `huge` left budget remaining).
+pub(super) fn tick_direct_huge_and_idle(
+    config: &PumpConfig,
+    policy: &PumpPolicy,
+    write: WriteFn<'_>,
+    read_counter: ReadCounterFn<'_>,
+    now: NowFn<'_>,
+) -> (TickOutcome, Option<PumpCycleSample>) {
+    let Some(zram_device) = config.target() else {
+        return (
+            TickOutcome {
+                writeback: WritebackOutcome::NoTarget,
+                written: 0,
+                idle_fallback: false,
+            },
+            None,
+        );
+    };
+    if write(&sysfs_path(&zram_device, "idle"), &config.idle_seconds.to_string()).is_err() {
+        return (
+            TickOutcome {
+                writeback: WritebackOutcome::ProactiveUnavailable,
+                written: 0,
+                idle_fallback: true,
+            },
+            None,
+        );
+    }
+    if let Err(error) = write(
+        &sysfs_path(&zram_device, "writeback_limit"),
+        &config.budget_pages.to_string(),
+    ) {
+        return (
+            TickOutcome {
+                writeback: WritebackOutcome::Failed(format!("writeback_limit: {error}")),
+                written: 1,
+                idle_fallback: false,
+            },
+            None,
+        );
+    }
+
+    let counter_path = sysfs_path(&zram_device, "bd_stat");
+    let before = read_counter(&counter_path);
+    let started = now();
+    let huge_res = write(&sysfs_path(&zram_device, "writeback"), "huge");
+    let huge_outcome = classify_writeback(&huge_res);
+    let (final_outcome, written) = match huge_outcome {
+        WritebackOutcome::BudgetExhausted => (WritebackOutcome::BudgetExhausted, 3),
+        WritebackOutcome::Failed(ref msg) if is_unsupported_mode_error(msg) => {
+            let idle_res = write(&sysfs_path(&zram_device, "writeback"), "idle");
+            (classify_writeback(&idle_res), 4)
+        }
+        WritebackOutcome::Failed(msg) => (WritebackOutcome::Failed(msg), 3),
+        WritebackOutcome::Completed => {
+            let idle_res = write(&sysfs_path(&zram_device, "writeback"), "idle");
+            (classify_writeback(&idle_res), 4)
+        }
+        other => (other, 3),
+    };
+    let elapsed = now().saturating_sub(started);
+    let after = read_counter(&counter_path);
+    let sample = measure_cycle(
+        before,
+        after,
+        elapsed,
+        config.budget_pages,
+        policy,
+        &final_outcome,
+    );
+    (
+        TickOutcome {
+            writeback: final_outcome,
+            written,
+            idle_fallback: false,
+        },
+        sample,
+    )
+}
+
 #[cfg(test)]
 mod tests;
