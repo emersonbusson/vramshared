@@ -336,6 +336,13 @@ pub fn read_hardware_health(path: &Path) -> Result<Option<HardwareHealth>, Healt
     }
     let verdict = HardwareVerdict::parse(required_string(&map, "verdict")?)
         .ok_or(HealthError::Malformed("hardware health verdict is unknown"))?;
+    if verdict == HardwareVerdict::Clean
+        && (mce_kill_count > 0 || sigbus_mceerr_count > 0 || unclean_marker_present)
+    {
+        return Err(HealthError::Malformed(
+            "hardware health verdict clean contradicts recorded fault counters",
+        ));
+    }
     Ok(Some(HardwareHealth {
         boot_id: boot_id.to_string(),
         boots_scanned,
@@ -838,5 +845,125 @@ mod tests {
             token_read_failure(&io::Error::from(io::ErrorKind::InvalidData)),
             "token_untrusted"
         );
+    }
+
+    #[test]
+    fn pump_health_schema_round_trip_matches_daemon_producer_envelope() {
+        let dir = temp_dir("pump-health-contract");
+        let path = dir.join("pump-health.json");
+        for (state_wire, expected_state, last_mib, eff_mbs, p99_ms, slow) in [
+            (
+                "bound",
+                PumpState::Bound,
+                Some(32u64),
+                Some(42u32),
+                Some(85u64),
+                0u8,
+            ),
+            (
+                "degraded",
+                PumpState::Degraded,
+                Some(32),
+                Some(3),
+                Some(9_000),
+                3,
+            ),
+            ("tier_lost", PumpState::TierLost, None, None, None, 0),
+            ("pump_stopped", PumpState::PumpStopped, None, None, None, 0),
+        ] {
+            let producer_doc = serde_json::json!({
+                "schema_version": 1,
+                "state": state_wire,
+                "last_cycle_mib": last_mib,
+                "effective_mib_per_s": eff_mbs,
+                "p99_cycle_ms": p99_ms,
+                "consecutive_slow_cycles": slow,
+            });
+            fs::write(&path, serde_json::to_string(&producer_doc).unwrap()).unwrap();
+            let parsed = read_pump_health(&path)
+                .unwrap()
+                .expect("valid producer pump-health envelope must parse");
+            assert_eq!(parsed.state, expected_state);
+            assert_eq!(parsed.last_cycle_mib, last_mib);
+            assert_eq!(parsed.effective_mib_per_s, eff_mbs);
+            assert_eq!(parsed.p99_cycle_ms, p99_ms);
+            assert_eq!(parsed.consecutive_slow_cycles, slow);
+        }
+
+        // Refusal: unknown field or wrong schema_version must fail closed.
+        let bad_schema = serde_json::json!({
+            "schema_version": 2,
+            "state": "bound",
+            "last_cycle_mib": null,
+            "effective_mib_per_s": null,
+            "p99_cycle_ms": null,
+            "consecutive_slow_cycles": 0,
+        });
+        fs::write(&path, serde_json::to_string(&bad_schema).unwrap()).unwrap();
+        assert!(matches!(
+            read_pump_health(&path),
+            Err(HealthError::Malformed(_))
+        ));
+
+        let extra_key = serde_json::json!({
+            "schema_version": 1,
+            "state": "bound",
+            "last_cycle_mib": 16,
+            "effective_mib_per_s": 20,
+            "p99_cycle_ms": 50,
+            "consecutive_slow_cycles": 0,
+            "unexpected_key": true,
+        });
+        fs::write(&path, serde_json::to_string(&extra_key).unwrap()).unwrap();
+        assert!(matches!(
+            read_pump_health(&path),
+            Err(HealthError::Malformed(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardware_health_schema_round_trip_matches_classifier_envelope() {
+        let dir = temp_dir("hardware-health-contract");
+        let path = dir.join("hardware-health.json");
+        let producer_doc = serde_json::json!({
+            "schema_version": 1,
+            "generated_at_ms": 1_795_470_000_000u64,
+            "boot_id": "31844c8c-82f2-4583-8e1b-d1153639d6b1",
+            "window": "32 boots / 7 days",
+            "boots_scanned": 5,
+            "mce_kill_count": 0,
+            "sigbus_mceerr_count": 0,
+            "unclean_marker_present": false,
+            "whea_event_count": null,
+            "journal": "available",
+            "verdict": "clean",
+        });
+        fs::write(&path, serde_json::to_string(&producer_doc).unwrap()).unwrap();
+        let parsed = read_hardware_health(&path)
+            .unwrap()
+            .expect("valid hardware-health.sh envelope must parse");
+        assert_eq!(parsed.verdict, HardwareVerdict::Clean);
+        assert_eq!(parsed.whea_event_count, None);
+        assert_eq!(parsed.boots_scanned, 5);
+
+        // Refusal: contradictory `clean` verdict with nonzero MCE count must be rejected.
+        let mut contradictory = producer_doc.clone();
+        contradictory["mce_kill_count"] = serde_json::json!(1);
+        fs::write(&path, serde_json::to_string(&contradictory).unwrap()).unwrap();
+        assert!(matches!(
+            read_hardware_health(&path),
+            Err(HealthError::Malformed(_))
+        ));
+
+        // Refusal: unknown verdict must be rejected.
+        let mut bad_verdict = producer_doc;
+        bad_verdict["verdict"] = serde_json::json!("unknown_verdict");
+        fs::write(&path, serde_json::to_string(&bad_verdict).unwrap()).unwrap();
+        assert!(matches!(
+            read_hardware_health(&path),
+            Err(HealthError::Malformed(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
