@@ -18,7 +18,7 @@
 //! Mounts tiers by `swapon` priority and unmounts in reverse order.
 
 mod supervisor_status;
-pub(in crate::cascade) use supervisor_status::supervisor_status_shape_is_valid;
+pub(crate) use supervisor_status::supervisor_status_shape_is_valid;
 
 pub(in crate::cascade) use ramshared_tier::TierPriorities;
 #[allow(unused_imports)]
