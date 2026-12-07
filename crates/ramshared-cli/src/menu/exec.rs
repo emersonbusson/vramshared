@@ -91,12 +91,12 @@ pub(crate) fn wait_for_continue<R: BufRead, W: Write + ?Sized>(
     let ok = exit == ExitCode::SUCCESS;
     let status = match (ok, lang) {
         (true, Language::En) => "\x1b[32mCommand completed cleanly.\x1b[0m",
-        (true, Language::PtBr) => "\x1b[32mComando concluido com sucesso.\x1b[0m",
+        (true, Language::PtBr) => "\x1b[32mComando concluído com sucesso.\x1b[0m",
         (false, Language::En) => {
             "\x1b[33mCommand returned a non-zero status (check output above; some actions require sudo).\x1b[0m"
         }
         (false, Language::PtBr) => {
-            "\x1b[33mComando retornou erro (veja a saida acima; algumas acoes exigem sudo).\x1b[0m"
+            "\x1b[33mComando retornou erro (veja a saída acima; algumas ações exigem sudo).\x1b[0m"
         }
     };
     let prompt = match lang {
