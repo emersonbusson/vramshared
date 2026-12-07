@@ -115,13 +115,28 @@ Inspect live status, launch the interactive TUI, or stream JSONL telemetry::
     $ ramshared monitor --compact
     $ ramshared monitor --jsonl --output /var/log/ramshared/monitor.jsonl --heartbeat /run/ramshared/heartbeat.json
 
-``ramshared top`` displays real-time Tier 1 ZRAM compression (distinguishing
-zero-resident or spilled-to-origin states from unmeasured telemetry), the
-active RamShared CUDA/PTX LZ4 worker alongside a 6-second stabilized list of
-Windows host WDDM PIDs, physical/logical VRAM slab occupancy, and live
-operation banners during signed upgrades or multi-tier stress runs. Pressing
-``[l]`` toggles English / Português (Brasil); ``[p]`` opens the pressure view
-and ``[d]`` opens details.
+``ramshared top`` adapts fail-closed to the host's lifecycle state instead of
+displaying misleading error screens before setup:
+
+* **NOT INSTALLED (cyan):** shows live host RAM/swap, tier overview, and exact
+  setup commands (``ramshared check``, ``ramshared menu``,
+  ``sudo ramshared install --plan``).
+* **IN PROGRESS / UPGRADING (cyan):** renders the live ``ACTIVE OPERATION``
+  progress banner (step counter and elapsed time) during installation, upgrade,
+  or bounded stress runs.
+* **STANDBY / STOPPING (yellow):** indicates a sealed installation that is
+  intentionally stopped or performing an ordered swapoff drain.
+* **HEALTHY / DEGRADED / BLOCKED (green / yellow / red):** live dashboard once
+  active, strictly preserving red ``BLOCKED`` verdicts on ghost swap, stale
+  telemetry, or faulted stress/benchmark runs.
+
+In live mode, ``ramshared top`` displays real-time Tier 1 ZRAM compression
+(accounting for both backed origin bytes and deduplicated ``same_pages`` so
+fully spilled ZRAM reports ``0 B in RAM (<backed> on origin)`` rather than
+unmeasured telemetry), the active RamShared CUDA/PTX LZ4 worker alongside a
+6-second stabilized list of Windows host WDDM PIDs, and physical/logical VRAM
+slab occupancy. Pressing ``[l]`` toggles English / Português (Brasil); ``[p]``
+opens the pressure view and ``[d]`` opens details.
 
 Export a bounded (<= 16 MiB, redacted) diagnostic bundle or summarize an event log::
 

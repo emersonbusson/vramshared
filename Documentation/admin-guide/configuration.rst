@@ -21,8 +21,8 @@ Core CLI verbs:
 
 * Lifecycle & installation: ``install``, ``setup``, ``boot``, ``up``, ``down``,
   ``demote``, ``migrate-cascade``, ``swap-rebalance``, ``ensure-origin``,
-  ``ensure-guardian``, ``service``, ``package``
-* Diagnostics & telemetry: ``check``, ``doctor``, ``status``, ``top``,
+  ``ensure-guardian``, ``service``, ``package``, ``release-sync``
+* Diagnostics & telemetry: ``menu``, ``check``, ``doctor``, ``status``, ``top``,
   ``monitor``, ``diagnose``
 * Configuration & testing: ``config``, ``run``, ``session``, ``supervise``,
   ``recover``, ``stress``, ``bench``
@@ -73,6 +73,8 @@ Configuration & State Files
 | ``/run/ramshared/lifecycle-binding.json``| cascade boot     | Sealed release/device identity binding for active swap |
 +------------------------------------------+------------------+-------------------------------------------+
 | ``/run/ramshared/demote-status.json``    | ``ramsharedd``   | Demote counters and pending age           |
++------------------------------------------+------------------+-------------------------------------------+
+| ``/run/ramshared/operation-progress.json`` | ``ramshared``  | Live step progress for install, teardown, and stress banners in ``ramshared top`` |
 +------------------------------------------+------------------+-------------------------------------------+
 
 Exit Codes

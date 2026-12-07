@@ -6,12 +6,11 @@
 # File: packaging/arch/PKGBUILD
 # Maintainer: Emerson Busson
 pkgname=ramshared
-pkgver=1.0.7
+pkgver=1.0.8
 pkgrel=1
 pkgdesc="Hardware-accelerated VRAM memory tiering & low-level kernel block drivers"
-# AUD-42: only architectures the product has qualified are advertised. A
-# buildable-but-unqualified arch must not appear here, or an aarch64 user
-# installs a package the support matrix does not stand behind.
+# Only advertise architectures the release has qualified, so users never
+# install a package outside the verified support matrix.
 arch=('x86_64')
 url="https://github.com/emersonbusson/vramshared"
 license=('GPL2')
@@ -24,9 +23,8 @@ optdepends=(
 )
 install=ramshared.install
 source=("$pkgname-$pkgver.tar.gz::https://github.com/emersonbusson/vramshared/archive/refs/tags/v$pkgver.tar.gz")
-# AUD-42: `sha256sums=('SKIP')` is an unverified download. The release
-# archive digest is pinned at release time by the operator/CI that publishes
-# the tag; a missing pin fails the build rather than silently skipping it.
+# Never use `sha256sums=('SKIP')`: pin the release archive digest at release
+# time and fail closed if the digest is missing.
 _source_sha256="${RAMSHARED_SOURCE_SHA256:?set RAMSHARED_SOURCE_SHA256 to the pinned digest of the v${pkgver} source archive}"
 sha256sums=("${_source_sha256}")
 

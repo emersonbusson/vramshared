@@ -14,15 +14,26 @@ Linux and WSL2. It places idle GPU VRAM (with GPU-side CUDA/PTX LZ4
 compression) as a volatile, bounded, write-through read cache between
 compressed RAM (`zram`) and an authoritative SSD origin.
 
-## Live Demo (`ramshared top`)
+## Live Demo (`ramshared top` & `ramshared menu`)
 
-![RamShared live signed upgrade, safe swap drain, and 3-tier cascade stress](assets/ramshared-top-demo.gif)
+https://github.com/user-attachments/assets/c3cab228-a013-40be-b0f2-78dc820f84ee
 
-*Real terminal capture on an 11.7 GiB WSL2 guest with NVIDIA RTX 2060 (6 GiB VRAM):
-signed live upgrade (`v1.0.6-rc.31 -> v1.0.6-rc.32`) with swapoff-first drain
-and flicker-free in-place TUI handoff, followed by a 10m 45s sustained 3-tier
-fill, compression, GPU VRAM cache saturation, self-healing cache recovery,
-4.82 GiB SHA-256 bit-exact verification (0 mismatches), and post-stress drain.*
+*Full `3m 48s` 1080p real-terminal capture (`v1.0.8-rc.2`, clean tree `0a30a61e`, 11.7 GiB WSL2 guest + NVIDIA RTX 2060 6 GiB VRAM):
+fail-closed lifecycle states (`STANDBY` -> `NOT INSTALLED` -> live `IN PROGRESS` signed
+installation banner -> `HEALTHY`), interactive `ramshared menu` in English and
+Português (Brasil) with `/` live filter and confirmation modal, `ramshared top`
+hotkeys (`[p]`/`[d]`/`[?]`/`[l]`), live 3-tier stress wave (`3,584 MiB`, `3,457 MiB` Tier 1 ZRAM
+at `3.29:1`–`3.47:1`, `416.1 MiB` GPU VRAM slab compressing `1.02 MiB -> 0.21 MiB` at `4.93:1`,
+`0/66` stale GPU telemetry ticks, `3,584 MiB` SHA-256 bit-exact readback with `0` mismatches),
+and post-stress `ramshared status` + `ramshared down --plan [SAFE]`.
+[Direct 1080p MP4 download](https://github.com/emersonbusson/vramshared/releases/download/v1.0.8/ramshared-v1.0.8-demo-1080p.mp4).*
+
+<details>
+<summary>Compact auto-playing preview (GIF, 2.2 MiB)</summary>
+
+![RamShared v1.0.8 live lifecycle states, interactive command hub, and 3-tier cascade stress](assets/ramshared-top-demo.gif)
+
+</details>
 
 ## Architecture
 
@@ -44,17 +55,23 @@ Tier 3 (prio -2)    OS / WSL2 fallback disk swap (last-resort overflow)
   pressure need headroom.
 - **Process-isolated GPU worker & CUDA/PTX LZ4 codec:** CUDA/NVML/Vulkan/DXG
   calls run inside a dedicated child worker with continuous `poll(2)` host GPU
-  catalog streaming and calibrated WDDM codec deadlines (`120 ms` codec /
-  `180 ms` cache read / `350 ms` IPC), so a driver reset or transient WDDM
-  stall never blocks the block server.
-- **Two-phase ZRAM spill pump:** In `writeback` posture, `ramsharedd` drains
-  incompressible `huge` pages before aged `idle` pages within a single bounded
-  per-tick budget, keeping Tier 1 dense instead of filling RAM with
-  incompressible pages.
-- **Swapoff-first teardown & live signed upgrades:** `ramshared down --plan`
-  verifies resident RAM headroom before draining; `ramshared install` performs
-  OpenPGP-verified live upgrades with swapoff-first drain, atomic release
-  switching, and automatic flicker-free `ramshared top` in-place re-exec.
+  catalog streaming, urgent `3 s` heartbeat yielding inside the `5 s` freshness
+  window, pre-inline status publication, and calibrated WDDM codec deadlines
+  (`120 ms` codec / `180 ms` cache read / `350 ms` IPC), so sustained writeback
+  or transient driver stalls never starve telemetry or block the block server.
+- **Two-phase ZRAM spill pump & cold `zstd` recompression:** In `writeback`
+  posture, `ramsharedd` uses responsive micro-batches (`16 MiB` @ `1 s`
+  elevated, `24 MiB` @ `500 ms` saturated) to drain incompressible `huge` pages
+  before aged `idle` pages and triggers per-epoch `CONFIG_ZRAM_MULTI_COMP` cold
+  `zstd` recompression (`type=idle threshold=2048`), keeping Tier 1 dense and
+  writeback tail latency bounded.
+- **Swapoff-first teardown, live signed upgrades & lifecycle-aware TUI:**
+  `ramshared down --plan` verifies resident RAM headroom before draining;
+  `ramshared install` performs OpenPGP-verified live upgrades with swapoff-first
+  drain, atomic release switching, and automatic flicker-free `ramshared top`
+  in-place re-exec; `ramshared top` distinguishes `NOT INSTALLED`, `IN PROGRESS`
+  / `UPGRADING`, `STANDBY` / `STOPPING`, and `HEALTHY` states while preserving
+  strict fail-closed `BLOCKED` verdicts on real faults.
 - **Safe Rust control plane:** `ramshared` and `ramsharedd` enforce
   `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]` with FFI confined to
   dedicated provider crates (`ramshared-cuda`, `ramshared-vulkan`, `ramshared-dxg`).
@@ -62,30 +79,31 @@ Tier 3 (prio -2)    OS / WSL2 fallback disk swap (last-resort overflow)
 ## Effective Memory Multiplication
 
 Measured live on an **11.7 GiB WSL2 guest** (`6.18.64.1-microsoft-standard-WSL2`)
-with an **NVIDIA RTX 2060 (6 GiB VRAM)** during a sustained 645.6 s (`10m 45s`)
-three-tier stress run (`realistic` entropy: 60% compressible, 25% medium, 15%
-incompressible):
+with an **NVIDIA GeForce RTX 2060 (6 GiB VRAM)** running `v1.0.8-rc.2` (`0a30a61e`,
+`recomp_algorithm=#1: [zstd]` armed) during a `259.76 s` (`4m 20s`) cgroup-bounded
+(`memory.max=768M`) three-tier realistic-entropy stress run (`60%` compressible,
+`25%` medium, `15%` incompressible):
 
 | Layer | Physical Footprint | Peak Logical / Absorbed | Measured Compression | Effective Memory / Acceleration Gain |
 | --- | --- | --- | --- | --- |
-| **Guest RAM** | `11.7 GiB` VM cap | Base working set | `1.00:1` | Held `>= 2.65 GiB` free throughout (`7.1 GiB` free immediately after drop) |
-| **Tier 1 — ZRAM (`prio 200`)** | `1.10 GiB` host RAM (`mem_used`) at peak dense fill | `4.00 GiB` (`4,096 MiB`, `100%` of tier) | **`3.56:1`** (`3.8 GiB -> 1.1 GiB`) | **`+2.70 GiB` net extra logical RAM** from `1.10 GiB` physical RAM |
-| **Tier 2 — GPU VRAM CUDA/PTX LZ4 + SSD Origin (`writeback`)** | `416.1 MiB` GPU VRAM slab (volatile) + `4.0 GiB` SSD origin | `1,248 MiB` (`1.22 GiB`) spilled from ZRAM & read back; peak **`416.9 MiB`** (`99.98%`) VRAM slab | **`2.16:1 – 3.68:1`** GPU CUDA/PTX LZ4 | Drained `huge_pages` from `194,900 -> 114` out of Tier 1 RAM; `416 MiB` VRAM slab holds `~900 MiB–1.5 GiB` compressed logical pages (`216` VRAM cache hits, `0` codec timeouts) |
-| **Tier 3 — Fallback Swap (`prio -2`)** | `8.0 GiB` disk partition | Peak **`2,091 MiB`** (`+1,373 MiB` overflow above `718 MiB` baseline) | `1.00:1` | Last-resort overflow; `0` premature spills while upper tiers had free space; drained `-1,025 MiB` cleanly post-drop |
+| **Guest RAM** | `11.7 GiB` VM cap (`768 MiB` stress cgroup cap) | Base working set (`min MemAvailable = 3,893 MiB`) | `1.00:1` | `control_state = HEALTHY` across `216/216` ticks (`0` `CRITICAL`/`EMERGENCY`); `5.53 GiB` (`5,665 MiB`) available after `294.4 ms` drop |
+| **Tier 1 — ZRAM (`prio 200`, `lzo-rle` primary; `zstd` cold recomp armed)** | `1.00 GiB` host RAM (`1,003 MiB` `mem_used`) | **`4.00 GiB`** (`4,096 MiB`, **`99%`** of `4.0 GiB` tier; `3,317 MiB` resident + `782 MiB` backed) | **`3.48:1`** (`lzo-rle` at peak: `3,317 -> 952 MiB`) | **`+2.26 GiB` net extra logical RAM** from `1.00 GiB` physical RAM (`119.1 MB/s` peak / `49.2 MB/s` avg; `huge_pages` drained down to `14,373`) |
+| **Tier 2 — GPU VRAM CUDA/PTX LZ4 + SSD Origin (`writeback`)** | `416.1 MiB` GPU VRAM slab (volatile) + `4.0 GiB` SSD origin | **`292.19 MiB`** live cached payload in VRAM (**`70.2%`** of slab, **`164`** VRAM hits); **`782 MiB`** peak backed to `/dev/nbd0` (`400 MiB` written in wave @ `11.4 MB/s`) | **`4.93:1`** CUDA/PTX LZ4 on compressible blocks; `1:1` raw fallback on ZRAM-spilled incompressible `huge` pages | Absorbed incompressible spills out of Tier 1 while serving **`164` VRAM read hits** with `0` codec/timeout/integrity errors (`215/216` ticks `ACTIVE`) |
+| **Tier 3 — Fallback Swap (`prio -2`)** | `8.0 GiB` disk partition | **`1,105 MiB`** peak (`13%`, **`+385 MiB`** overflow above `720 MiB` baseline; `396 MiB` written @ `42.8 MB/s` peak) | `1.00:1` | Last-resort overflow engaged only once Tier 1 reached `99%` (`0` premature spills while upper tiers had free space) |
 
-- **Combined addressable memory on this 11.7 GiB guest:** `11.7 GiB RAM + 4.0 GiB ZRAM + 8.0 GiB Fallback = 23.7 GiB` (`2.0x` raw VM RAM), plus `4.0 GiB` SSD-authoritative writeback backing accelerated by a `416 MiB` GPU CUDA/PTX LZ4 read-through cache.
-- **Honest capacity boundary:** GPU VRAM is strictly a volatile read-through accelerator over the authoritative SSD origin and is never counted as durable swap capacity.
+- **Combined addressable memory on this 11.7 GiB guest:** `11.7 GiB RAM + 4.0 GiB ZRAM + 8.0 GiB Fallback = 23.7 GiB` (`2.0x` raw VM RAM), plus `4.0 GiB` SSD-authoritative writeback backing accelerated by a `416.1 MiB` GPU CUDA/PTX LZ4 read-through cache.
+- **Honest capacity & contention boundaries:** GPU VRAM is strictly a volatile read-through accelerator over the authoritative SSD origin and is never counted as durable swap capacity. When Tier 2 NBD writeback and Tier 3 SSD swap contend simultaneously on the same shared WSL2 VHDX (`42.8 MB/s` SSD + `11.4 MB/s` NBD), `1/216` monitor ticks observed a transient `5,767 ms` GPU telemetry age spike (`writeback_p99_ms` rose from `3,197 ms` to `5,216 ms` at `4 MiB/s`), which cleanly triggered `safety_halt` before Tier 3 exceeded `13%`.
 
 ## Verified Hardware Qualification Summary
 
-Host: WSL2 `6.18.64.1-microsoft-standard-WSL2` (`11.7 GiB` guest RAM, RTX 2060 6 GiB VRAM, `writeback` posture, `v1.0.6-rc.32`, clean source tree `6deccbd6`).
+Host: WSL2 `6.18.64.1-microsoft-standard-WSL2` (`11.7 GiB` guest RAM, NVIDIA GeForce RTX 2060 6 GiB VRAM, `writeback` posture, `v1.0.8-rc.2`, clean source tree `0a30a61e`, `recomp_algorithm=#1: [zstd]` armed).
 
 | Category | Metric | Measured Result |
 | --- | --- | --- |
-| **1. Workload & Capacity** | Sustained duration & verified payload | `645.6 s` (`10m 45s`), `4,936 MiB` peak allocated, `5,647 MiB` peak combined swap (`Tier 1: 4,096 MiB / 100%`, `Tier 2 origin: 1,248 MiB written & read`, `Tier 2 VRAM slab: 416.9 / 417 MiB / 99.98%`, `Tier 3 fallback: 2,091 MiB / +1,373 MiB delta`) |
-| **2. Speed & Transfer Latency** | Tier throughput & probe latency | Tier 1 ZRAM peak `118.0 MiB/s` (`32.5 MiB/s` avg); Tier 2 NBD origin `11.7 MiB/s` peak (`8.2 MiB/s` avg); Tier 3 fallback `77.8 MiB/s` peak; allocation probe `p50 = 0.0008 ms`, `p90 = 0.0013 ms`, `p99 = 0.0037 ms`, `max = 0.0177 ms`; buffer drop `806.9 ms` |
-| **3. Pressure & Stalls** | Reclaim discipline & self-healing | `min MemAvailable = 2,647 MiB`; `tier3_spill_with_free_upper_tiers = 0`; `kernel_d_state_hung_tasks = 0`; GPU cache paused cleanly under transient PSI full spike while SSD origin served `100%` of reads, then auto-rearmed to `ACTIVE` mid-stress |
-| **4. Integrity & Stability** | End-to-end correctness & host safety | **SHA-256 bit-exact:** `122` chunks / `5,175,771,136 bytes` (`4.82 GiB`) verified, **`0` mismatches**; GPU codec `0` timeouts, `0` integrity errors, `0` decode errors; `0` dmesg faults; unchanged `boot_id` and container runtime PID — **Verdict: `PASS_ZERO_PANIC`** |
+| **1. Workload & Capacity** | Three-tier residency (`259.76 s` bounded run) | `5,194 MiB` peak combined swap (`Tier 1 ZRAM: 4,096 MiB / 99%` @ `3.48:1` `lzo-rle`; `Tier 2 NBD origin: 782 MiB` peak backed / `400 MiB` written in wave; `Tier 2 VRAM cache: 292.19 MiB` live cached payload inside `416.1 MiB` slab / `70.2%` occupancy / `164` hits; `Tier 3 fallback SSD: 720 -> 1,105 MiB` / `13%` / `+385 MiB` delta) |
+| **2. Speed & Transfer Latency** | Tier throughput & writeback tail | Tier 1 ZRAM `119.1 MB/s` peak (`49.2 MB/s` avg, `3,794 MiB` written); Tier 2 NBD `11.4 MB/s` peak (`5.1 MB/s` avg; `writeback_p99_ms = 3,197–3,988 ms` without SSD contention, `5,216 ms` during simultaneous SSD writeback); Tier 3 fallback SSD `42.8 MB/s` peak (`396 MiB` written); allocation probe `p50 = 0.0010 ms`, `p99 = 0.0024 ms`, `max = 0.0024 ms`; buffer drop `294.4 ms` |
+| **3. Pressure & Stalls** | Control-plane stability & freshness | `control_state = HEALTHY` on `216/216` ticks (`min MemAvailable = 3,893 MiB`, `0` `CRITICAL`/`EMERGENCY`); `GPU Cache = ACTIVE` on `215/216` ticks (`1/216` transient `5,767 ms` stale tick under simultaneous `42.8 MB/s` SSD + `11.4 MB/s` NBD VHDX contention); `tier3_spill_with_free_upper_tiers = 0`; `kernel_d_state_hung_tasks = 0` |
+| **4. Integrity & Stability** | End-to-end correctness & host safety | **SHA-256 bit-exact:** `52` chunks / `1,856.0 MiB` verified (`0` mismatches; plus `3,584.0 MiB` / `0` mismatches in the video wave); GPU codec `0` timeouts, `0` integrity errors, `0` decode errors; `0` kernel faults in test window; `BINARY_MATCH=PASS`, `topology_ok=true`, unchanged `boot_id` and container runtime PID — **Verdict: `PASS_ZERO_PANIC`** |
 
 ## Requirements
 
@@ -157,9 +175,9 @@ Release bundles and packages (`.deb`, `.rpm`, sealed Linux bundle) are built
 from a single payload manifest (`scripts/package/package-payload-manifest.sh`):
 
 ```bash
-RAMSHARED_PACKAGE_VERSION=v1.0.7 ./scripts/package/build-linux-bundle.sh
-./scripts/package/build-deb-package.sh v1.0.7
-./scripts/package/build-rpm-package.sh v1.0.7
+RAMSHARED_PACKAGE_VERSION=v1.0.8 ./scripts/package/build-linux-bundle.sh
+./scripts/package/build-deb-package.sh v1.0.8
+./scripts/package/build-rpm-package.sh v1.0.8
 ```
 
 ## Documentation
