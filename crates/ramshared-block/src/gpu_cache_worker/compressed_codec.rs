@@ -24,16 +24,16 @@ use crate::gpu_worker_slab_bridge::GpuWorkerSlabBridge;
 
 use super::{GpuCacheWorker, GpuWorkerConfig, RUNTIME_FREE_BUFFER_BYTES};
 
-/// Codec-operation sub-deadline inside the 50 ms cache-read budget (DT-3).
+/// Codec-operation sub-deadline inside the 180 ms cache-read budget (DT-3).
 ///
 /// Bounds **admission and inter-step continuation only**. It cannot preempt a
 /// blocked driver call: a provider call that never returns is already outside
 /// what this worker can bound, and claiming otherwise would be a false
 /// guarantee. A codec step that exceeds its slice reports `TimedOut` and the
 /// raw path or a miss serves instead (DT-11).
-pub const CODEC_SUBDEADLINE: Duration = Duration::from_millis(20);
+pub const CODEC_SUBDEADLINE: Duration = ramshared_vram::device_codec::CODEC_SUBDEADLINE;
 /// Overall cache-read budget the codec sub-deadline sits inside (DT-3).
-pub const CACHE_READ_BUDGET: Duration = Duration::from_millis(50);
+pub const CACHE_READ_BUDGET: Duration = Duration::from_millis(180);
 
 fn codec_error_text(error: &CodecError) -> String {
     match error {

@@ -18,7 +18,7 @@
 //! Mounts tiers by `swapon` priority and unmounts in reverse order.
 
 mod supervisor_status;
-pub(in crate::cascade) use supervisor_status::supervisor_status_shape_is_valid;
+pub(crate) use supervisor_status::supervisor_status_shape_is_valid;
 
 pub(in crate::cascade) use ramshared_tier::TierPriorities;
 #[allow(unused_imports)]
@@ -271,7 +271,9 @@ pub(in crate::cascade) use snapshot::{
     stress_continuation_from_snapshot, stress_readiness_from_snapshot, topology_facts,
     utilization_record,
 };
-pub use snapshot::{build_cascade_snapshot, stress_continuation, stress_readiness};
+pub use snapshot::{
+    build_cascade_snapshot, stress_continuation, stress_readiness, writeback_posture_active,
+};
 
 mod status_view;
 pub use status_view::status;

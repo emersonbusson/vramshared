@@ -302,3 +302,56 @@ fn observation_projection_and_posture_binding_filter_honestly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn root_status_view_contract_rejects_unknown_fields_and_wrong_schema() {
+    let uid = current_uid().unwrap();
+    let dir = temp_dir("schema-contract");
+    let path = dir.join("root-status-view.json");
+    let view = sample_view(2_000_000);
+    publish_root_status_view_at(&path, uid, &view).unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+
+    // Legitimate serialized document passes strict verified read.
+    assert_eq!(
+        read_verified_root_status_view_at(
+            &path,
+            uid,
+            2_001_000,
+            &view.selected_release,
+            &view.daemon_instance_id,
+        ),
+        Some(view.clone())
+    );
+
+    // Refusal #1: unknown field injected into wire JSON must fail closed.
+    raw["unexpected_extra_key"] = serde_json::json!("drift");
+    fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+    assert!(
+        read_verified_root_status_view_at(
+            &path,
+            uid,
+            2_001_000,
+            &view.selected_release,
+            &view.daemon_instance_id,
+        )
+        .is_none()
+    );
+
+    // Refusal #2: wrong schema version must fail closed.
+    let mut bad_schema = serde_json::to_value(&view).unwrap();
+    bad_schema["schema_version"] = serde_json::json!(SCHEMA_VERSION + 1);
+    fs::write(&path, serde_json::to_string(&bad_schema).unwrap()).unwrap();
+    assert!(
+        read_verified_root_status_view_at(
+            &path,
+            uid,
+            2_001_000,
+            &view.selected_release,
+            &view.daemon_instance_id,
+        )
+        .is_none()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

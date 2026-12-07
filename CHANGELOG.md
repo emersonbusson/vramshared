@@ -11,6 +11,23 @@ File: CHANGELOG.md
 All notable changes to RamShared are documented in this file.
 The project adheres to Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.6] - 2026-12-06
+
+### Added
+
+- Multi-wave fill-and-drain stress testing (`--waves`, `--drain-sec`, `--entropy-profile compressible|mixed|realistic`) with end-to-end cryptographic SHA-256 readback verification across all three memory tiers (#46).
+- Continuous `poll(2)` host GPU catalog streaming thread in `ramsharedd` so multi-adapter WDDM process bursts never stall the main loop or evict active adapters (#46).
+- Two-phase ZRAM spill pump (`huge` incompressible pages before aged `idle` pages within a single bounded per-tick budget) unified through `spill_pump::plan()` (#46).
+- Producer-to-consumer JSON schema round-trip contract test suite covering status, supervisor, and hardware-health envelopes (#46).
+- Live `ramshared top` terminal demo GIF, effective memory multiplication table, and refreshed admin-guide CLI documentation (#46).
+
+### Fixed
+
+- Calibrated WDDM GPU codec deadlines (`120 ms` codec / `180 ms` cache read / `350 ms` IPC) with spin-then-yield pacing to eliminate spurious CUDA/PTX LZ4 timeouts under host contention (#46).
+- Calibrated the control-plane reserve floor (`2 GiB` minimum / `total / 4` above `8 GiB`) to remove false-positive critical pressure alerts on `8–12 GiB` WSL2 guests while preserving `4 GiB+` reserves on larger hosts (#46).
+- Bounded writeback stress admission in `pressure_refusals()`, hardened `read_hardware_health()` fail-closed checks on contradictory `clean` records with nonzero hardware fault counters, and replaced unbounded `mpsc::channel()` queues in `ramshared-winsvc` with bounded `sync_channel(1)` (#46).
+- Hardened `ramshared-host-gate.service` ordering (`Wants=/After=ramshared-cascade-health.service`), stabilized `ramshared top` GPU process panel rendering (explicit `RamShared CUDA worker` row, 6 s smoothed WDDM host PIDs, fixed panel height), and replaced misleading `zram: not measured` text with honest `0 B resident` / `0 B in RAM` wording (#46).
+
 ## [1.0.5] - 2026-11-27
 
 ### Added

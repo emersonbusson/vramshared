@@ -36,12 +36,20 @@ Production deployments use an immutable release directory under
 
 3. Apply with the explicit release version and manifest SHA-256 digest::
 
-    sudo ./scripts/install-release.sh \
+    sudo /opt/ramshared/qualification-bundles/ramshared-linux-<version>/release/bin/ramshared install \
         --approve-nbd-product-install <version> \
         --approve-manifest-sha256 <digest> \
         --lower-sink <safe-absolute-dir> \
         --posture <writeback|swap> \
-        --skip-build
+        --enroll-default \
+        --bundle-root <staging-dir>
+
+Live active upgrades verify OpenPGP signatures against
+``/etc/ramshared/release-keyring.gpg``, verify resident RAM drain headroom,
+perform swapoff-first teardown with real-time progress reported in
+``ramshared top``, atomically switch ``/opt/ramshared/current``, reactivate
+the cascade, and trigger a flicker-free in-place ``exec`` of any running
+``ramshared top`` session onto the new release binary.
 
 Package installation (``.deb``, ``.rpm``, Arch) finishes in the **Installed/Off**
 state: installing a package never implicitly arms swap or enables boot units.

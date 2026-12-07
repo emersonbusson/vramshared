@@ -340,6 +340,46 @@ pub struct StressReport {
     /// Peak observed GPU VRAM cache compression and I/O telemetry during the run.
     #[serde(default)]
     pub gpu_cache_telemetry: Option<GpuCacheRunTelemetry>,
+    /// Configured number of fill-and-drain waves (`--waves`, default 1).
+    #[serde(default)]
+    pub waves_configured: u64,
+    /// Number of waves that completed fill -> verify -> drain.
+    #[serde(default)]
+    pub waves_completed: u64,
+    /// Post-wave drain settle duration configured via `--drain-sec`.
+    #[serde(default)]
+    pub drain_sec: u64,
+    /// Workload entropy profile (`compressible`, `mixed`, or `realistic`).
+    #[serde(default)]
+    pub entropy_profile: String,
+    /// Total chunks cryptographically verified via SHA-256 readback.
+    #[serde(default)]
+    pub sha256_chunks_verified: u64,
+    /// Total bytes cryptographically verified via SHA-256 readback.
+    #[serde(default)]
+    pub sha256_bytes_verified: u64,
+    /// Total SHA-256 readback mismatches observed (must be 0 to pass).
+    #[serde(default)]
+    pub sha256_mismatches: u64,
+    /// Per-wave fill, verify, and drain measurements.
+    #[serde(default)]
+    pub wave_summaries: Vec<WaveSummary>,
+}
+
+/// Per-wave fill-and-drain summary for multi-wave stress campaigns.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WaveSummary {
+    pub wave: u64,
+    pub peak_allocated_mb: u64,
+    pub peak_zram_mb: Option<u64>,
+    pub peak_vram_cache_mb: Option<u64>,
+    pub peak_ssd_mb: Option<u64>,
+    pub post_drain_swap_mb: Option<u64>,
+    pub post_drain_free_ram_mb: Option<u64>,
+    pub sha256_chunks_verified: u64,
+    pub sha256_bytes_verified: u64,
+    pub sha256_mismatches: u64,
+    pub elapsed_sec: f64,
 }
 
 /// GPU CUDA PTX LZ4 cache compression and I/O counters folded across the run.

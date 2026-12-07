@@ -20,7 +20,10 @@ pub use lz4::{Lz4DecodeError, Lz4DecodeResult, lz4_compress_block, lz4_decompres
 
 pub const MAX_BATCH_PAGES: usize = 64;
 pub const PAGE_BYTES: usize = 4096;
-pub const CODEC_SUBDEADLINE: Duration = Duration::from_millis(20);
+/// Hardware codec batch sub-deadline (DT-3). Sized above WSL2 `/dev/dxg` WDDM
+/// P8->P0 wakeup latency and 32 MiB spill bursts while remaining strictly below
+/// `CACHE_READ_BUDGET` (`180 ms`) and `DEFAULT_READ_TIMEOUT` (`350 ms`).
+pub const CODEC_SUBDEADLINE: Duration = Duration::from_millis(120);
 pub const MAX_COMPRESSED_LEN: usize = 3071;
 
 #[repr(u8)]

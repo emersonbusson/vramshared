@@ -255,6 +255,43 @@ fn pressure_gate_tolerates_admission_close_but_not_escalation() {
 }
 
 #[test]
+fn writeback_posture_stress_readiness_admits_bound_and_refuses_unbound() {
+    let mut snapshot = ready_snapshot();
+    // Writeback posture: Tier 2 backs zram rather than appearing in /proc/swaps.
+    snapshot.vram.present = false;
+    snapshot.capacity_guaranteed = None;
+    snapshot.topology.writeback_target_is_tier = true;
+    snapshot.zram_tier_state = crate::monitor::ZramTierState::Active;
+    snapshot.logical_capacity_kib = Some(4 * 1024 * 1024);
+    assert!(
+        stress_readiness_from_snapshot(&snapshot).is_ok(),
+        "healthy bound writeback posture must admit cascade stress"
+    );
+    assert!(stress_continuation_from_snapshot(&snapshot).is_ok());
+
+    // Refusal #1: zram backing unbound/degraded must fail closed.
+    let mut degraded = snapshot.clone();
+    degraded.zram_tier_state = crate::monitor::ZramTierState::Degraded;
+    let err = stress_readiness_from_snapshot(&degraded)
+        .expect_err("degraded zram writeback binding must be refused");
+    assert!(refused_tokens(&err).contains(&"vram_missing"));
+
+    // Refusal #2: missing logical capacity fails closed.
+    let mut no_cap = snapshot.clone();
+    no_cap.logical_capacity_kib = None;
+    let err = stress_readiness_from_snapshot(&no_cap)
+        .expect_err("unmeasured writeback logical capacity must be refused");
+    assert!(refused_tokens(&err).contains(&"vram_missing"));
+
+    // Refusal #3: swap posture (writeback_target_is_tier = false) still demands vram swap.
+    let mut swap_missing = snapshot;
+    swap_missing.topology.writeback_target_is_tier = false;
+    let err = stress_readiness_from_snapshot(&swap_missing)
+        .expect_err("swap posture without vram swap must be refused");
+    assert!(refused_tokens(&err).contains(&"vram_missing"));
+}
+
+#[test]
 fn capacity_guarantee_witness_is_witness_backed_and_never_folds_a_stat_failure_to_false() {
     // A measured regular file is a positive backing.
     assert_eq!(capacity_guaranteed_from_stat(Ok(true)), Some(true));

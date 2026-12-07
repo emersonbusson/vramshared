@@ -643,3 +643,60 @@ pub(super) fn exact_single_device_delta(
     let device = added.next()?;
     (added.next().is_none() && device.kind == kind).then_some(device)
 }
+
+#[cfg(test)]
+mod contract_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn lifecycle_binding_schema_round_trip_and_unknown_field_refusal() {
+        let binding = LifecycleBinding {
+            schema_version: 2,
+            boot_id: "31844c8c-82f2-4583-8e1b-d1153639d6b1".into(),
+            daemon_invocation_id: "0123456789abcdef0123456789abcdef".into(),
+            daemon_pid: 4242,
+            daemon_start_ticks: 99_887,
+            daemon_instance_id: "4242:99887".into(),
+            export_socket: BoundSocketIdentity {
+                path: "/run/ramshared/wsl2d.sock".into(),
+                filesystem_dev: 27,
+                inode: 123_456,
+            },
+            origin: BoundOriginIdentity {
+                partuuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+                ptuuid: "11111111-2222-4333-8444-555555555555".into(),
+                partition_dev_t: "8:65".into(),
+                parent_dev_t: "8:64".into(),
+                expected_swap_uuid: "99999999-8888-4777-8666-555555555555".into(),
+                host_manifest_sha256: "a".repeat(64),
+                configuration_sha256: "b".repeat(64),
+            },
+            devices: vec![BoundDeviceIdentity {
+                kind: ManagedDeviceKind::Nbd,
+                path: "/dev/nbd0".into(),
+                dev_t: "43:0".into(),
+                sysfs_path: "/sys/block/nbd0".into(),
+                sysfs_dev_t: "43:0".into(),
+                kernel_owner_instance_id: Some("4242:99887".into()),
+            }],
+        };
+
+        let wire = serde_json::to_string(&binding).unwrap();
+        let decoded: LifecycleBinding = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, binding);
+        assert!(canonical_boot_id(&decoded.boot_id));
+        assert!(canonical_invocation_id(&decoded.daemon_invocation_id));
+
+        // Refusal: unknown field must be rejected by `deny_unknown_fields`.
+        let mut tampered: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        tampered["unexpected_drift"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<LifecycleBinding>(tampered).is_err());
+
+        // Refusal: missing required field must fail closed.
+        let mut missing_boot: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        missing_boot.as_object_mut().unwrap().remove("boot_id");
+        assert!(serde_json::from_value::<LifecycleBinding>(missing_boot).is_err());
+    }
+}

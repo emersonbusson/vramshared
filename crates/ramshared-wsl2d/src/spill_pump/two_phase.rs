@@ -336,5 +336,106 @@ fn run_huge_cycle(
     (outcome, sample, done)
 }
 
+/// Direct `CONFIG_ZRAM_TRACK_ENTRY_ACTIME` tick that drains incompressible
+/// `huge` pages before aged `idle` pages under one shared per-tick budget.
+///
+/// Order contract:
+/// 1. `idle = <idle_seconds>` (if refused, returns `ProactiveUnavailable` so
+///    the runner activates the two-phase aging fallback).
+/// 2. `writeback_limit = <budget_pages>` (bounds both triggers together).
+/// 3. `writeback = huge` (tolerating `EINVAL`; stopping immediately on `EIO`
+///    budget exhaustion or any non-`EINVAL` tier error).
+/// 4. `writeback = idle` (only if `huge` left budget remaining).
+pub(super) fn tick_direct_huge_and_idle(
+    config: &PumpConfig,
+    policy: &PumpPolicy,
+    write: WriteFn<'_>,
+    read_counter: ReadCounterFn<'_>,
+    now: NowFn<'_>,
+) -> (TickOutcome, Option<PumpCycleSample>) {
+    let Some(zram_device) = config.target() else {
+        return (
+            TickOutcome {
+                writeback: WritebackOutcome::NoTarget,
+                written: 0,
+                idle_fallback: false,
+            },
+            None,
+        );
+    };
+    let plan = super::plan(&zram_device, config.budget_pages, config.idle_seconds);
+    let counter_path = plan.path(&zram_device, "bd_stat");
+    let mut written = 0usize;
+    for step in &plan.steps {
+        if step.attribute == "writeback" {
+            let before = read_counter(&counter_path);
+            let started = now();
+            let wb_path = plan.path(&zram_device, step.attribute);
+            let huge_res = write(&wb_path, "huge");
+            let huge_outcome = classify_writeback(&huge_res);
+            let (final_outcome, step_writes) = match huge_outcome {
+                WritebackOutcome::BudgetExhausted => (WritebackOutcome::BudgetExhausted, 1),
+                WritebackOutcome::Failed(ref msg) if is_unsupported_mode_error(msg) => {
+                    let idle_res = write(&wb_path, &step.value);
+                    (classify_writeback(&idle_res), 2)
+                }
+                WritebackOutcome::Failed(msg) => (WritebackOutcome::Failed(msg), 1),
+                WritebackOutcome::Completed => {
+                    let idle_res = write(&wb_path, &step.value);
+                    (classify_writeback(&idle_res), 2)
+                }
+                other => (other, 1),
+            };
+            let elapsed = now().saturating_sub(started);
+            let after = read_counter(&counter_path);
+            let sample = measure_cycle(
+                before,
+                after,
+                elapsed,
+                config.budget_pages,
+                policy,
+                &final_outcome,
+            );
+            return (
+                TickOutcome {
+                    writeback: final_outcome,
+                    written: written + step_writes,
+                    idle_fallback: false,
+                },
+                sample,
+            );
+        }
+        if let Err(error) = write(&plan.path(&zram_device, step.attribute), &step.value) {
+            if step.attribute == "idle" {
+                return (
+                    TickOutcome {
+                        writeback: WritebackOutcome::ProactiveUnavailable,
+                        written,
+                        idle_fallback: true,
+                    },
+                    None,
+                );
+            }
+            return (
+                TickOutcome {
+                    writeback: WritebackOutcome::Failed(format!("{}: {error}", step.attribute)),
+                    written,
+                    idle_fallback: false,
+                },
+                None,
+            );
+        }
+        written += 1;
+    }
+    (
+        TickOutcome {
+            writeback: WritebackOutcome::Failed("the writeback step was not reached".into()),
+            written,
+            idle_fallback: false,
+        },
+        None,
+    )
+}
+
 #[cfg(test)]
 mod tests;

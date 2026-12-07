@@ -35,12 +35,42 @@ pub(super) fn compression_line(
         .unwrap_or("n/a");
     let ratio = compression_ratio_of(original, stored);
     let text = text(language);
+    let backed = zram
+        .get("backed_data_bytes")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
     let ratio = ratio.map_or_else(
         || text.not_measured.to_string(),
         |ratio| format!("{}:1", language.number(format!("{ratio:.2}"))),
     );
     let saved = cost.map_or(0, |bytes| original.saturating_sub(bytes));
-    let mut line = if stored == 0 {
+    let mut line = if original == 0 && stored == 0 {
+        let zero_resident = match language {
+            Language::En => format!(" {}: 0 B resident", text.zram),
+            Language::PtBr => format!(" {}: 0 B residente", text.zram),
+        };
+        if backed > 0 {
+            let spilled = match language {
+                Language::En => format!(
+                    " {}: 0 B in RAM ({} on origin)",
+                    text.zram,
+                    fmt_bytes(backed, language)
+                ),
+                Language::PtBr => format!(
+                    " {}: 0 B em RAM ({} na origem)",
+                    text.zram,
+                    fmt_bytes(backed, language)
+                ),
+            };
+            if Line::from(spilled.as_str()).width() <= width {
+                spilled
+            } else {
+                zero_resident
+            }
+        } else {
+            zero_resident
+        }
+    } else if stored == 0 {
         format!(" {}: {ratio}", text.zram)
     } else if saved > 0 {
         let with_saved = format!(
@@ -67,7 +97,11 @@ pub(super) fn compression_line(
         )
     };
     if Line::from(line.as_str()).width() > width {
-        line = format!(" {}: {ratio}", text.zram);
+        line = if original == 0 && stored == 0 {
+            format!(" {}: 0 B", text.zram)
+        } else {
+            format!(" {}: {ratio}", text.zram)
+        };
     }
     let pages_item = match pages {
         Some(pages) => {

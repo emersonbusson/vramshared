@@ -644,7 +644,14 @@ pub(super) fn pressure_refusals(
     if !snapshot.zram.present {
         refusals.push("zram_missing");
     }
-    if !snapshot.vram.present {
+    // In writeback posture, Tier 2 is zram's backing_dev rather than a direct
+    // /proc/swaps entry. Admit it only when zram is actively bound to the tier
+    // device, the origin is READY, and logical capacity is measured.
+    let writeback_tier_ready = snapshot.topology.writeback_target_is_tier
+        && snapshot.zram_tier_state == crate::monitor::ZramTierState::Active
+        && snapshot.origin_state == OriginState::Ready
+        && snapshot.logical_capacity_kib.is_some();
+    if !snapshot.vram.present && !writeback_tier_ready {
         refusals.push("vram_missing");
     }
     if !snapshot.disk.present {
@@ -655,8 +662,10 @@ pub(super) fn pressure_refusals(
     }
     match snapshot.capacity_guaranteed {
         Some(true) => {}
-        Some(false) => refusals.push("capacity_not_guaranteed"),
-        None => refusals.push("capacity_guarantee_unmeasured"),
+        Some(false) if !writeback_tier_ready => refusals.push("capacity_not_guaranteed"),
+        Some(false) => {}
+        None if !writeback_tier_ready => refusals.push("capacity_guarantee_unmeasured"),
+        None => {}
     }
     if gate.control_state_refuses(snapshot.control_state) {
         refusals.push("control_state_refuses");
@@ -709,6 +718,15 @@ pub(super) fn stress_continuation_from_snapshot(snapshot: &CascadeSnapshot) -> R
 pub fn stress_readiness() -> Result<(), String> {
     let entries = read_swaps().map_err(|error| error.to_string())?;
     stress_readiness_from_snapshot(&build_cascade_snapshot(&entries))
+}
+
+/// True when the active cascade runs Tier 2 as zram's writeback target.
+pub fn writeback_posture_active() -> bool {
+    read_swaps().ok().is_some_and(|entries| {
+        build_cascade_snapshot(&entries)
+            .topology
+            .writeback_target_is_tier
+    })
 }
 
 /// Project configured and effective pooled cache profile from daemon status.

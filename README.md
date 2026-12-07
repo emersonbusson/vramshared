@@ -9,48 +9,97 @@ File: README.md
 -->
 
 vRamShared (CLI/daemon: `ramshared` / `ramsharedd`) is a hardware-accelerated
-three-tier memory cascade and experimental kernel block driver stack for Linux
-and WSL2. It places idle GPU VRAM as a volatile, bounded, write-through cache
-between compressed RAM (`zram`) and an authoritative SSD origin.
+three-tier memory cascade and experimental Linux kernel block driver stack for
+Linux and WSL2. It places idle GPU VRAM (with GPU-side CUDA/PTX LZ4
+compression) as a volatile, bounded, write-through read cache between
+compressed RAM (`zram`) and an authoritative SSD origin.
+
+## Live Demo (`ramshared top`)
+
+![RamShared live signed upgrade, safe swap drain, and 3-tier cascade stress](assets/ramshared-top-demo.gif)
+
+*Real terminal capture on an 11.7 GiB WSL2 guest with NVIDIA RTX 2060 (6 GiB VRAM):
+signed live upgrade (`v1.0.6-rc.31 -> v1.0.6-rc.32`) with swapoff-first drain
+and flicker-free in-place TUI handoff, followed by a 10m 45s sustained 3-tier
+fill, compression, GPU VRAM cache saturation, self-healing cache recovery,
+4.82 GiB SHA-256 bit-exact verification (0 mismatches), and post-stress drain.*
 
 ## Architecture
 
 ```text
-Tier 1 (prio 200)   zram (compressed RAM, LZ4/Zstd, optional multi-comp)
+Tier 1 (prio 200)   zram (compressed RAM: lzo-rle/lz4 + optional zstd multi-comp)
+        |             bounded two-phase spill pump (huge incompressible -> idle cold)
+        v
+Tier 2 (writeback   ramsharedd (NBD / ublk block server + isolated GPU worker)
+  or prio 100)      |- Volatile read-through GPU VRAM cache (CUDA/PTX LZ4 slab)
+                    `- Authoritative SSD origin (4.0 GiB durable correctness boundary)
         |
         v
-Tier 2 (prio 100)   ramsharedd (NBD / ublk block server + isolated GPU VRAM cache)
-        |
-        v
-Tier 3 (backing)    Authoritative SSD origin (durable correctness boundary)
-        |
-        v
-Fallback (prio -2)  OS / WSL2 disk swap
+Tier 3 (prio -2)    OS / WSL2 fallback disk swap (last-resort overflow)
 ```
 
-- **Fail-closed correctness:** Every dirty page is backed by the authoritative
-  SSD origin. GPU VRAM acts strictly as a volatile read/write-through cache that
-  yields immediately when external GPU workloads need headroom.
-- **Process-isolated GPU worker:** CUDA/NVML/Vulkan/DXG calls execute inside a
-  bounded child worker so a driver reset or allocation failure never stalls the
-  block server.
-- **Swapoff-first teardown:** `ramshared down` refuses teardown if resident RAM
-  cannot absorb active managed swap (`down --plan`), preventing swap-drain
-  deadlocks.
+- **Fail-closed correctness:** Every dirty page persists to the authoritative
+  SSD origin. GPU VRAM acts strictly as a volatile read-through accelerator
+  that yields immediately when external GPU workloads or control-plane memory
+  pressure need headroom.
+- **Process-isolated GPU worker & CUDA/PTX LZ4 codec:** CUDA/NVML/Vulkan/DXG
+  calls run inside a dedicated child worker with continuous `poll(2)` host GPU
+  catalog streaming and calibrated WDDM codec deadlines (`120 ms` codec /
+  `180 ms` cache read / `350 ms` IPC), so a driver reset or transient WDDM
+  stall never blocks the block server.
+- **Two-phase ZRAM spill pump:** In `writeback` posture, `ramsharedd` drains
+  incompressible `huge` pages before aged `idle` pages within a single bounded
+  per-tick budget, keeping Tier 1 dense instead of filling RAM with
+  incompressible pages.
+- **Swapoff-first teardown & live signed upgrades:** `ramshared down --plan`
+  verifies resident RAM headroom before draining; `ramshared install` performs
+  OpenPGP-verified live upgrades with swapoff-first drain, atomic release
+  switching, and automatic flicker-free `ramshared top` in-place re-exec.
 - **Safe Rust control plane:** `ramshared` and `ramsharedd` enforce
-  `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]` with FFI isolated in
+  `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]` with FFI confined to
   dedicated provider crates (`ramshared-cuda`, `ramshared-vulkan`, `ramshared-dxg`).
+
+## Effective Memory Multiplication
+
+Measured live on an **11.7 GiB WSL2 guest** (`6.18.64.1-microsoft-standard-WSL2`)
+with an **NVIDIA RTX 2060 (6 GiB VRAM)** during a sustained 645.6 s (`10m 45s`)
+three-tier stress run (`realistic` entropy: 60% compressible, 25% medium, 15%
+incompressible):
+
+| Layer | Physical Footprint | Peak Logical / Absorbed | Measured Compression | Effective Memory / Acceleration Gain |
+| --- | --- | --- | --- | --- |
+| **Guest RAM** | `11.7 GiB` VM cap | Base working set | `1.00:1` | Held `>= 2.65 GiB` free throughout (`7.1 GiB` free immediately after drop) |
+| **Tier 1 — ZRAM (`prio 200`)** | `1.10 GiB` host RAM (`mem_used`) at peak dense fill | `4.00 GiB` (`4,096 MiB`, `100%` of tier) | **`3.56:1`** (`3.8 GiB -> 1.1 GiB`) | **`+2.70 GiB` net extra logical RAM** from `1.10 GiB` physical RAM |
+| **Tier 2 — GPU VRAM CUDA/PTX LZ4 + SSD Origin (`writeback`)** | `416.1 MiB` GPU VRAM slab (volatile) + `4.0 GiB` SSD origin | `1,248 MiB` (`1.22 GiB`) spilled from ZRAM & read back; peak **`416.9 MiB`** (`99.98%`) VRAM slab | **`2.16:1 – 3.68:1`** GPU CUDA/PTX LZ4 | Drained `huge_pages` from `194,900 -> 114` out of Tier 1 RAM; `416 MiB` VRAM slab holds `~900 MiB–1.5 GiB` compressed logical pages (`216` VRAM cache hits, `0` codec timeouts) |
+| **Tier 3 — Fallback Swap (`prio -2`)** | `8.0 GiB` disk partition | Peak **`2,091 MiB`** (`+1,373 MiB` overflow above `718 MiB` baseline) | `1.00:1` | Last-resort overflow; `0` premature spills while upper tiers had free space; drained `-1,025 MiB` cleanly post-drop |
+
+- **Combined addressable memory on this 11.7 GiB guest:** `11.7 GiB RAM + 4.0 GiB ZRAM + 8.0 GiB Fallback = 23.7 GiB` (`2.0x` raw VM RAM), plus `4.0 GiB` SSD-authoritative writeback backing accelerated by a `416 MiB` GPU CUDA/PTX LZ4 read-through cache.
+- **Honest capacity boundary:** GPU VRAM is strictly a volatile read-through accelerator over the authoritative SSD origin and is never counted as durable swap capacity.
+
+## Verified Hardware Qualification Summary
+
+Host: WSL2 `6.18.64.1-microsoft-standard-WSL2` (`11.7 GiB` guest RAM, RTX 2060 6 GiB VRAM, `writeback` posture, `v1.0.6-rc.32`, clean source tree `6deccbd6`).
+
+| Category | Metric | Measured Result |
+| --- | --- | --- |
+| **1. Workload & Capacity** | Sustained duration & verified payload | `645.6 s` (`10m 45s`), `4,936 MiB` peak allocated, `5,647 MiB` peak combined swap (`Tier 1: 4,096 MiB / 100%`, `Tier 2 origin: 1,248 MiB written & read`, `Tier 2 VRAM slab: 416.9 / 417 MiB / 99.98%`, `Tier 3 fallback: 2,091 MiB / +1,373 MiB delta`) |
+| **2. Speed & Transfer Latency** | Tier throughput & probe latency | Tier 1 ZRAM peak `118.0 MiB/s` (`32.5 MiB/s` avg); Tier 2 NBD origin `11.7 MiB/s` peak (`8.2 MiB/s` avg); Tier 3 fallback `77.8 MiB/s` peak; allocation probe `p50 = 0.0008 ms`, `p90 = 0.0013 ms`, `p99 = 0.0037 ms`, `max = 0.0177 ms`; buffer drop `806.9 ms` |
+| **3. Pressure & Stalls** | Reclaim discipline & self-healing | `min MemAvailable = 2,647 MiB`; `tier3_spill_with_free_upper_tiers = 0`; `kernel_d_state_hung_tasks = 0`; GPU cache paused cleanly under transient PSI full spike while SSD origin served `100%` of reads, then auto-rearmed to `ACTIVE` mid-stress |
+| **4. Integrity & Stability** | End-to-end correctness & host safety | **SHA-256 bit-exact:** `122` chunks / `5,175,771,136 bytes` (`4.82 GiB`) verified, **`0` mismatches**; GPU codec `0` timeouts, `0` integrity errors, `0` decode errors; `0` dmesg faults; unchanged `boot_id` and container runtime PID — **Verdict: `PASS_ZERO_PANIC`** |
 
 ## Requirements
 
 - Linux kernel >= 5.15 or WSL2 (Windows 10 19044+ / Windows 11)
-- Rust toolchain pinned in `rust-toolchain.toml` (for building from source)
+- Optional custom kernel symbols for optimal tiering: `CONFIG_ZRAM_MULTI_COMP`,
+  `CONFIG_ZRAM_BACKEND_ZSTD`, `CONFIG_ZRAM_TRACK_ENTRY_ACTIME`,
+  `CONFIG_ZRAM_WRITEBACK`, `CONFIG_LRU_GEN`, `CONFIG_PSI`, `CONFIG_BLK_DEV_UBLK`
+- Rust toolchain pinned in `rust-toolchain.toml` (when building from source)
 - NVIDIA GPU with runtime CUDA/NVML driver (or compatible Vulkan 1.1+ adapter);
-  runs origin-only without a GPU
+  operates origin-only without a GPU
 
 ## Quick Start
 
-Build from source:
+Build the CLI and block tiering daemon from source:
 
 ```bash
 git clone https://github.com/emersonbusson/vramshared.git
@@ -58,41 +107,66 @@ cd vramshared
 cargo build --release --locked -p ramshared-cli -p ramshared-wsl2d
 ```
 
-Inspect system readiness, detected hardware, and kernel optimization symbols:
+Inspect readiness, hardware, and kernel optimization capabilities (read-only):
 
 ```bash
 ./target/release/ramshared config wizard
-./target/release/ramshared config wizard --json
-./target/release/ramshared check
+./target/release/ramshared check --json
+./target/release/ramshared doctor
 ```
 
-Monitor an active cascade:
+Monitor an active cascade or run a configurable fill-and-drain stress qualification:
 
 ```bash
 ramshared status
 ramshared top
+ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy-profile realistic
 ```
+
+## CLI Command Reference
+
+| Command | Purpose |
+| --- | --- |
+| `ramshared install --plan` / `--approve-nbd-product-install ...` | Inspect or apply OpenPGP-signed sealed releases under `/opt/ramshared/releases/<ver>` with live swapoff-first drain |
+| `ramshared config` / `config wizard` / `config plan` / `config benchmark` | Interactive resource editor, read-only 6-surface setup assistant, profile planning, and native storage benchmarking |
+| `ramshared setup wizard` / `plan` / `apply` / `reconcile` | Native Linux prepared-origin planning and transactional setup |
+| `ramshared check [--json]` / `doctor [--json]` | Fail-closed pre-flight admission gate and repair diagnostics |
+| `ramshared up` / `boot` | Arm the 3-tier cascade (`zram` + `ramsharedd` NBD/ublk origin/VRAM cache + fallback swap) |
+| `ramshared down --plan [--json]` / `down` | Read-only teardown headroom verification and strict swapoff-first cascade teardown |
+| `ramshared status [--json]` | Snapshot of release coherence, tier occupancy, origin state, GPU cache state, and control plane |
+| `ramshared top` | Interactive real-time TUI dashboard (English & `pt-BR` via `[l]`, pressure `[p]`, details `[d]`, flicker-free live upgrade re-exec) |
+| `ramshared monitor [--jsonl] [--compact] [--once]` | Scriptable JSONL / plain-text telemetry stream and heartbeat publisher |
+| `ramshared stress` / `bench` | Multi-wave fill-compress-verify-drain stress governor with `--waves`, `--drain-sec`, `--entropy-profile`, and SHA-256 verification |
+| `ramshared swap-rebalance --plan \| --apply --target <DEV>` | Drain a single fallback swap device back into higher-priority tiers without tearing down the cascade |
+| `ramshared run --class <CLASS> -- <CMD>` / `session` | Launch memory-bounded workloads inside `ramshared-workloads.slice` |
+| `ramshared diagnose export --output <FILE>` | Export a bounded (`<= 16 MiB`), redacted diagnostic bundle or summarize event logs |
+| `ramshared recover --status \| --resume \| --nbd-peer` | Inspect or perform bounded recovery after a peer or transition interruption |
+| `ramshared service enable-boot \| disable-boot \| status` | Manage opt-in systemd boot integration |
+| `ramshared package check-quiescent --action <upgrade\|remove>` | Native package-manager lifecycle safety gate ensuring zero active managed swap before removal/upgrade |
+| `ramshared release-sync` | Synchronize active systemd units with the selected release symlink |
+
+Run `ramshared --help` for the complete flag synopsis.
 
 ## Packaging
 
-Release binaries and packages (`.deb`, `.rpm`, Arch tarball, sealed Linux bundle)
-are built from a single payload manifest (`scripts/package/package-payload-manifest.sh`):
+Release bundles and packages (`.deb`, `.rpm`, sealed Linux bundle) are built
+from a single payload manifest (`scripts/package/package-payload-manifest.sh`):
 
 ```bash
-./scripts/package/build-linux-bundle.sh
-./scripts/package/build-deb-package.sh v1.0.2
-./scripts/package/build-rpm-package.sh v1.0.2
+RAMSHARED_PACKAGE_VERSION=v1.0.6 ./scripts/package/build-linux-bundle.sh
+./scripts/package/build-deb-package.sh v1.0.6
+./scripts/package/build-rpm-package.sh v1.0.6
 ```
 
 ## Documentation
 
-Complete technical documentation follows the Linux kernel `Documentation/` layout:
+Technical documentation follows the Linux kernel `Documentation/` layout:
 
 - [Documentation/index.rst](Documentation/index.rst) — Documentation index
-- [Documentation/admin-guide/install-and-wizard.rst](Documentation/admin-guide/install-and-wizard.rst) — Installation, setup wizard, and kernel tuning
-- [Documentation/admin-guide/operations.rst](Documentation/admin-guide/operations.rst) — Lifecycle operations, teardown headroom, and recovery
-- [Documentation/admin-guide/configuration.rst](Documentation/admin-guide/configuration.rst) — CLI surface, environment variables, and files
-- [Documentation/architecture/three-tier-cascade.rst](Documentation/architecture/three-tier-cascade.rst) — Three-tier cascade, transports, and GPU cache worker
+- [Documentation/admin-guide/install-and-wizard.rst](Documentation/admin-guide/install-and-wizard.rst) — Sealed installation, signed live upgrades, setup wizard, and kernel tuning
+- [Documentation/admin-guide/operations.rst](Documentation/admin-guide/operations.rst) — Lifecycle operations, `ramshared top`, multi-wave stress qualification, teardown headroom, and recovery
+- [Documentation/admin-guide/configuration.rst](Documentation/admin-guide/configuration.rst) — CLI surface, environment variables, runtime JSON contracts, and exit codes
+- [Documentation/architecture/three-tier-cascade.rst](Documentation/architecture/three-tier-cascade.rst) — Three-tier cascade, writeback spill pump, CUDA/PTX LZ4 VRAM worker, and crate map
 - [Documentation/block/ramshared.rst](Documentation/block/ramshared.rst) — Experimental Linux PCIe BAR0 block driver (`drivers/block/ramshared`)
 - [Documentation/security/trust-model.rst](Documentation/security/trust-model.rst) — Sealed bundles, OpenPGP signatures, and process custody
 - [Documentation/process/submitting-patches.rst](Documentation/process/submitting-patches.rst) — Contributing, coding style, and patch checklist

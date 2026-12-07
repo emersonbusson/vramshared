@@ -540,23 +540,24 @@ pub(super) fn build_stress_report(inputs: ReportBuildInputs<'_>) -> StressReport
         reclaim_speed_gbs: None,
         buffer_drop_duration_ms: reclaim_duration.as_secs_f64() * 1000.0,
         post_reclaim_free_ram_mb: post_free_kib.map(published_mib),
-        status: if stress_passes(
-            kernel_faults,
-            if opts.tier3_only {
-                StressMode::Tier3Only
-            } else {
-                StressMode::FullCascade
-            },
-            state.physical_cache_samples,
-            state.cache_lost_during_stress,
-            state.safety_halt,
-            if opts.tier3_only {
-                state.tier3_target_achieved
-            } else {
-                state.simultaneous_full_tiers
-            },
-            state.peak_pressure,
-        ) {
+        status: if state.sha256_mismatches == 0
+            && stress_passes(
+                kernel_faults,
+                if opts.tier3_only {
+                    StressMode::Tier3Only
+                } else {
+                    StressMode::FullCascade
+                },
+                state.physical_cache_samples,
+                state.cache_lost_during_stress,
+                state.safety_halt,
+                if opts.tier3_only {
+                    state.tier3_target_achieved
+                } else {
+                    state.simultaneous_full_tiers
+                },
+                state.peak_pressure,
+            ) {
             "PASS_ZERO_PANIC".to_string()
         } else {
             "INCONCLUSIVE".to_string()
@@ -569,6 +570,14 @@ pub(super) fn build_stress_report(inputs: ReportBuildInputs<'_>) -> StressReport
         tier3_spill_samples: Some(state.tier3_admission.spill_samples),
         tier3_spill_with_free_upper_tiers: Some(state.tier3_admission.spill_with_free_upper_tiers),
         kernel_d_state_hung_tasks: hung_tasks,
+        waves_configured: opts.waves.max(1),
+        waves_completed: state.waves_completed,
+        drain_sec: opts.drain_sec,
+        entropy_profile: opts.entropy_profile.as_str().to_string(),
+        sha256_chunks_verified: state.sha256_chunks_verified,
+        sha256_bytes_verified: state.sha256_bytes_verified,
+        sha256_mismatches: state.sha256_mismatches,
+        wave_summaries: state.wave_summaries.clone(),
         ..StressReport::default()
     };
     apply_sustained_report_telemetry(

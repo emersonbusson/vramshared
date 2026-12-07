@@ -34,8 +34,11 @@ use super::measure::{
     KIB_PER_MIB, PeakSwapOccupancy, TierDiskIoBytes, TierRateSampler, fold_gpu_cache_run_telemetry,
     fold_peak_zram_compression, published_mib,
 };
-use super::model::GpuCacheRunTelemetry;
+use super::model::{GpuCacheRunTelemetry, WaveSummary};
 use super::runner::StressEnvironment;
+use super::waves::{STRESS_PAGE_BYTES, chunk_sha256, fill_page_for_profile, tier2_target_met};
+#[cfg(test)]
+pub(super) use super::waves::{fill_deterministic_compressible_page, verify_sampled_chunk_pages};
 use super::{
     BARE_METAL_MULTI_TIER_FLOOR_MB, CASCADE_RAMP_LIMIT_PCT, MIN_ALLOCATION_STEP_KIB,
     MULTI_TIER_MIN_USABLE_AVAIL_KIB, SINGLE_TIER_MIN_USABLE_AVAIL_KIB, StressOptions,
@@ -57,6 +60,7 @@ pub(super) struct StressRunState {
     pub(super) physical_cache_samples: usize,
     pub(super) cache_lost_during_stress: bool,
     pub(super) safety_halt: bool,
+    pub(super) fatal_halt: bool,
     pub(super) peak_gpu_cache: Option<GpuCacheRunTelemetry>,
     pub(super) simultaneous_full_tiers: bool,
     pub(super) tier3_target_achieved: bool,
@@ -69,6 +73,12 @@ pub(super) struct StressRunState {
     pub(super) rates: TierRateSampler,
     pub(super) prev_sample_time: Instant,
     pub(super) latencies_ms: Vec<f64>,
+    pub(super) chunk_digests: Vec<[u8; 32]>,
+    pub(super) sha256_chunks_verified: u64,
+    pub(super) sha256_bytes_verified: u64,
+    pub(super) sha256_mismatches: u64,
+    pub(super) waves_completed: u64,
+    pub(super) wave_summaries: Vec<WaveSummary>,
 }
 
 impl StressRunState {
@@ -91,6 +101,7 @@ impl StressRunState {
             physical_cache_samples: 0,
             cache_lost_during_stress: false,
             safety_halt: false,
+            fatal_halt: false,
             peak_gpu_cache: None,
             simultaneous_full_tiers: false,
             tier3_target_achieved: false,
@@ -103,6 +114,12 @@ impl StressRunState {
             rates: TierRateSampler::with_io(initial_io),
             prev_sample_time: Instant::now(),
             latencies_ms: Vec::new(),
+            chunk_digests: Vec::new(),
+            sha256_chunks_verified: 0,
+            sha256_bytes_verified: 0,
+            sha256_mismatches: 0,
+            waves_completed: 0,
+            wave_summaries: Vec::new(),
         }
     }
 }
@@ -112,6 +129,7 @@ pub(super) struct RunExecutionContext<'a> {
     pub(super) opts: &'a StressOptions,
     pub(super) qualification_opts: &'a StressOptions,
     pub(super) cascade_mode: bool,
+    pub(super) writeback_posture: bool,
     pub(super) required_psi: bool,
     pub(super) ram_total_kib: u64,
     pub(super) ram_total_mb: Option<u64>,
@@ -120,72 +138,8 @@ pub(super) struct RunExecutionContext<'a> {
     pub(super) last_heartbeat: &'a Arc<AtomicU64>,
     pub(super) chunks: &'a Arc<Mutex<Vec<Vec<u8>>>>,
     pub(super) run_start: Instant,
-}
-
-const STRESS_PAGE_MAGIC: u64 = 0x5241_4D53_4852_4456;
-const STRESS_PAGE_BYTES: usize = 4096;
-const STRESS_COMPRESSIBLE_BODY_END: usize = 1408;
-
-/// Stamp a 4 KiB page with an exact integrity signature and ~2.9:1 compressible body.
-pub(super) fn fill_deterministic_compressible_page(
-    page: &mut [u8],
-    chunk_index: usize,
-    page_index: usize,
-) {
-    if page.len() < STRESS_PAGE_BYTES {
-        return;
-    }
-    let key = ((chunk_index as u64) << 32) | (page_index as u64);
-    let tag = STRESS_PAGE_MAGIC ^ key;
-    let check = tag.rotate_left(17) ^ 0xA5A5_A5A5_5A5A_5A5A;
-    page[0..8].copy_from_slice(&tag.to_le_bytes());
-    page[8..16].copy_from_slice(&(chunk_index as u64).to_le_bytes());
-    page[16..24].copy_from_slice(&(page_index as u64).to_le_bytes());
-    page[24..32].copy_from_slice(&check.to_le_bytes());
-    const TEMPLATE: &[u8; 64] = b"RAMSHARED-CUDA-PTX-LZ4-COMPRESSIBLE-SWAP-TIER-VERIFICATION-BLOCK";
-    let salt = ((chunk_index ^ page_index) & 0x0F) as u8;
-    let mut off = 32;
-    while off + TEMPLATE.len() <= STRESS_COMPRESSIBLE_BODY_END {
-        page[off..off + TEMPLATE.len()].copy_from_slice(TEMPLATE);
-        page[off] ^= salt;
-        off += TEMPLATE.len();
-    }
-}
-
-/// Verify deterministic page signatures across sampled pages of one chunk (`(verified, mismatches)`).
-pub(super) fn verify_sampled_chunk_pages(
-    chunk: &[u8],
-    chunk_index: usize,
-    page_stride: usize,
-) -> (usize, usize) {
-    let page_count = chunk.len() / STRESS_PAGE_BYTES;
-    if page_count == 0 {
-        return (0, 0);
-    }
-    let step = page_stride.max(1);
-    let mut verified = 0usize;
-    let mut mismatches = 0usize;
-    for page_index in (0..page_count).step_by(step) {
-        let start = page_index * STRESS_PAGE_BYTES;
-        let page = &chunk[start..start + STRESS_PAGE_BYTES];
-        let key = ((chunk_index as u64) << 32) | (page_index as u64);
-        let expected_tag = STRESS_PAGE_MAGIC ^ key;
-        let expected_check = expected_tag.rotate_left(17) ^ 0xA5A5_A5A5_5A5A_5A5A;
-        let tag = u64::from_le_bytes(page[0..8].try_into().unwrap_or_default());
-        let c_idx = u64::from_le_bytes(page[8..16].try_into().unwrap_or_default());
-        let p_idx = u64::from_le_bytes(page[16..24].try_into().unwrap_or_default());
-        let check = u64::from_le_bytes(page[24..32].try_into().unwrap_or_default());
-        verified += 1;
-        if tag != expected_tag
-            || c_idx != chunk_index as u64
-            || p_idx != page_index as u64
-            || check != expected_check
-            || page[32] != (b'R' ^ ((chunk_index ^ page_index) & 0x0F) as u8)
-        {
-            mismatches += 1;
-        }
-    }
-    (verified, mismatches)
+    pub(super) wave_index: u64,
+    pub(super) wave_duration_sec: Option<u64>,
 }
 
 /// Execute Phase 1 progressive 1%-by-1% pressure escalation until target, floor, or interlock halt.
@@ -215,11 +169,13 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
         {
             eprintln!("[stress] safety_halt: {error}");
             state.safety_halt = true;
+            state.fatal_halt = true;
             break;
         }
         if ctx.term_signal.load(Ordering::Relaxed) {
             eprintln!("[stress] safety_halt: term_signal (watchdog)");
             state.safety_halt = true;
+            state.fatal_halt = true;
             break;
         }
         if (ctx.opts.cascade || ctx.opts.tier3_target_pct.is_some())
@@ -227,6 +183,7 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
         {
             eprintln!("[stress] safety_halt: kernel_faults");
             state.safety_halt = true;
+            state.fatal_halt = true;
             break;
         }
 
@@ -291,6 +248,7 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
             eprintln!("[stress] safety_halt: physical_cache_unavailable");
             state.cache_lost_during_stress = true;
             state.safety_halt = true;
+            state.fatal_halt = true;
             break;
         }
         if let Some(sample) = cache_sample {
@@ -302,10 +260,17 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
             &mut state.peak_gpu_cache,
             environment.read_gpu_cache_telemetry(),
         );
+        let tier2_snapshot_pct = cap2.pct().or_else(|| {
+            ctx.writeback_posture.then(|| {
+                cache_sample
+                    .filter(|s| s.target_kib > 0)
+                    .map(|s| s.cached_kib.saturating_mul(100) / s.target_kib)
+            })?
+        });
         if !ctx.opts.tier3_only
             && let Some(sample) = full_tier_snapshot(
                 cap1.pct(),
-                cap2.pct(),
+                tier2_snapshot_pct,
                 cap3.pct(),
                 ctx.qualification_opts,
                 cache_sample,
@@ -589,9 +554,11 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
                 || (cap1
                     .pct()
                     .is_some_and(|pct| pct >= ctx.opts.tier1_target_pct)
-                    && cap2
-                        .pct()
-                        .is_some_and(|pct| pct >= ctx.opts.tier2_target_pct)))
+                    && tier2_target_met(
+                        cap2.pct(),
+                        ctx.writeback_posture.then_some(cache_sample).flatten(),
+                        ctx.opts.tier2_target_pct,
+                    )))
             && if ctx.opts.tier3_only {
                 tier3_only_target_reached(cap3.pct(), t3_target, state.total_allocated_mb)
             } else {
@@ -702,7 +669,7 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
             }
         }
 
-        // Allocate and dirty pages with realistic compressible workload entropy + integrity tags.
+        // Allocate and dirty pages with configured entropy profile + integrity tags.
         let num_bytes = (safe_alloc_kib as usize) * 1024;
         let mut slice = environment.allocate_buffer(num_bytes);
         let chunk_idx = ctx.chunks.lock().map(|g| g.len()).unwrap_or(0);
@@ -712,7 +679,13 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
             .iter_mut()
             .enumerate()
         {
-            fill_deterministic_compressible_page(page, chunk_idx, page_idx);
+            fill_page_for_profile(
+                page,
+                ctx.opts.entropy_profile,
+                ctx.wave_index,
+                chunk_idx,
+                page_idx,
+            );
             if (page_idx & 0x1FF) == 0 {
                 // Every 2 MiB, yield CPU so Hyper-V VMBus IC heartbeat interrupt handler is never starved
                 thread::yield_now();
@@ -725,6 +698,7 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
                 );
             }
         }
+        let digest = chunk_sha256(&slice);
         if ctx.cascade_mode || ctx.opts.battery {
             environment.pageout_buffer(&mut slice);
         }
@@ -733,6 +707,7 @@ pub(super) fn run_phase1_ramp<E: StressEnvironment>(
         if let Ok(mut guard) = ctx.chunks.lock() {
             guard.push(slice);
         }
+        state.chunk_digests.push(digest);
         state.total_allocated_mb += allocated_mb;
 
         state.max_safe_pct = current_target;

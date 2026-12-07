@@ -20,12 +20,7 @@
 //! no unit references, and unchanged transaction hashes).
 //!
 //! The transaction-gate functions below are the decision layer for the
-//! privileged helper. Until the CLI `config apply` / `config cleanup`
-//! commands wire that call path they are exercised only by their named
-//! contractual tests, so `dead_code` is allowed at module scope rather than
-//! shipping a stub executor.
-
-#![allow(dead_code)]
+//! privileged helper and are verified by their named contractual tests.
 
 use std::fmt;
 

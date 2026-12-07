@@ -95,6 +95,7 @@ impl EngineSample {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn process_lines(&self, language: Language) -> Vec<String> {
         let Some(processes) = &self.engine.processes else {
             return Vec::new();
@@ -114,6 +115,104 @@ impl EngineSample {
             .map(|process| format!(" PID {} · {}%", process.pid, process.busy_pct))
             .collect()
     }
+
+    pub(super) fn active_processes(&self) -> Vec<(u32, u8, String)> {
+        let Some(processes) = &self.engine.processes else {
+            return Vec::new();
+        };
+        processes
+            .iter()
+            .filter(|process| process.busy_pct > 0)
+            .map(|process| (process.pid, process.busy_pct, self.engine.kind.clone()))
+            .collect()
+    }
+}
+
+/// Build non-flickering GPU consumer lines combining RamShared's own isolated
+/// GPU worker status with a 6-second smoothed view of Windows host WDDM PIDs.
+pub(super) fn stabilized_process_rows(
+    observation: &Observation,
+    sample: Option<&EngineSample>,
+    history: &super::render::DashHistory,
+    language: Language,
+) -> Vec<String> {
+    let mut rows = Vec::new();
+    if observation.string("cache_state") == "ACTIVE" && !observation_sample_is_stale(observation) {
+        let slab = super::observations::cache_telemetry_record(observation.value("gpu_cache"))
+            .filter(|rec| rec.physical_cache_slab_bytes > 0)
+            .map(|rec| super::dashboard::fmt_bytes(rec.physical_cache_slab_bytes, language));
+        let active_codec = codec_activity_line(observation, language)
+            .is_some_and(|line| !line.contains("idle") && !line.contains("ocioso"));
+        let worker_row = match (language, active_codec, slab) {
+            (Language::En, true, Some(slab)) => {
+                format!(" RamShared CUDA worker · active ({slab} slab)")
+            }
+            (Language::En, false, Some(slab)) => {
+                format!(" RamShared CUDA worker · ready ({slab} slab)")
+            }
+            (Language::En, true, None) => " RamShared CUDA worker · active".into(),
+            (Language::En, false, None) => " RamShared CUDA worker · ready".into(),
+            (Language::PtBr, true, Some(slab)) => {
+                format!(" Worker CUDA RamShared · ativo (slab {slab})")
+            }
+            (Language::PtBr, false, Some(slab)) => {
+                format!(" Worker CUDA RamShared · pronto (slab {slab})")
+            }
+            (Language::PtBr, true, None) => " Worker CUDA RamShared · ativo".into(),
+            (Language::PtBr, false, None) => " Worker CUDA RamShared · pronto".into(),
+        };
+        rows.push(worker_row);
+    }
+
+    let Some(sample) = sample else {
+        return rows;
+    };
+    let Some(processes) = &sample.engine.processes else {
+        return rows;
+    };
+    if !processes.is_empty() {
+        for process in processes {
+            let prefix = match language {
+                Language::En => "Host PID",
+                Language::PtBr => "Host Win PID",
+            };
+            rows.push(format!(
+                " {prefix} {} · {}% ({})",
+                process.pid, process.busy_pct, sample.engine.kind
+            ));
+        }
+        return rows;
+    }
+
+    let now = observation.epoch_ms;
+    let recent: Vec<_> = history
+        .recent_gpu_processes
+        .iter()
+        .filter(|entry| {
+            now.checked_sub(entry.last_seen_ms)
+                .is_some_and(|age| age <= 6_000)
+        })
+        .collect();
+    if !recent.is_empty() {
+        for entry in recent {
+            rows.push(match language {
+                Language::En => format!(" Host PID {} · recent ({})", entry.pid, entry.engine_kind),
+                Language::PtBr => format!(
+                    " Host Win PID {} · recente ({})",
+                    entry.pid, entry.engine_kind
+                ),
+            });
+        }
+        return rows;
+    }
+
+    if sample.engine.busy_pct == 0 {
+        rows.push(match language {
+            Language::En => " Host GPU apps: idle".into(),
+            Language::PtBr => " Apps GPU do host: ociosos".into(),
+        });
+    }
+    rows
 }
 
 pub(super) fn codec_activity_line(observation: &Observation, language: Language) -> Option<String> {

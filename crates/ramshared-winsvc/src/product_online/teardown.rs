@@ -148,7 +148,7 @@ pub(super) fn lock_mounted_volume_with_io<M: ramshared_vram::VramMemory>(
 ) -> bool {
     let disk_for_lock = gates.expected_disk_number();
     let volume_path_for_lock = gates.volume_device_path().map(str::to_owned);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let result = if let Some(path) = volume_path_for_lock {
             WindowsHostState::lock_product_volume_path(&path, teardown_letter, Some(disk_for_lock))
@@ -533,7 +533,7 @@ where
     M: ramshared_vram::VramMemory,
     F: FnOnce() -> Result<T, crate::windows_host::HostError> + Send + 'static,
 {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let _ = tx.send(operation());
     });

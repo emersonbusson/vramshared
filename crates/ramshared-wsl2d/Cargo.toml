@@ -38,7 +38,7 @@ ramshared-ipc = { path = "../ramshared-ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-rustix = { version = "1.1.4", features = ["fs", "process", "net", "time"] }
+rustix = { version = "1.1.4", features = ["event", "fs", "process", "net", "time"] }
 # Crash record: `sigaction`/`siginfo_t` layouts for the durable peer crash
 # record. The daemon already declares the few raw symbols it needs; the
 # signal ABI is the one place a hand-rolled layout would be a liability.

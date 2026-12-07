@@ -38,7 +38,9 @@ mod inventory;
 pub(crate) mod kernel_capabilities;
 /// Pure Linux swap apply/activate/cleanup policy. The privileged helper
 /// `scripts/linux/ramshared-resource-config-helper` executes the mutations;
-/// this module decides whether they may proceed.
+/// this module decides whether they may proceed and is currently exercised
+/// by its contractual test suite until CLI `config apply` wires the executor.
+#[cfg(test)]
 pub(crate) mod linux;
 mod linux_storage;
 mod native_origin;

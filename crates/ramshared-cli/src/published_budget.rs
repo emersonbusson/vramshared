@@ -624,6 +624,79 @@ mod tests {
         let malformed = serde_json::json!({ "origin_cache_io": { "origin_syncs": "many" } });
         assert!(trusted_origin_cache_io(malformed.get("origin_cache_io")).is_none());
     }
+
+    #[test]
+    fn cache_status_schema_round_trip_satisfies_budget_and_stress_consumers() {
+        let dir = std::env::temp_dir().join(format!(
+            "rs-published-budget-contract-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache-status.json");
+        let now_ms = 1_795_470_100_000u64;
+        let producer_doc = serde_json::json!({
+            "schema_version": 1,
+            "daemon_instance_id": "4242:998877",
+            "written_at_unix_ms": now_ms,
+            "ok": true,
+            "origin_state": "READY",
+            "cache_state": "ACTIVE",
+            "logical_capacity_kib": 4_194_304u64,
+            "vram_cached_kib": 524_288u64,
+            "cache_target_kib": 1_048_576u64,
+            "ssd_origin_written_kib": 131_072u64,
+            "cache_hits": 420u64,
+            "cache_fallback_reads": 12u64,
+            "cache_invalidations": 3u64,
+            "cache_releases": 0u64,
+            "gpu_budget": {
+                "schema_version": 1,
+                "source": "driver_reported",
+                "total_bytes": 6_442_450_944u64,
+                "budget_bytes": 5_368_709_120u64,
+                "used_bytes": 1_073_741_824u64,
+                "available_bytes": 4_294_967_296u64,
+                "sampled_at_unix_ms": now_ms,
+                "adapter": { "backend": "cuda", "key": "0", "luid": null }
+            },
+            "gpu_cache": {
+                "schema_version": 1,
+                "sampled_at_unix_ms": now_ms,
+                "codec": { "capability": "available", "state": "ready", "refusal_reason": null },
+                "logical_cached_bytes": 134_217_728u64,
+                "physical_cache_slab_bytes": 33_554_432u64,
+                "codec_workspace_bytes": 1_048_576u64,
+                "compressed_payload_bytes": 20_971_520u64,
+                "raw_payload_bytes": 1_048_576u64,
+                "metadata_bytes": 65_536u64,
+                "raw_bypass_bytes": 0u64,
+                "codec_integrity_errors": 0u64,
+                "codec_decode_errors": 0u64,
+                "codec_timeouts": 0u64
+            },
+            "origin_cache_io": {
+                "origin_syncs": 10u64,
+                "batched_writes": 80u64,
+                "cache_read_bytes": 16_777_216u64,
+                "cache_read_failures": 0u64,
+                "cache_write_failures": 0u64,
+                "promotion_refusals": 0u64,
+                "allocation_failures": 0u64,
+                "valid_blocks": 512u64
+            }
+        });
+        std::fs::write(&path, serde_json::to_string(&producer_doc).unwrap()).unwrap();
+        let loaded = read_status_document(&path).expect("trusted cache-status.json must load");
+        assert!(trusted_budget(&loaded, Some(now_ms + 500)).is_some());
+        assert!(trusted_cache_telemetry(&loaded, Some(now_ms + 500)).is_some());
+        assert!(trusted_origin_cache_io(loaded.get("origin_cache_io")).is_some());
+
+        // Refusal: stale sample beyond freshness window is rejected by trust gates.
+        assert!(trusted_budget(&loaded, Some(now_ms + 60_000)).is_none());
+        assert!(trusted_cache_telemetry(&loaded, Some(now_ms + 60_000)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

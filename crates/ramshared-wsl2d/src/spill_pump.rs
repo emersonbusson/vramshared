@@ -372,6 +372,7 @@ where
 /// across the `writeback` write and the write's duration. The clock is a
 /// closure so the measurement is deterministic in tests; production passes
 /// `Instant::now().elapsed()`.
+#[cfg(test)]
 pub fn tick_measured<W, R, N>(
     config: &PumpConfig,
     policy: &PumpPolicy,
@@ -630,7 +631,7 @@ impl PumpRunner {
                     return self.stopped;
                 }
             }
-            let (direct_outcome, direct_sample) = tick_measured(
+            let (direct_outcome, direct_sample) = two_phase::tick_direct_huge_and_idle(
                 &effective,
                 &self.policy,
                 &mut write,

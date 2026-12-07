@@ -390,6 +390,7 @@ pub(super) fn launch_and_poll_cuda_event(
             "cuEventRecord failed: {rc}"
         )));
     }
+    const CUDA_EVENT_SPIN_PHASE: Duration = Duration::from_millis(2);
     let started = Instant::now();
     let mut polls = 0u64;
     loop {
@@ -404,9 +405,17 @@ pub(super) fn launch_and_poll_cuda_event(
                 "cuEventQuery failed: {q}"
             )));
         }
-        if started.elapsed() >= deadline {
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
             return Err(CodecError::DeadlineExceeded);
         }
-        core::hint::spin_loop();
+        // Keep sub-2 ms hot-path polling latency identical to spin-only, then
+        // yield during longer WDDM wakeups or DMA bursts so host dispatch
+        // threads are never starved.
+        if elapsed < CUDA_EVENT_SPIN_PHASE {
+            core::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
     }
 }

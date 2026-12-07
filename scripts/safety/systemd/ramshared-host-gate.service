@@ -6,7 +6,11 @@
 # File: scripts/safety/systemd/ramshared-host-gate.service
 [Unit]
 Description=RamShared durable host safe-mode gate importer
-After=local-fs.target
+# Pull in the read-only heartbeat observer before verifying host guardian proof
+# so a post-`--no-activate` restart cannot deadlock on a stale guest heartbeat.
+# Never activates swap tiers.
+Wants=ramshared-cascade-health.service
+After=local-fs.target ramshared-cascade-health.service
 Before=ramshared-cascade.service docker.service containerd.service cron.service
 # DT-14: these two keys are [Unit] settings. In [Service] systemd ignores
 # them, which made the restart loop unbounded. The burst is five starts in

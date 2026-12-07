@@ -53,6 +53,10 @@ fn sample_parsers_and_atomic_publication_are_bounded() {
     assert_eq!(value["cache_recovery_samples"], 3);
     assert_eq!(value["action_results"][0]["action"], "close_admission");
     assert_eq!(value["daemon_instance_id"], "fixture-daemon");
+    assert!(
+        crate::cascade::supervisor_status_shape_is_valid(&value),
+        "live supervisor writer payload must satisfy cascade supervisor_status reader"
+    );
     if std::path::Path::new("/proc/pressure/memory").exists() {
         assert!(collect_sample(Instant::now(), Instant::now()).is_ok());
     }

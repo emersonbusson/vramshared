@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 type Status = Map<String, Value>;
 
-pub(super) fn supervisor_status_shape_is_valid(value: &Value) -> bool {
+pub(crate) fn supervisor_status_shape_is_valid(value: &Value) -> bool {
     let Some(status) = value.as_object() else {
         return false;
     };
@@ -31,7 +31,7 @@ pub(super) fn supervisor_status_shape_is_valid(value: &Value) -> bool {
 }
 
 fn valid_envelope(status: &Status) -> bool {
-    const KEYS: &[&str] = &[
+    const REQUIRED_KEYS: &[&str] = &[
         "schema_version",
         "control_state",
         "healthy_samples",
@@ -40,8 +40,16 @@ fn valid_envelope(status: &Status) -> bool {
         "supervisor_identity",
         "written_at_unix_ms",
     ];
-    status.len() == KEYS.len()
-        && KEYS.iter().all(|key| status.contains_key(*key))
+    let has_cache_recovery = status.contains_key("cache_recovery_samples");
+    let expected_len = REQUIRED_KEYS.len() + usize::from(has_cache_recovery);
+    let cache_recovery_ok = !has_cache_recovery
+        || status
+            .get("cache_recovery_samples")
+            .and_then(Value::as_u64)
+            .is_some_and(|samples| samples <= u64::from(u32::MAX));
+    status.len() == expected_len
+        && REQUIRED_KEYS.iter().all(|key| status.contains_key(*key))
+        && cache_recovery_ok
         && status.get("schema_version").and_then(Value::as_u64) == Some(3)
         && status
             .get("healthy_samples")
@@ -348,6 +356,14 @@ mod tests {
             json!({"action":"close_admission","status":"succeeded","error":null});
             8
         ]);
+        assert!(!supervisor_status_shape_is_valid(&frame));
+        let mut frame = repeated_critical();
+        frame["cache_recovery_samples"] = json!(5);
+        assert!(supervisor_status_shape_is_valid(&frame));
+        frame["cache_recovery_samples"] = json!(u64::MAX);
+        assert!(!supervisor_status_shape_is_valid(&frame));
+        frame["cache_recovery_samples"] = json!(5);
+        frame["unexpected_field"] = json!(1);
         assert!(!supervisor_status_shape_is_valid(&frame));
         let mut frame = repeated_critical();
         frame["action_results"][0]["status"] = json!("pending");

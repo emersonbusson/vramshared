@@ -62,7 +62,15 @@ Configuration & State Files
 +------------------------------------------+------------------+-------------------------------------------+
 | ``/etc/ramshared/native-origin.toml``    | setup apply      | Prepared native Linux file-origin record  |
 +------------------------------------------+------------------+-------------------------------------------+
-| ``/run/ramshared/cache-status.json``     | ``ramsharedd``   | Live GPU cache residency & pause status   |
+| ``/run/ramshared/cache-status.json``     | ``ramsharedd``   | Live GPU cache residency, CUDA codec stats & pause state |
++------------------------------------------+------------------+-------------------------------------------+
+| ``/run/ramshared/pump-health.json``      | ``ramsharedd``   | ZRAM spill pump cycle volume, rate & p99 latency |
++------------------------------------------+------------------+-------------------------------------------+
+| ``/run/ramshared/hardware-health.json``  | host gate        | Boot-clean hardware classifier verdict & MCE/SIGBUS counts |
++------------------------------------------+------------------+-------------------------------------------+
+| ``/run/ramshared/root-status-view.json`` | health service   | Verified unprivileged status projection for ``ramshared top`` |
++------------------------------------------+------------------+-------------------------------------------+
+| ``/run/ramshared/lifecycle-binding.json``| cascade boot     | Sealed release/device identity binding for active swap |
 +------------------------------------------+------------------+-------------------------------------------+
 | ``/run/ramshared/demote-status.json``    | ``ramsharedd``   | Demote counters and pending age           |
 +------------------------------------------+------------------+-------------------------------------------+
@@ -85,3 +93,4 @@ Examples
     $ ramshared check --json
     $ ramshared config wizard --json
     $ ramshared monitor --jsonl --output /var/log/ramshared/monitor.jsonl
+    $ ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy-profile realistic --json
