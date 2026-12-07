@@ -337,7 +337,7 @@ pub(super) fn run_bounded_command(
     label: &str,
     output_limit: usize,
 ) -> Result<Vec<u8>, InventoryError> {
-    let output = crate::bounded_process::run_capture_command(
+    let output = crate::bounded_process::run_capture_command_nonfatal(
         command,
         label,
         DISCOVERY_TIMEOUT,

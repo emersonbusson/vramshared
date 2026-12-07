@@ -563,7 +563,7 @@ fn invoke_windows_benchmark_exe(
         });
     }
 
-    let output = crate::bounded_process::run_capture_command(
+    let output = crate::bounded_process::run_capture_command_nonfatal(
         &mut cmd,
         "ramshared-winsvc benchmark-volumes",
         WINDOWS_BENCHMARK_TIMEOUT,

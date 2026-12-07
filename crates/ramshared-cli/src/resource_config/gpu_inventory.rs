@@ -141,7 +141,7 @@ fn query_device_memory(path: &Path) -> Result<Vec<GpuObservation>, String> {
         "--query-gpu=uuid,memory.total,memory.free",
         "--format=csv,noheader,nounits",
     ]);
-    let output = crate::bounded_process::run_capture_command(
+    let output = crate::bounded_process::run_capture_command_nonfatal(
         &mut command,
         "GPU inventory",
         DISCOVERY_TIMEOUT,

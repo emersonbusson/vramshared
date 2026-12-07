@@ -81,7 +81,7 @@ impl SystemProductProcessView {
             "--",
             unit,
         ]);
-        let output = bounded_process::run_capture_command(
+        let output = bounded_process::run_capture_command_nonfatal(
             &mut command,
             "release-coherence unit query",
             SYSTEMCTL_TIMEOUT,

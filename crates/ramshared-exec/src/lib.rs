@@ -20,5 +20,6 @@ pub mod systemd_wake;
 
 pub use bounded_process::{
     BoundedOutput, DEFAULT_OUTPUT_LIMIT, ProcessSpawnError, configure_process_group,
-    run_capture_command, terminate_group_and_reap, wait_grouped_child,
+    run_capture_command, run_capture_command_nonfatal, terminate_group_and_reap,
+    wait_grouped_child,
 };

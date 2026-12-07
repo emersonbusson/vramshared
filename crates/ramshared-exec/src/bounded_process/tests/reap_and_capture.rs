@@ -434,3 +434,62 @@ fn capture_runner_never_executes_a_nul_bearing_program_name() {
         "a NUL program name must stay a typed spawn failure: {error}"
     );
 }
+
+#[test]
+fn nonfatal_observer_capture_succeeds_and_returns_error_instead_of_exiting_on_containment_failure()
+{
+    // Legitimate (#13): normal read-only observer command succeeds with bounded stdout capture.
+    let mut ok_cmd = Command::new("/bin/sh");
+    ok_cmd.args(["-c", "printf 'ActiveState=active\\n'"]);
+    let output = run_capture_command_nonfatal(
+        &mut ok_cmd,
+        "observer unit query fixture",
+        Duration::from_secs(2),
+        1024,
+        |_| {},
+    )
+    .expect("read-only observer capture must succeed for healthy child");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "ActiveState=active\n"
+    );
+
+    // Refusal (#13): hung read-only observer returns ExecutionTimeout without killing the caller.
+    let mut hang_cmd = Command::new("/bin/sh");
+    hang_cmd.args(["-c", "sleep 30"]);
+    let err = run_capture_command_nonfatal(
+        &mut hang_cmd,
+        "hung observer fixture",
+        Duration::from_millis(80),
+        1024,
+        |_| {},
+    )
+    .expect_err("hung observer must time out cleanly");
+    assert!(
+        matches!(err, ProcessSpawnError::ExecutionTimeout { .. }),
+        "expected ExecutionTimeout, got: {err}"
+    );
+
+    // Refusal (#13): unreaped SIGKILL under ReturnErrorController returns FatalContainment without exit(125).
+    let mut never_reaped = NeverReaped {
+        id: 77,
+        group_kills: Cell::new(0),
+        direct_kills: Cell::new(0),
+    };
+    let containment_err = terminate_target_with(
+        &mut never_reaped,
+        "observer unreaped fixture",
+        Duration::ZERO,
+        &ReturnErrorController,
+    )
+    .expect_err("unreaped observer must return FatalContainment instead of aborting the process");
+    assert!(containment_err.is_fatal());
+    assert!(
+        containment_err
+            .to_string()
+            .contains("observable direct-child exit")
+    );
+    assert_eq!(never_reaped.group_kills.get(), 1);
+    assert!(OBSERVER_REAP_GRACE >= Duration::from_secs(2));
+}
