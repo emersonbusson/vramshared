@@ -559,6 +559,124 @@ fn compression_summary_keeps_only_complete_fields() {
 }
 
 #[test]
+fn compression_summary_distinguishes_zero_resident_and_spilled_from_not_measured() {
+    let mut observation = active_cache_observation();
+    observation.status.insert(
+        "zram_compression".into(),
+        json!({
+            "orig_data_bytes": 312u64 * MIB,
+            "backed_data_bytes": 312u64 * MIB,
+            "compr_data_bytes": 0u64,
+            "mem_used_bytes": 0u64,
+            "huge_pages": 0u64,
+            "compressor": "lzo-rle"
+        }),
+    );
+    let spilled_en = compression_line(&observation, Language::En, 120).unwrap();
+    assert!(
+        spilled_en.contains("0 B in RAM") && spilled_en.contains("on origin"),
+        "expected honest spilled resident label, got: {spilled_en}"
+    );
+    assert!(
+        !spilled_en.contains(text(Language::En).not_measured),
+        "measured empty/spilled zram must not say not measured: {spilled_en}"
+    );
+    let spilled_pt = compression_line(&observation, Language::PtBr, 120).unwrap();
+    assert!(
+        spilled_pt.contains("0 B em RAM") && spilled_pt.contains("na origem"),
+        "expected PT-BR spilled label, got: {spilled_pt}"
+    );
+
+    observation.status.insert(
+        "zram_compression".into(),
+        json!({
+            "orig_data_bytes": 0u64,
+            "backed_data_bytes": 0u64,
+            "compr_data_bytes": 0u64,
+            "mem_used_bytes": 0u64,
+            "huge_pages": 0u64,
+            "compressor": "lzo-rle"
+        }),
+    );
+    let empty_en = compression_line(&observation, Language::En, 120).unwrap();
+    assert!(empty_en.contains("0 B resident"), "got: {empty_en}");
+    assert!(!empty_en.contains(text(Language::En).not_measured));
+}
+
+#[test]
+fn stabilized_gpu_process_rows_hold_recent_host_pids_and_name_ramshared_worker() {
+    use crate::monitor::gpu_activity::{engine_sample, stabilized_process_rows};
+    let mut observation = wddm_observation();
+    observation
+        .status
+        .insert("cache_state".into(), json!("ACTIVE"));
+    let sample = observation.status.get_mut("host_gpu_activity").unwrap();
+    sample["report"]["schema_version"] = json!(2);
+    sample["report"]["adapters"][0]["engines"] = json!([
+        {"index": 0, "kind": "3D", "busy_pct": 18, "processes": [
+            {"pid": 1840, "busy_pct": 12}
+        ]}
+    ]);
+    let mut history = DashHistory::default();
+    history.push_observation(&observation);
+    let live = stabilized_process_rows(
+        &observation,
+        engine_sample(&observation).as_ref(),
+        &history,
+        Language::En,
+    );
+    assert!(
+        live.iter().any(|r| r.contains("RamShared CUDA worker")),
+        "active cache must show RamShared CUDA worker: {live:?}"
+    );
+    assert!(
+        live.iter().any(|r| r.contains("Host PID 1840 · 12% (3D)")),
+        "live host PID must include host/engine context: {live:?}"
+    );
+
+    // Next 1s tick dips to 0% busy with empty process list: PID stays calmly
+    // visible for up to 6s instead of flickering off immediately.
+    observation.epoch_ms += 1_000;
+    let sample = observation.status.get_mut("host_gpu_activity").unwrap();
+    sample["report"]["sampled_at_unix_ms"] = json!(observation.epoch_ms - 100);
+    sample["valid_before_unix_ms"] = json!(observation.epoch_ms + 3_000);
+    sample["report"]["adapters"][0]["engines"] = json!([
+        {"index": 0, "kind": "3D", "busy_pct": 0, "processes": []}
+    ]);
+    history.push_observation(&observation);
+    let held = stabilized_process_rows(
+        &observation,
+        engine_sample(&observation).as_ref(),
+        &history,
+        Language::En,
+    );
+    assert!(
+        held.iter()
+            .any(|r| r.contains("Host PID 1840 · recent (3D)")),
+        "recent host PID should remain stabilized across 1s dip: {held:?}"
+    );
+
+    // After >6s idle, host PID expires cleanly to "Host GPU apps: idle" while
+    // RamShared's own CUDA worker remains visible.
+    observation.epoch_ms += 7_000;
+    let sample = observation.status.get_mut("host_gpu_activity").unwrap();
+    sample["report"]["sampled_at_unix_ms"] = json!(observation.epoch_ms - 100);
+    sample["valid_before_unix_ms"] = json!(observation.epoch_ms + 3_000);
+    history.push_observation(&observation);
+    let idle = stabilized_process_rows(
+        &observation,
+        engine_sample(&observation).as_ref(),
+        &history,
+        Language::En,
+    );
+    assert!(
+        idle.iter().any(|r| r.contains("Host GPU apps: idle")),
+        "expired host PID should settle cleanly to idle: {idle:?}"
+    );
+    assert!(idle.iter().any(|r| r.contains("RamShared CUDA worker")));
+}
+
+#[test]
 fn restart_hint_is_not_a_fake_live_verdict() {
     let observation = active_cache_observation();
     let backend = TestBackend::new(120, 36);

@@ -84,15 +84,21 @@ fn draw_main(
     let text = text(language);
     let show_banner = has_active_operation(observation);
     let gpu_sample = super::gpu_activity::engine_sample(observation);
-    let mut gpu_process_rows = gpu_sample
-        .as_ref()
-        .map(|sample| sample.process_lines(language))
-        .unwrap_or_default();
+    let mut gpu_process_rows = super::gpu_activity::stabilized_process_rows(
+        observation,
+        gpu_sample.as_ref(),
+        history,
+        language,
+    );
     let baseline_height = if show_banner { 28 } else { 24 };
-    gpu_process_rows.truncate(usize::from(
-        frame.area().height.saturating_sub(baseline_height),
-    ));
-    let gpu_height = 9 + u16::try_from(gpu_process_rows.len()).unwrap_or(0);
+    let available_process_rows = usize::from(frame.area().height.saturating_sub(baseline_height));
+    gpu_process_rows.truncate(available_process_rows);
+    // Reserve up to 4 process rows (RamShared CUDA worker + up to 3 Windows
+    // host GPU PIDs) when vertical space allows so transient 1-second WDDM
+    // activity never bounces panel heights.
+    let reserved_process_rows = available_process_rows.min(4);
+    let gpu_height =
+        9 + u16::try_from(gpu_process_rows.len().max(reserved_process_rows)).unwrap_or(0);
     let constraints = if show_banner {
         vec![
             Constraint::Length(5),
@@ -495,11 +501,24 @@ fn tier_bytes(observation: &Observation, name: &str) -> Option<(u64, u64)> {
 }
 
 fn zram_ratio_line(observation: &Observation, language: Language) -> String {
-    let ratio = observation
-        .value("zram_compression")
-        .and_then(resident_compression_from_status)
-        .and_then(|(original, stored)| compression_ratio_of(original, stored));
-    ratio.map_or_else(
+    let Some(zram) = observation.value("zram_compression") else {
+        return text(language).not_measured.to_string();
+    };
+    let Some((original, stored)) = resident_compression_from_status(zram) else {
+        return text(language).not_measured.to_string();
+    };
+    if original == 0 && stored == 0 {
+        let backed = zram
+            .get("backed_data_bytes")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        return if backed > 0 {
+            pick(language, "zram spilled to origin", "zram na origem").to_string()
+        } else {
+            pick(language, "zram 0 B resident", "zram 0 B residente").to_string()
+        };
+    }
+    compression_ratio_of(original, stored).map_or_else(
         || text(language).not_measured.to_string(),
         |ratio| format!("zram {}:1", language.number(format!("{ratio:.2}"))),
     )

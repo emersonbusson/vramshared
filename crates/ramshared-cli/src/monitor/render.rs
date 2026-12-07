@@ -461,6 +461,17 @@ pub(super) fn cache_compaction_row(field: Option<&Value>) -> String {
 /// A series that has never been measured stays empty and its panel says
 /// `not measured` instead of drawing an empty chart the reader would take
 /// for a flat zero.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RecentGpuProcess {
+    pub(super) pid: u32,
+    pub(super) engine_kind: String,
+    pub(super) busy_pct: u8,
+    pub(super) last_seen_ms: u64,
+}
+
+const RECENT_GPU_PROCESS_TTL_MS: u64 = 6_000;
+const MAX_RECENT_GPU_PROCESSES: usize = 3;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct DashHistory {
     pub(super) ram: VecDeque<u64>,
@@ -473,6 +484,8 @@ pub(super) struct DashHistory {
     pub(super) cache_fill: VecDeque<u64>,
     pub(super) cache_active: VecDeque<bool>,
     pub(super) pressure_full: VecDeque<u64>,
+    #[serde(skip)]
+    pub(super) recent_gpu_processes: Vec<RecentGpuProcess>,
 }
 
 impl DashHistory {
@@ -525,6 +538,43 @@ impl DashHistory {
             self.pressure_full
                 .push_back(full.round().clamp(0.0, 100.0) as u64);
         }
+        self.update_recent_gpu_processes(observation);
+    }
+
+    fn update_recent_gpu_processes(&mut self, observation: &Observation) {
+        let now = observation.epoch_ms;
+        self.recent_gpu_processes.retain(|entry| {
+            now.checked_sub(entry.last_seen_ms)
+                .is_some_and(|age| age <= RECENT_GPU_PROCESS_TTL_MS)
+        });
+        let Some(sample) = super::gpu_activity::engine_sample(observation) else {
+            return;
+        };
+        for (pid, busy_pct, engine_kind) in sample.active_processes() {
+            if let Some(existing) = self
+                .recent_gpu_processes
+                .iter_mut()
+                .find(|entry| entry.pid == pid)
+            {
+                existing.busy_pct = busy_pct;
+                existing.engine_kind = engine_kind;
+                existing.last_seen_ms = now;
+            } else {
+                self.recent_gpu_processes.push(RecentGpuProcess {
+                    pid,
+                    engine_kind,
+                    busy_pct,
+                    last_seen_ms: now,
+                });
+            }
+        }
+        self.recent_gpu_processes.sort_by(|a, b| {
+            b.last_seen_ms
+                .cmp(&a.last_seen_ms)
+                .then_with(|| b.busy_pct.cmp(&a.busy_pct))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        self.recent_gpu_processes.truncate(MAX_RECENT_GPU_PROCESSES);
     }
 
     /// Trim every series to `limit` measured samples.
