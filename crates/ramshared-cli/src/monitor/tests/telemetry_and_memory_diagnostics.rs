@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -40,6 +39,7 @@ fn dashboard_displays_build_revision_and_host_install_time_separately() {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
+        release_installed: false,
     };
     let backend = TestBackend::new(120, 40);
     let mut terminal = Terminal::new(backend).expect("test terminal");

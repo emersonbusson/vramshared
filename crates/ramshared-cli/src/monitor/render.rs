@@ -622,6 +622,8 @@ pub(super) struct DashboardMetadata {
     /// releases so the operator can see which transition happened (SPEC
     /// DT-4 / NFR-5).
     pub(super) update_notice: Option<String>,
+    /// True when `/opt/ramshared/current` resolves to an installed release.
+    pub(super) release_installed: bool,
 }
 
 impl DashboardMetadata {
@@ -687,6 +689,7 @@ impl DashboardMetadata {
             restart_executable,
             runtime_notice: runtime_notice.map(str::to_string),
             update_notice,
+            release_installed: active_install.is_some(),
         }
     }
 }

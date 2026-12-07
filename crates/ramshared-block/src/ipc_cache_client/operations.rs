@@ -254,8 +254,10 @@ impl BoundedCache for IpcCacheClient {
         let heartbeat_overdue = self
             .last_heartbeat_at
             .is_some_and(|at| at.elapsed() >= self.pacing.min_heartbeat_interval.saturating_mul(2));
+        let heartbeat_urgent = self.heartbeat_is_urgent();
         if !self.heartbeat_is_due()
-            || (self.mutations_are_draining()
+            || (!heartbeat_urgent
+                && self.mutations_are_draining()
                 && (!heartbeat_overdue || self.write_mirrors_are_draining()))
         {
             return self.observed_cached_bytes();

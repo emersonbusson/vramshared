@@ -24,13 +24,13 @@ name = "ramshared"
 path = "src/main.rs"
 
 [dependencies]
-ramshared-block = { version = "1.0.7", path = "../ramshared-block" }
-ramshared-exec = { version = "1.0.7", path = "../ramshared-exec" }
-ramshared-tier = { version = "1.0.7", path = "../ramshared-tier" }
-ramshared-config = { version = "1.0.7", path = "../ramshared-config" }
-ramshared-cuda = { version = "1.0.7", path = "../ramshared-cuda" }
-ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
-ramshared-ipc = { version = "1.0.7", path = "../ramshared-ipc" }
+ramshared-block = { version = "1.0.8", path = "../ramshared-block" }
+ramshared-exec = { version = "1.0.8", path = "../ramshared-exec" }
+ramshared-tier = { version = "1.0.8", path = "../ramshared-tier" }
+ramshared-config = { version = "1.0.8", path = "../ramshared-config" }
+ramshared-cuda = { version = "1.0.8", path = "../ramshared-cuda" }
+ramshared-vram = { version = "1.0.8", path = "../ramshared-vram" }
+ramshared-ipc = { version = "1.0.8", path = "../ramshared-ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

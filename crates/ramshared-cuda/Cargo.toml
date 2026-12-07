@@ -20,7 +20,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
+ramshared-vram = { version = "1.0.8", path = "../ramshared-vram" }
 cuda-core = { version = "0.5.0", optional = true }
 cuda-async = { version = "0.5.0", optional = true }
 

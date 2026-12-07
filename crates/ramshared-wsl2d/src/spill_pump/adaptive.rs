@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -24,10 +23,16 @@ pub const ELEVATED_UTIL_PCT: u8 = 60;
 /// Zram utilization threshold (%) for full-throttle writeback drain.
 pub const SATURATED_UTIL_PCT: u8 = 85;
 
-/// Per-tick writeback budget (128 MiB) during elevated zram pressure.
-pub const ELEVATED_BUDGET_PAGES: u64 = 32_768;
-/// Per-tick writeback budget (256 MiB) during saturated zram pressure.
-pub const SATURATED_BUDGET_PAGES: u64 = 65_536;
+/// Lower safety clamp (1 MiB) for micro-batched adaptive writeback budgets.
+pub const MIN_ADAPTIVE_BUDGET_PAGES: u64 = 256;
+/// Per-tick micro-batch budget (16 MiB) during elevated zram pressure.
+/// Keeps cycle tail latency below ~2 s on 8-10 MiB/s VHDX origins while
+/// sustaining continuous drain at 1 s cadence.
+pub const ELEVATED_BUDGET_PAGES: u64 = 4_096;
+/// Per-tick micro-batch budget (24 MiB) during saturated zram pressure.
+/// Keeps cycle tail latency bounded well below the 30 s hard ceiling and
+/// avoids starving NBD serve queues and GPU heartbeats.
+pub const SATURATED_BUDGET_PAGES: u64 = 6_144;
 
 /// Idle aging window (15 s) during elevated zram pressure.
 pub const ELEVATED_IDLE_SECONDS: u64 = 15;
@@ -35,7 +40,7 @@ pub const ELEVATED_IDLE_SECONDS: u64 = 15;
 pub const SATURATED_IDLE_SECONDS: u64 = 5;
 
 /// Tick sleep interval during elevated zram pressure.
-pub const ELEVATED_INTERVAL: Duration = Duration::from_secs(2);
+pub const ELEVATED_INTERVAL: Duration = Duration::from_secs(1);
 /// Tick sleep interval during saturated zram pressure.
 pub const SATURATED_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -54,12 +59,16 @@ impl EffectiveSchedule {
     pub fn for_utilization(config: &PumpConfig, util_pct: Option<u8>) -> Self {
         match util_pct {
             Some(pct) if pct >= SATURATED_UTIL_PCT => Self {
-                budget_pages: config.budget_pages.max(SATURATED_BUDGET_PAGES),
+                budget_pages: config
+                    .budget_pages
+                    .clamp(MIN_ADAPTIVE_BUDGET_PAGES, SATURATED_BUDGET_PAGES),
                 idle_seconds: config.idle_seconds.clamp(1, SATURATED_IDLE_SECONDS),
                 interval: config.interval.min(SATURATED_INTERVAL),
             },
             Some(pct) if pct >= ELEVATED_UTIL_PCT => Self {
-                budget_pages: config.budget_pages.max(ELEVATED_BUDGET_PAGES),
+                budget_pages: config
+                    .budget_pages
+                    .clamp(MIN_ADAPTIVE_BUDGET_PAGES, ELEVATED_BUDGET_PAGES),
                 idle_seconds: config.idle_seconds.clamp(1, ELEVATED_IDLE_SECONDS),
                 interval: config.interval.min(ELEVATED_INTERVAL),
             },
@@ -174,6 +183,33 @@ mod tests {
         assert_eq!(
             EffectiveSchedule::for_utilization(&tiny_idle, Some(95)).idle_seconds,
             1
+        );
+        // Micro-batching respects a tighter operator budget and never drops
+        // below the 1 MiB safety clamp.
+        let tight = PumpConfig {
+            budget_pages: 1_024,
+            ..PumpConfig::new("/dev/nbd0")
+        };
+        assert_eq!(
+            EffectiveSchedule::for_utilization(&tight, Some(90)).budget_pages,
+            1_024
+        );
+        let tiny_budget = PumpConfig {
+            budget_pages: 1,
+            ..PumpConfig::new("/dev/nbd0")
+        };
+        assert_eq!(
+            EffectiveSchedule::for_utilization(&tiny_budget, Some(70)).budget_pages,
+            MIN_ADAPTIVE_BUDGET_PAGES
+        );
+        // An oversized operator budget is capped to the micro-batch under pressure.
+        let huge = PumpConfig {
+            budget_pages: 65_536,
+            ..PumpConfig::new("/dev/nbd0")
+        };
+        assert_eq!(
+            EffectiveSchedule::for_utilization(&huge, Some(90)).budget_pages,
+            SATURATED_BUDGET_PAGES
         );
     }
 

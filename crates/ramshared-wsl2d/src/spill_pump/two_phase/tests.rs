@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -527,4 +526,71 @@ fn direct_path_enforces_writeback_limit_enable_when_sysfs_attribute_exists() {
         ("writeback_limit_enable".into(), "1".into())
     );
     assert_eq!(seen.borrow()[1], ("idle".into(), "60".into()));
+}
+
+/// SPEC telemetry-and-lifecycle-ux DT-4: cold-page `zstd` recompression runs
+/// once per aging epoch, falls back on `EINVAL`, and is a clean no-op when the
+/// kernel does not expose `recompress`.
+#[test]
+fn two_phase_recompresses_idle_once_per_epoch_when_supported_and_falls_back_on_einval() {
+    let run_epoch = |tag: &str, expose: bool, reject_threshold: bool| {
+        let config = temp_zram_config(tag);
+        if expose {
+            std::fs::write(config.sys_block_root.join("zram4").join("recompress"), "").unwrap();
+        }
+        let mut pump = TwoPhasePump::inactive();
+        pump.activate();
+        let seen = RefCell::new(Vec::<(String, String)>::new());
+        let idle_calls = Cell::new(0u32);
+        let clock = Cell::new(Duration::ZERO);
+        let mut write = |path: &Path, value: &str| {
+            let attr = path.file_name().unwrap().to_string_lossy().into_owned();
+            seen.borrow_mut().push((attr.clone(), value.to_string()));
+            if attr == "recompress" && reject_threshold && value.contains("threshold") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid argument",
+                ));
+            }
+            if attr == "writeback" && value == "idle" {
+                idle_calls.set(idle_calls.get() + 1);
+                if idle_calls.get() == 1 {
+                    return Err(io::Error::other("Input/output error"));
+                }
+            }
+            Ok(String::new())
+        };
+        let read_bd = |_: &Path| Some(0u64);
+        let mut now = || clock.get();
+        let policy = PumpPolicy::default();
+        let _ = pump.step(&config, &policy, &mut write, &read_bd, &mut now);
+        clock.set(Duration::from_secs(65));
+        let _ = pump.step(&config, &policy, &mut write, &read_bd, &mut now);
+        clock.set(Duration::from_secs(70));
+        let _ = pump.step(&config, &policy, &mut write, &read_bd, &mut now);
+        let recompress: Vec<String> = seen
+            .borrow()
+            .iter()
+            .filter(|(a, _)| a == "recompress")
+            .map(|(_, v)| v.clone())
+            .collect();
+        recompress
+    };
+
+    // Legitimate: exposed attribute -> exactly one threshold recompress per epoch,
+    // even across a multi-slice BudgetExhausted drain.
+    assert_eq!(
+        run_epoch("recomp-ok", true, false),
+        vec!["type=idle threshold=2048".to_string()]
+    );
+    // Fallback: kernel refuses `threshold=` -> one plain `type=idle` retry.
+    assert_eq!(
+        run_epoch("recomp-einval", true, true),
+        vec![
+            "type=idle threshold=2048".to_string(),
+            "type=idle".to_string()
+        ]
+    );
+    // Refusal: no `recompress` attribute -> zero writes, drain unaffected.
+    assert!(run_epoch("recomp-absent", false, false).is_empty());
 }

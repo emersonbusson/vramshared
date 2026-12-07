@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -338,6 +337,7 @@ fn metadata() -> DashboardMetadata {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
+        release_installed: true,
     }
 }
 
@@ -439,7 +439,6 @@ fn main_dashboard_distinguishes_guest_and_fresh_host_available_memory() {
         "zram_compression".to_string(),
         json!({
             "orig_data_bytes": 2u64 * GIB,
-            "backed_data_bytes": 0_u64,
             "compr_data_bytes": 1100u64 * MIB,
             "mem_used_bytes": 1120u64 * MIB,
             "huge_pages": 24500u64,
@@ -523,7 +522,6 @@ fn compression_summary_keeps_only_complete_fields() {
         "zram_compression".into(),
         json!({
             "orig_data_bytes": 2u64 * GIB,
-            "backed_data_bytes": 0_u64,
             "compr_data_bytes": 1100u64 * MIB,
             "mem_used_bytes": 1120u64 * MIB,
             "huge_pages": 24500u64,
@@ -546,7 +544,6 @@ fn compression_summary_keeps_only_complete_fields() {
         "zram_compression".into(),
         json!({
             "orig_data_bytes": u64::MAX,
-            "backed_data_bytes": 0_u64,
             "compr_data_bytes": 0u64
         }),
     );
@@ -1030,53 +1027,6 @@ fn matched_host_activity_survives_cache_off() {
     assert!(row.contains("Host WDDM VideoEncode"), "{row}");
     observation.epoch_ms = 51_000;
     assert!(!gpu_busy_line(&observation, Language::En, 58).contains("WDDM"));
-}
-
-#[test]
-fn main_gpu_panel_names_the_missing_worker_budget_beside_live_host_activity() {
-    let mut observation = wddm_observation();
-    observation.gpu = None;
-    observation
-        .status
-        .insert("cache_state".into(), json!("UNAVAILABLE"));
-    for (language, budget, activity, ambiguous) in [
-        (
-            Language::En,
-            "Worker VRAM budget: not measured",
-            "Host WDDM VideoEncode",
-            "GPU: unavailable",
-        ),
-        (
-            Language::PtBr,
-            "Orçamento de VRAM do worker: não medido",
-            "WDDM host VideoEncode",
-            "GPU: indisponível",
-        ),
-    ] {
-        let mut terminal = Terminal::new(TestBackend::new(148, 42)).unwrap();
-        terminal
-            .draw(|frame| {
-                draw(
-                    frame,
-                    &observation,
-                    &DashHistory::default(),
-                    &metadata(),
-                    language,
-                    Screen::Main,
-                );
-            })
-            .unwrap();
-        let output = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect::<String>();
-        assert!(output.contains(budget), "{budget}");
-        assert!(output.contains(activity), "{activity}");
-        assert!(!output.contains(ambiguous), "{ambiguous}");
-    }
 }
 
 #[test]

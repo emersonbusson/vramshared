@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -12,6 +11,7 @@ mod compression;
 mod gpu_status;
 mod header;
 mod host_memory;
+mod lifecycle;
 mod operation_banner;
 mod views;
 
@@ -21,6 +21,10 @@ use compression::compression_line;
 use header::degraded_cause;
 use header::draw_header;
 use host_memory::{host_memory_line, host_memory_snapshot};
+use lifecycle::{
+    IdleRow, LifecyclePresentation, classify_lifecycle, draw_calm_cache, draw_calm_gpu,
+    footer_lines, idle_memory_row,
+};
 use operation_banner::{active_action_summary, draw_operation_banner, has_active_operation};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -30,8 +34,6 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde::{Deserialize, Serialize};
 use views::{draw_details, draw_help, draw_pressure};
-
-use crate::zram_compression::{compression_ratio_of, resident_compression_from_status};
 
 use super::classify::observation_sample_is_stale;
 use super::i18n::{
@@ -93,9 +95,6 @@ fn draw_main(
     let baseline_height = if show_banner { 28 } else { 24 };
     let available_process_rows = usize::from(frame.area().height.saturating_sub(baseline_height));
     gpu_process_rows.truncate(available_process_rows);
-    // Reserve up to 4 process rows (RamShared CUDA worker + up to 3 Windows
-    // host GPU PIDs) when vertical space allows so transient 1-second WDDM
-    // activity never bounces panel heights.
     let reserved_process_rows = available_process_rows.min(4);
     let gpu_height =
         9 + u16::try_from(gpu_process_rows.len().max(reserved_process_rows)).unwrap_or(0);
@@ -133,32 +132,45 @@ fn draw_main(
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(rows[1 + offset]);
-    draw_memory(frame, top[0], observation, language);
-    let gpu_width = usize::from(top[1].width.saturating_sub(2));
-    let busy_line = gpu_sample.map_or_else(
-        || nvml_busy_line(observation, language, gpu_width),
-        |sample| sample.busy_line(language, gpu_width),
-    );
-    draw_gpu(
-        frame,
-        top[1],
-        observation,
-        language,
-        busy_line,
-        gpu_process_rows,
-    );
-    draw_cache(frame, rows[2 + offset], observation, history, language);
-    draw_action(frame, rows[3 + offset], observation, language);
+    let lifecycle = classify_lifecycle(observation, metadata);
+    let calm = lifecycle.calm_panels();
+    draw_memory(frame, top[0], observation, language, calm);
+    if calm {
+        draw_calm_gpu(frame, top[1], lifecycle, language);
+        draw_calm_cache(frame, rows[2 + offset], lifecycle, language);
+    } else {
+        let gpu_width = usize::from(top[1].width.saturating_sub(2));
+        let busy_line = gpu_sample.map_or_else(
+            || nvml_busy_line(observation, language, gpu_width),
+            |sample| sample.busy_line(language, gpu_width),
+        );
+        draw_gpu(
+            frame,
+            top[1],
+            observation,
+            language,
+            busy_line,
+            gpu_process_rows,
+        );
+        draw_cache(frame, rows[2 + offset], observation, history, language);
+    }
+    draw_action(frame, rows[3 + offset], observation, language, lifecycle);
     frame.render_widget(
         Paragraph::new(format!(
-            " [p] {}   [d] {}   [l] {}   [?] {}   [q] {}",
+            " [b] Benchmark   [p] {}   [d] {}   [l] {}   [?] {}   [q] {}",
             text.pressure, text.details, text.switch_language, text.glossary, text.quit
         )),
         rows[4 + offset],
     );
 }
 
-fn draw_memory(frame: &mut Frame<'_>, area: Rect, observation: &Observation, language: Language) {
+fn draw_memory(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    observation: &Observation,
+    language: Language,
+    calm: bool,
+) {
     let text = text(language);
     let mem = &observation.mem;
     let bar_width = if area.width < 50 { 5 } else { 14 };
@@ -182,7 +194,13 @@ fn draw_memory(frame: &mut Frame<'_>, area: Rect, observation: &Observation, lan
         MemoryScope::Wsl | MemoryScope::Wsl2
     );
     if wsl {
-        lines.push(Line::from(host_memory_line(observation, language)));
+        lines.push(Line::from(
+            if calm && host_memory_snapshot(observation).is_none() {
+                idle_memory_row(language, IdleRow::HostBridge).to_string()
+            } else {
+                host_memory_line(observation, language)
+            },
+        ));
     }
     if let Some((total, free)) = mem.swap_pair() {
         let used = total.saturating_sub(free);
@@ -272,6 +290,8 @@ fn draw_memory(frame: &mut Frame<'_>, area: Rect, observation: &Observation, lan
         usize::from(area.width.saturating_sub(2)),
     ) {
         lines.push(Line::from(row));
+    } else if calm {
+        lines.push(Line::from(idle_memory_row(language, IdleRow::Compression)));
     } else {
         lines.push(Line::from(format!(" {}", text.not_measured)));
     }
@@ -328,11 +348,7 @@ fn draw_gpu(
             fmt_bytes(gpu.vram_reserve_enforced_mib.saturating_mul(MIB), language)
         )));
     } else {
-        lines.push(Line::from(pick(
-            language,
-            " Worker VRAM budget: not measured",
-            " Orçamento de VRAM do worker: não medido",
-        )));
+        lines.push(Line::from(format!(" {}: {}", text.gpu, text.unavailable)));
     }
     lines.push(Line::from(busy_line));
     if let Some(gpu) = observation.gpu.as_ref()
@@ -438,7 +454,26 @@ fn action_now_line(observation: &Observation, language: Language) -> String {
     )
 }
 
-fn draw_action(frame: &mut Frame<'_>, area: Rect, observation: &Observation, language: Language) {
+fn draw_action(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    observation: &Observation,
+    language: Language,
+    lifecycle: LifecyclePresentation,
+) {
+    if let Some((calm_now, calm_action)) = footer_lines(lifecycle, language) {
+        let now = if calm_now.is_empty() {
+            action_now_line(observation, language)
+        } else {
+            calm_now.to_string()
+        };
+        frame.render_widget(
+            Paragraph::new(vec![Line::from(now), Line::from(calm_action)])
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
     let text = text(language);
     let now = action_now_line(observation, language);
     let disk_pct = tier_bytes(observation, "disk")
@@ -501,24 +536,20 @@ fn tier_bytes(observation: &Observation, name: &str) -> Option<(u64, u64)> {
 }
 
 fn zram_ratio_line(observation: &Observation, language: Language) -> String {
-    let Some(zram) = observation.value("zram_compression") else {
-        return text(language).not_measured.to_string();
-    };
-    let Some((original, stored)) = resident_compression_from_status(zram) else {
-        return text(language).not_measured.to_string();
-    };
-    if original == 0 && stored == 0 {
-        let backed = zram
-            .get("backed_data_bytes")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        return if backed > 0 {
-            pick(language, "zram spilled to origin", "zram na origem").to_string()
-        } else {
-            pick(language, "zram 0 B resident", "zram 0 B residente").to_string()
-        };
-    }
-    compression_ratio_of(original, stored).map_or_else(
+    let ratio = observation
+        .value("zram_compression")
+        .and_then(|value| {
+            value
+                .get("orig_data_bytes")
+                .and_then(|value| value.as_u64())
+                .zip(
+                    value
+                        .get("compr_data_bytes")
+                        .and_then(|value| value.as_u64()),
+                )
+        })
+        .and_then(|(orig, stored)| (stored > 0).then(|| orig as f64 / stored as f64));
+    ratio.map_or_else(
         || text(language).not_measured.to_string(),
         |ratio| format!("zram {}:1", language.number(format!("{ratio:.2}"))),
     )

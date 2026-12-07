@@ -28,18 +28,18 @@ name = "ramsharedd"
 path = "src/main.rs"
 
 [dependencies]
-ramshared-config = { version = "1.0.7", path = "../ramshared-config" }
-ramshared-exec = { version = "1.0.7", path = "../ramshared-exec" }
-ramshared-cuda = { version = "1.0.7", path = "../ramshared-cuda" }
-ramshared-dxg = { version = "1.0.7", path = "../ramshared-dxg" }
-ramshared-vulkan = { version = "1.0.7", path = "../ramshared-vulkan" }
-ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
-ramshared-block = { version = "1.0.7", path = "../ramshared-block" }
-ramshared-broker = { version = "1.0.7", path = "../ramshared-broker" }
-ramshared-tier = { version = "1.0.7", path = "../ramshared-tier" }
-ramshared-integrity = { version = "1.0.7", path = "../ramshared-integrity" }
-ramshared-uring = { version = "1.0.7", path = "../ramshared-uring" }
-ramshared-ipc = { version = "1.0.7", path = "../ramshared-ipc" }
+ramshared-config = { version = "1.0.8", path = "../ramshared-config" }
+ramshared-exec = { version = "1.0.8", path = "../ramshared-exec" }
+ramshared-cuda = { version = "1.0.8", path = "../ramshared-cuda" }
+ramshared-dxg = { version = "1.0.8", path = "../ramshared-dxg" }
+ramshared-vulkan = { version = "1.0.8", path = "../ramshared-vulkan" }
+ramshared-vram = { version = "1.0.8", path = "../ramshared-vram" }
+ramshared-block = { version = "1.0.8", path = "../ramshared-block" }
+ramshared-broker = { version = "1.0.8", path = "../ramshared-broker" }
+ramshared-tier = { version = "1.0.8", path = "../ramshared-tier" }
+ramshared-integrity = { version = "1.0.8", path = "../ramshared-integrity" }
+ramshared-uring = { version = "1.0.8", path = "../ramshared-uring" }
+ramshared-ipc = { version = "1.0.8", path = "../ramshared-ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -54,4 +54,4 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dev-dependencies]
-ramshared-winsvc = { version = "1.0.7", path = "../ramshared-winsvc" }
+ramshared-winsvc = { version = "1.0.8", path = "../ramshared-winsvc" }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -23,6 +22,12 @@ use super::{
     PumpConfig, PumpCycleSample, PumpPolicy, TickOutcome, WritebackOutcome, classify_writeback,
     measure_cycle,
 };
+
+const RECOMPRESS_ATTR: &str = "recompress";
+/// Recompress aged idle pages >= 2 KiB compressed with the armed secondary
+/// compressor (`zstd`, priority=1) before spilling to NBD/SSD.
+const RECOMPRESS_IDLE_THRESHOLD_SPEC: &str = "type=idle threshold=2048";
+const RECOMPRESS_IDLE_FALLBACK_SPEC: &str = "type=idle";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TwoPhaseState {
@@ -106,8 +111,12 @@ impl TwoPhasePump {
             } => {
                 let elapsed = now().saturating_sub(marked_at);
                 if elapsed >= Duration::from_secs(config.idle_seconds) {
+                    let recomp_written = try_recompress_idle_pages(config, &zram_device, write);
                     self.state = TwoPhaseState::DrainingIdle;
-                    self.drain_idle(&zram_device, config, policy, write, read_counter, now)
+                    let (mut outcome, sample) =
+                        self.drain_idle(&zram_device, config, policy, write, read_counter, now);
+                    outcome.written = outcome.written.saturating_add(recomp_written);
+                    (outcome, sample)
                 } else if !huge_drained {
                     let (outcome, sample, done) =
                         run_huge_cycle(&zram_device, config, policy, 0, write, read_counter, now);
@@ -223,6 +232,32 @@ impl TwoPhasePump {
 fn sysfs_path(zram_device: &str, attribute: &str) -> PathBuf {
     let name = zram_device.rsplit('/').next().unwrap_or(zram_device);
     Path::new("/sys/block").join(name).join(attribute)
+}
+
+/// Best-effort cold-page secondary recompression (`CONFIG_ZRAM_MULTI_COMP`).
+///
+/// Triggered once per aging epoch when the kernel exposes `recompress`,
+/// compacting bulky idle `lzo-rle` pages into dense `zstd` inside ZRAM before
+/// spilling over NBD/SSD. Never fails the tick if the kernel declines or lacks
+/// secondary recompression.
+fn try_recompress_idle_pages(config: &PumpConfig, zram_device: &str, write: WriteFn<'_>) -> usize {
+    let name = zram_device.rsplit('/').next().unwrap_or(zram_device);
+    if !config
+        .sys_block_root
+        .join(name)
+        .join(RECOMPRESS_ATTR)
+        .exists()
+    {
+        return 0;
+    }
+    let path = sysfs_path(zram_device, RECOMPRESS_ATTR);
+    match write(&path, RECOMPRESS_IDLE_THRESHOLD_SPEC) {
+        Ok(_) => 1,
+        Err(error) if is_unsupported_mode_error(&error.to_string()) => {
+            usize::from(write(&path, RECOMPRESS_IDLE_FALLBACK_SPEC).is_ok())
+        }
+        Err(_) => 0,
+    }
 }
 
 pub(super) fn enable_writeback_limit(
@@ -368,6 +403,8 @@ pub(super) fn tick_direct_huge_and_idle(
     let mut written = 0usize;
     for step in &plan.steps {
         if step.attribute == "writeback" {
+            written =
+                written.saturating_add(try_recompress_idle_pages(config, &zram_device, write));
             let before = read_counter(&counter_path);
             let started = now();
             let wb_path = plan.path(&zram_device, step.attribute);

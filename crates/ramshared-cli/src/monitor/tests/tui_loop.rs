@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -22,6 +21,7 @@ fn empty_dashboard_metadata() -> DashboardMetadata {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
+        release_installed: true,
     }
 }
 

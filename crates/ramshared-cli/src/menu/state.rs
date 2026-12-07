@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -23,10 +22,13 @@ use crate::monitor::Language;
 pub(crate) const MAX_FILTER_LEN: usize = 64;
 const PAGE_STEP: usize = 5;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MenuHitMap {
     pub(crate) list_inner: Rect,
     pub(crate) list_offset: usize,
+    /// Maps each visual list row (including non-interactive category dividers)
+    /// to its index in `MenuState::visible`. Empty uses direct 1:1 mapping.
+    pub(crate) row_to_visible: Vec<Option<usize>>,
 }
 
 impl MenuHitMap {
@@ -37,8 +39,16 @@ impl MenuHitMap {
         if !in_x || !in_y {
             return None;
         }
-        let idx = self.list_offset + usize::from(row - self.list_inner.y);
-        (idx < visible_len).then_some(idx)
+        let visual_idx = self.list_offset + usize::from(row - self.list_inner.y);
+        if self.row_to_visible.is_empty() {
+            (visual_idx < visible_len).then_some(visual_idx)
+        } else {
+            self.row_to_visible
+                .get(visual_idx)
+                .copied()
+                .flatten()
+                .filter(|&pos| pos < visible_len)
+        }
     }
 }
 
@@ -143,7 +153,7 @@ impl MenuState {
         }
     }
 
-    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent, hit: MenuHitMap) -> MenuTransition {
+    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent, hit: &MenuHitMap) -> MenuTransition {
         if matches!(self.mode, MenuMode::Confirm { .. }) {
             return MenuTransition::Stay;
         }
@@ -451,26 +461,44 @@ mod tests {
         let hit = MenuHitMap {
             list_inner: Rect::new(2, 4, 50, 15),
             list_offset: 0,
+            row_to_visible: Vec::new(),
         };
         assert_eq!(
-            state.handle_mouse(mouse(MouseEventKind::Moved, 10, 5), hit),
+            state.handle_mouse(mouse(MouseEventKind::Moved, 10, 5), &hit),
             MenuTransition::Stay
         );
         assert_eq!(state.selected_pos, 1);
         assert_eq!(
-            state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 5), hit),
+            state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 5), &hit),
             MenuTransition::Execute(1)
         );
         assert_eq!(
-            state.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5), hit),
+            state.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5), &hit),
             MenuTransition::Stay
         );
         assert_eq!(state.selected_pos, 2);
         assert_eq!(
-            state.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5), hit),
+            state.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5), &hit),
             MenuTransition::Stay
         );
         assert_eq!(state.selected_pos, 1);
+
+        // Grouped visual map ignores category header rows (`None`) and resolves command rows.
+        let grouped_hit = MenuHitMap {
+            list_inner: Rect::new(2, 4, 50, 15),
+            list_offset: 0,
+            row_to_visible: vec![None, Some(0), Some(1)],
+        };
+        assert_eq!(
+            state.handle_mouse(mouse(MouseEventKind::Moved, 10, 4), &grouped_hit),
+            MenuTransition::Stay
+        );
+        assert_eq!(state.selected_pos, 1);
+        assert_eq!(
+            state.handle_mouse(mouse(MouseEventKind::Moved, 10, 5), &grouped_hit),
+            MenuTransition::Stay
+        );
+        assert_eq!(state.selected_pos, 0);
 
         // Mouse clicks inside Confirm modal are safely ignored.
         let down_idx = find_by_hotkey('x').expect("down");
@@ -478,7 +506,7 @@ mod tests {
             item_index: down_idx,
         };
         assert_eq!(
-            state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 4), hit),
+            state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 4), &hit),
             MenuTransition::Stay
         );
         state.mode = MenuMode::Browse;

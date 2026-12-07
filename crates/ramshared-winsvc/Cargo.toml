@@ -32,13 +32,13 @@ name = "ramshared_winsvc"
 path = "src/lib.rs"
 
 [dependencies]
-ramshared-block = { version = "1.0.7", path = "../ramshared-block" }
-ramshared-broker = { version = "1.0.7", path = "../ramshared-broker" }
-ramshared-ipc = { version = "1.0.7", path = "../ramshared-ipc" }
-ramshared-winbroker = { version = "1.0.7", path = "../ramshared-winbroker" }
-ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
+ramshared-block = { version = "1.0.8", path = "../ramshared-block" }
+ramshared-broker = { version = "1.0.8", path = "../ramshared-broker" }
+ramshared-ipc = { version = "1.0.8", path = "../ramshared-ipc" }
+ramshared-winbroker = { version = "1.0.8", path = "../ramshared-winbroker" }
+ramshared-vram = { version = "1.0.8", path = "../ramshared-vram" }
 # Product CUDA path (probe + runtime); pure planning helpers are usable on all hosts.
-ramshared-cuda = { version = "1.0.7", path = "../ramshared-cuda" }
+ramshared-cuda = { version = "1.0.8", path = "../ramshared-cuda" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1"
