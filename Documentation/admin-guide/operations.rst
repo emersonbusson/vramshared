@@ -70,7 +70,13 @@ Starting the Cascade (``up``)
 origin (never formatting it), initializes the block transport (``nbd`` on
 standard WSL2 when explicitly acknowledged with ``--accept-wsl2-nbd``, or
 ``ublk`` on qualified kernels), and mounts the three-tier swap hierarchy:
-**zram (prio 200) -> RamShared VRAM/SSD (prio 100) -> fallback disk (prio -2)**.
+**zram (prio 200) -> RamShared VRAM/SSD (writeback target or prio 100) -> fallback disk (prio -2)**.
+
+In ``writeback`` posture (``--zram-writeback-tier``), ``/dev/nbd0`` stays out
+of ``/proc/swaps`` and acts as ``zram``'s backing store. The daemon's bounded
+two-phase spill pump drains incompressible ``huge`` pages before aged ``idle``
+pages within a single per-tick writeback budget so Tier 1 retains dense
+compression.
 
 Status, Monitoring & Diagnostics
 ================================
@@ -84,10 +90,59 @@ Inspect live status, launch the interactive TUI, or stream JSONL telemetry::
     $ ramshared monitor --compact
     $ ramshared monitor --jsonl --output /var/log/ramshared/monitor.jsonl --heartbeat /run/ramshared/heartbeat.json
 
+``ramshared top`` displays real-time Tier 1 ZRAM compression (distinguishing
+zero-resident or spilled-to-origin states from unmeasured telemetry), the
+active RamShared CUDA/PTX LZ4 worker alongside a 6-second stabilized list of
+Windows host WDDM PIDs, physical/logical VRAM slab occupancy, and live
+operation banners during signed upgrades or multi-tier stress runs. Pressing
+``[l]`` toggles English / Português (Brasil); ``[p]`` opens the pressure view
+and ``[d]`` opens details.
+
 Export a bounded (<= 16 MiB, redacted) diagnostic bundle or summarize an event log::
 
     $ ramshared diagnose export --output ./ramshared-diag.json
     $ ramshared diagnose --events /var/log/ramshared/telemetry.jsonl --json
+
+Multi-Wave Stress & Integrity Qualification (``stress`` / ``bench``)
+====================================================================
+
+Exercise all three tiers with configurable fill-compress-verify-drain waves
+and full SHA-256 readback verification::
+
+    $ ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy-profile realistic --json
+
+Key stress options:
+
+* ``--cascade`` — requires a healthy 3-tier cascade at admission (supports both
+  direct-swap and bound ``writeback`` postures).
+* ``--waves <1-100>`` — runs repeated fill, hold, SHA-256 verification, drop,
+  and drain cycles.
+* ``--drain-sec <0-600>`` — post-wave settlement window sampling tier drainage
+  (defaults to ``10`` seconds when ``--waves > 1``).
+* ``--entropy-profile <compressible|mixed|realistic>`` — controls page
+  compressibility (``realistic`` mixes 60% compressible, 25% medium-entropy,
+  and 15% incompressible pages to trigger both ZRAM compression and ``huge``
+  page writeback).
+
+To saturate all three swap tiers on a memory-capped WSL2 guest without starving
+the guest kernel or ``ramshared-control.slice``, launch ``ramshared stress``
+inside a memory-bounded cgroup (for example ``systemd-run --scope -p MemoryHigh=128M -p MemoryMax=256M -p MemorySwapMax=infinity``).
+
+Control-Plane Memory Reserve Policy
+===================================
+
+``ramshared-supervisor`` protects the control plane (``ramshared-control.slice``,
+``MemoryMin=512M``) with a proportional reserve of ``max(MemTotal / 4, 2 GiB)``
+(keeping the exact ``4 GiB+`` floor on ``>= 16 GiB`` hosts while avoiding
+false-positive ``CRITICAL`` alerts on ``8-12 GiB`` WSL2 guests):
+
+* **GUARDED:** ``MemAvailable < reserve`` or ``PSI full >= 2%`` — closes new
+  heavy workload admissions while keeping Tier 2 GPU VRAM cache ``ACTIVE``.
+* **CRITICAL:** ``MemAvailable < 3/4 * reserve`` or ``PSI full >= 5%`` — freezes
+  discardable scopes and requests reclaim while keeping GPU VRAM cache ``ACTIVE``.
+* **EMERGENCY:** ``MemAvailable < 1/2 * reserve`` or ``PSI full >= 10%`` — pauses
+  GPU VRAM cache cleanly (falling back seamlessly to the SSD origin) and
+  protects the ``600 MiB`` WSL2 Hyper-V headroom floor.
 
 Releasing GPU VRAM Cache (``demote``)
 =====================================

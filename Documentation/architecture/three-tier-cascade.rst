@@ -51,13 +51,30 @@ All GPU driver FFI (``libcuda.so.1`` / ``libnvidia-ml.so.1`` / Vulkan /
 ``/dev/dxg``) runs inside a dedicated child worker process communicating over
 a bounded local IPC channel (``ramshared-block``):
 
+* **GPU-side CUDA/PTX LZ4 compression:** Clean read-through blocks cached in
+  VRAM are compressed on-GPU into a bounded physical slab (multiplying logical
+  cache residency by ~2-3.5x on compressible pages). Codec synchronization uses
+  a 2 ms spin phase followed by cooperative yielding inside calibrated WSL2
+  WDDM budgets (``120 ms`` codec sub-deadline, ``180 ms`` cache read budget,
+  ``350 ms`` IPC read timeout), poisoning the codec fail-closed if a real
+  deadline ever expires.
+* **Continuous host GPU catalog streaming:** A dedicated ``poll(2)`` drain
+  thread in the worker continuously drains the authenticated host GPU catalog
+  socket so rapid host budget bursts never stall the parent broker or cause
+  spurious worker evictions.
+* **Bounded two-phase ZRAM spill pump:** In ``writeback`` posture,
+  ``ramsharedd`` drains incompressible ``huge`` pages before aged ``idle``
+  pages within a single per-tick budget, keeping Tier 1 compression ratios high
+  and monitoring ``/proc/pressure/memory`` (PSI) to adapt writeback pacing.
+* **Fail-closed hardware & heartbeat ordering:** ``ramshared-host-gate.service``
+  pulls ``ramshared-cascade-health.service`` ahead of host-gate verification
+  and refuses contradictory ``clean`` hardware verdicts paired with nonzero
+  MCE, SIGBUS, or unclean-shutdown counters.
 * Device-wide occupancy on NVIDIA GPUs is queried through NVML
   (``nvmlDeviceGetMemoryInfo``), never process-scoped ``cuMemGetInfo`` alone.
 * On WSL2, guest DXG adapter LUIDs and host allocator UUIDs occupy distinct
   namespaces; adapter binding validates creator liveness via ``pidfd`` and
   never guesses correspondence by numeric index.
-* Adaptive ZRAM spill pumping monitors ``/proc/pressure/memory`` (PSI) and
-  adjusts writeback pacing to prevent reclaim stalls.
 
 Workspace Crate Map
 ===================
