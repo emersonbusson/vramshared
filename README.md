@@ -16,15 +16,24 @@ compressed RAM (`zram`) and an authoritative SSD origin.
 
 ## Live Demo (`ramshared top` & `ramshared menu`)
 
+https://github.com/user-attachments/assets/c3cab228-a013-40be-b0f2-78dc820f84ee
+
+*Full `3m 48s` 1080p real-terminal capture (`v1.0.8-rc.2`, clean tree `0a30a61e`, 11.7 GiB WSL2 guest + NVIDIA RTX 2060 6 GiB VRAM):
+fail-closed lifecycle states (`STANDBY` -> `NOT INSTALLED` -> live `IN PROGRESS` signed
+installation banner -> `HEALTHY`), interactive `ramshared menu` in English and
+Português (Brasil) with `/` live filter and confirmation modal, `ramshared top`
+hotkeys (`[p]`/`[d]`/`[?]`/`[l]`), live 3-tier stress reaching `3,457 MiB` Tier 1 ZRAM
+(`3.29:1`–`3.47:1`), `4.93:1` GPU CUDA/PTX LZ4 cache, `0` stale GPU telemetry ticks,
+`3,584 MiB` SHA-256 bit-exact readback (`0` mismatches), and post-stress `ramshared status`
++ `ramshared down --plan [SAFE]`.
+[Direct 1080p MP4 download](https://github.com/emersonbusson/vramshared/releases/download/v1.0.8/ramshared-v1.0.8-demo-1080p.mp4).*
+
+<details>
+<summary>Compact auto-playing preview (GIF, 2.2 MiB)</summary>
+
 ![RamShared v1.0.8 live lifecycle states, interactive command hub, and 3-tier cascade stress](assets/ramshared-top-demo.gif)
 
-*Real terminal capture (`v1.0.8-rc.2`, clean tree `0a30a61e`, 11.7 GiB WSL2 guest + NVIDIA RTX 2060 6 GiB VRAM):
-fail-closed lifecycle transitions (`NOT INSTALLED` -> live `IN PROGRESS` signed
-installation banner -> `HEALTHY`), interactive `ramshared menu` in English and
-Português (Brasil) with confirmation modal, and live 3-tier stress reaching
-`3,457 MiB` Tier 1 ZRAM (`3.29:1`–`3.47:1`), `4.93:1` GPU CUDA/PTX LZ4 cache,
-`0` stale GPU telemetry ticks, and `3,584 MiB` SHA-256 bit-exact readback
-(`0` mismatches). [Watch full 3m 36s 1080p MP4 demo](https://github.com/emersonbusson/vramshared/releases/download/v1.0.8/ramshared-v1.0.8-demo-1080p.mp4).*
+</details>
 
 ## Architecture
 
