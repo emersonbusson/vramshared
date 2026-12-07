@@ -357,6 +357,11 @@ fn drive_nbd_loop(
             };
 
             if let Some(job) = job {
+                // Flush any due telemetry/heartbeat publication before blocking
+                // the dispatcher thread on inline backpressure I/O.
+                if backend.publication_due() {
+                    backend.on_tick(nbd_dev, &mut state, starter);
+                }
                 let t0 = Instant::now();
                 let out = backend.serve_inline(&job.req, &job.payload);
                 let lat_us = starter.elapsed_us(t0);
@@ -552,5 +557,138 @@ pub(crate) fn run_nbd_with_startup<P: VramProvider, S: NbdRuntimeStarter>(
             starter,
             notify_socket,
         )
+    }
+}
+
+#[cfg(test)]
+mod pre_inline_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    struct OrderRecordingBackend {
+        events: Vec<&'static str>,
+        due: bool,
+    }
+
+    impl NbdServeBackend for OrderRecordingBackend {
+        fn publication_due(&self) -> bool {
+            self.due
+        }
+
+        fn zero_export(&mut self, _base: u64, _len: u64) -> bool {
+            true
+        }
+
+        fn submit_job(&mut self, job: Job) -> Option<Job> {
+            Some(job)
+        }
+
+        fn serve_inline(&mut self, req: &Request, _payload: &[u8]) -> ServeOutcome {
+            self.events.push("serve_inline");
+            ServeOutcome {
+                reply: ramshared_block::encode_simple_reply(0, req.handle),
+                read_data: Vec::new(),
+                disconnect: false,
+            }
+        }
+
+        fn on_tick(
+            &mut self,
+            _nbd_dev: &str,
+            _state: &mut NbdServeState,
+            _starter: &mut dyn NbdRuntimeStarter,
+        ) {
+            self.events.push("on_tick");
+            self.due = false;
+        }
+    }
+
+    struct MinimalStarter;
+    impl NbdRuntimeStarter for MinimalStarter {
+        fn lock_memory(
+            &mut self,
+            _force: bool,
+            _lock_future: bool,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+        fn start_acceptor(
+            &mut self,
+            _listener: UnixListener,
+            _exports: Arc<Vec<ramshared_block::handshake::Export>>,
+            _tx_flags: u16,
+            _jobs_tx: SyncSender<WMsg>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+        fn nbd_used_kb(&mut self, _nbd_dev: &str) -> u64 {
+            0
+        }
+        fn nbd_swap_is_explicitly_absent(&mut self, _nbd_dev: &str) -> bool {
+            true
+        }
+        fn try_claim_shutdown(&mut self, _nbd_dev: &str) -> Option<ShutdownPermit> {
+            Some(ShutdownPermit::injected(()))
+        }
+        fn publish_demote(&mut self, _status: &ramshared_wsl2d::DemoteStatusFile) {}
+        fn elapsed_us(&mut self, _started: Instant) -> u64 {
+            0
+        }
+        fn spawn_swapoff(
+            &mut self,
+            _nbd_dev: &str,
+        ) -> Receiver<ramshared_wsl2d::swap::SwapoffOutcome> {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            rx
+        }
+        fn spawn_recovery_activation(
+            &mut self,
+            _nbd_dev: &str,
+            _priority: i16,
+        ) -> Result<Receiver<bool>, Box<dyn std::error::Error>> {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            Ok(rx)
+        }
+    }
+
+    #[test]
+    fn inline_fallback_flushes_due_publication_before_blocking_serve_inline() {
+        let (jobs_tx, jobs_rx) = sync_channel::<WMsg>(4);
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Reply>();
+        let credit = ramshared_wsl2d::reply_budget::ReplyBudget::new(2, 0)
+            .admit(0)
+            .unwrap();
+        let req = Request {
+            flags: 0,
+            cmd: Command::Flush,
+            handle: 7,
+            offset: 0,
+            len: 0,
+        };
+        jobs_tx
+            .send(WMsg::Job(Job {
+                export: 0,
+                req,
+                payload: Vec::new(),
+                reply: reply_tx,
+                credit,
+            }))
+            .unwrap();
+        jobs_tx.send(WMsg::Shutdown).unwrap();
+        drop(jobs_tx);
+
+        let mut backend = OrderRecordingBackend {
+            events: Vec::new(),
+            due: true,
+        };
+        let mut starter = MinimalStarter;
+        let _permit = drive_nbd_loop("/dev/nbd0", &jobs_rx, &mut backend, &mut starter);
+        let _reply = reply_rx.recv().unwrap();
+
+        assert!(backend.events.len() >= 2, "{:?}", backend.events);
+        assert_eq!(backend.events[0], "on_tick");
+        assert_eq!(backend.events[1], "serve_inline");
     }
 }

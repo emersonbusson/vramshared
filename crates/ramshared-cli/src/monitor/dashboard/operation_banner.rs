@@ -391,6 +391,7 @@ mod tests {
             restart_executable: None,
             runtime_notice: None,
             update_notice: None,
+            release_installed: true,
         };
         let mut terminal = Terminal::new(TestBackend::new(132, 36)).expect("terminal");
         terminal

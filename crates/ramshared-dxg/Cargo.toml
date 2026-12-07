@@ -25,4 +25,4 @@ expect_used = "deny"
 
 [dependencies]
 libc = "0.2.189"
-ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
+ramshared-vram = { version = "1.0.8", path = "../ramshared-vram" }

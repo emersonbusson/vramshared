@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -280,6 +279,7 @@ fn dashboard_renders_notices_and_risk_states() {
         restart_executable: None,
         runtime_notice: Some("runtime notice".into()),
         update_notice: Some("update notice".into()),
+        release_installed: true,
     };
     // Each case pins the product verdict and the protection claim
     // separately. Folding them into one match is what printed
@@ -550,7 +550,7 @@ fn tier_presence_status_distinguishes_absence_from_a_measured_off() {
 
 /// A present tier whose figure pair did not arrive publishes the
 /// unmeasured face — never `0` and never `ARMED`-holding-nothing. This is
-/// the verified test case face: a missing `used_kib` / `size_kib` key is
+/// the EVD-0268 §2.4 face: a missing `used_kib` / `size_kib` key is
 /// absence, not a measured zero occupancy.
 #[test]
 fn tier_presence_never_publishes_armed_from_an_absent_figure_key() {

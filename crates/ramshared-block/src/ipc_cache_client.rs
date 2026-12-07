@@ -69,6 +69,14 @@ pub const WRITE_MIRROR_PAUSE: Duration = Duration::from_millis(250);
 /// permanently revoked the cache under write load (worker EPIPE after the
 /// parent's fail-closed shutdown).
 pub const HEARTBEAT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+/// Hard freshness deadline for worker heartbeats under sustained write load.
+///
+/// Strictly below `GPU_BUDGET_MAX_AGE_MS` (5 s) so continuous writeback bursts
+/// cannot starve `MSG_HEARTBEAT_REQ` into false `*_telemetry_invalid_or_stale`
+/// blocks. Once crossed, write mirrors temporarily convert to invalidations
+/// and `refresh_until` bypasses voluntary drain-grace deferral while preserving
+/// DT-10 mid-frame stream integrity.
+pub const HEARTBEAT_FRESHNESS_URGENT: Duration = Duration::from_secs(3);
 const MAX_UNACKED_PROMOTE_BYTES: usize = 256 * 1024;
 const MAX_UNACKED_PROMOTE_FRAMES: u32 = 4;
 
@@ -521,6 +529,10 @@ impl IpcCacheClient {
         if self.pacing.read_drain_grace.is_zero() {
             return false;
         }
+        if self.heartbeat_is_urgent() {
+            self.mirror_pause_until = now.checked_add(WRITE_MIRROR_PAUSE);
+            return true;
+        }
         if self.mirror_pause_until.is_some_and(|until| now < until) {
             return true;
         }
@@ -533,6 +545,13 @@ impl IpcCacheClient {
             return self.mirror_pause_until.is_some();
         }
         false
+    }
+
+    fn heartbeat_is_urgent(&self) -> bool {
+        !self.pacing.min_heartbeat_interval.is_zero()
+            && self
+                .last_heartbeat_at
+                .is_some_and(|at| at.elapsed() >= HEARTBEAT_FRESHNESS_URGENT)
     }
 
     fn mutations_are_draining(&self) -> bool {

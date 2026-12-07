@@ -1,9 +1,3 @@
-// Author: Emerson Busson
-// Email: emersonbusson@gmail.com
-// GitHub: https://github.com/emersonbusson
-// LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
-// File: crates/ramshared-cli/src/monitor/dashboard/header.rs
 //! Main dashboard health, swap, cache and telemetry status.
 
 use ratatui::Frame;
@@ -19,6 +13,7 @@ use super::super::i18n::{
 use super::super::model::{MemoryScope, Observation};
 use super::super::render::{DashboardMetadata, format_uptime_seconds};
 use super::gpu_status::{GpuPanelDelay, gpu_panel_delay};
+use super::lifecycle::{classify_lifecycle, header_verdict};
 use super::{GIB, KIB, cache_snapshot, pick};
 
 pub(super) fn draw_header(
@@ -60,6 +55,15 @@ pub(super) fn draw_header(
         ),
         None if stale_sample => Some(text.stale.to_string()),
         None => degraded_cause(observation, language),
+    };
+    let lifecycle_verdict = header_verdict(
+        observation,
+        classify_lifecycle(observation, metadata),
+        language,
+    );
+    let (overall_label, cause) = match lifecycle_verdict {
+        Some((word, why, _)) => (word.to_string(), Some(why.to_string())),
+        None => (overall_label, cause),
     };
     let cause = cause.map(|cause| format!(" — {cause}")).unwrap_or_default();
     let swap = status_label(language, observation.string("protection_state"));
@@ -122,6 +126,7 @@ pub(super) fn draw_header(
         )),
     ];
     let color = match overall.as_str() {
+        _ if lifecycle_verdict.is_some() => lifecycle_verdict.map_or(Color::Red, |(_, _, c)| c),
         "HEALTHY" if !stale_sample => Color::Green,
         "HEALTHY" | "DEGRADED" | "UNKNOWN" => Color::Yellow,
         "BLOCKED" if gpu_delay.is_some() && !stale_sample => Color::Yellow,

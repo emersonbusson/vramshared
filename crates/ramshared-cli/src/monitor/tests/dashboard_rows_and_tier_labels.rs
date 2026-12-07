@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -90,6 +89,7 @@ fn the_banner_distinguishes_an_unreadable_uptime_from_a_real_zero() {
             restart_executable: None,
             runtime_notice: None,
             update_notice: None,
+            release_installed: true,
         };
         let backend = TestBackend::new(180, 40);
         let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -130,6 +130,7 @@ fn dashboard_labels_wsl2_guest_memory_and_formats_kib_as_mib() {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
+        release_installed: false,
     };
     let backend = TestBackend::new(180, 40);
     let mut terminal = Terminal::new(backend).expect("test terminal");

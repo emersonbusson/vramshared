@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -96,4 +95,83 @@ fn caller_cannot_extend_the_clients_local_read_timeout() {
         CacheRead::Failed
     );
     assert!(started.elapsed() < Duration::from_millis(90));
+}
+
+/// SPEC telemetry-and-lifecycle-ux DT-1 (legitimate): under continuous write
+/// mirrors, once `HEARTBEAT_FRESHNESS_URGENT` (3 s) has elapsed since the last
+/// heartbeat, `update()` pauses write mirrors into invalidations and
+/// `refresh_until()` issues a real `MSG_HEARTBEAT_REQ` instead of starving past
+/// the 5 s `GPU_BUDGET_MAX_AGE_MS` gate.
+#[test]
+fn urgent_heartbeat_pauses_write_mirrors_and_refreshes_under_continuous_updates() {
+    use std::io::{Read, Write};
+    let (client_sock, mut peer) = UnixStream::pair().unwrap();
+    let mut client = IpcCacheClient::new(client_sock, Duration::from_millis(200), 4096);
+    client.last_heartbeat_at =
+        Some(Instant::now() - HEARTBEAT_FRESHNESS_URGENT - Duration::from_millis(50));
+    client.last_update_at = Some(Instant::now());
+    client.last_mutation_at = Some(Instant::now());
+
+    // Write mirror yields immediately to invalidation (`Skipped`) while heartbeat is urgent.
+    assert_eq!(client.update(0, &[7u8; 4096]), CacheMutation::Skipped);
+    let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
+    peer.read_exact(&mut hdr_buf).unwrap();
+    let update_frame = FrameHeader::decode(&hdr_buf).unwrap();
+    assert_eq!(
+        update_frame.msg_type, MSG_INVALIDATE_REQ,
+        "urgent heartbeat must convert write mirrors to lightweight invalidations"
+    );
+
+    // Peer thread answers the urgent heartbeat round-trip.
+    let worker = std::thread::spawn(move || {
+        let mut req_buf = [0u8; FRAME_HEADER_LEN];
+        peer.read_exact(&mut req_buf).unwrap();
+        let req = FrameHeader::decode(&req_buf).unwrap();
+        assert_eq!(req.msg_type, MSG_HEARTBEAT_REQ);
+        let resp = FrameHeader {
+            msg_type: MSG_HEARTBEAT_RESP,
+            status: STATUS_OK,
+            correlation_id: req.correlation_id,
+            offset: 4096,
+            payload_len: 0,
+            aux: 64,
+        };
+        peer.write_all(&resp.encode()).unwrap();
+    });
+
+    let refreshed = client
+        .refresh_until(Instant::now() + Duration::from_millis(200))
+        .expect("urgent heartbeat must complete under continuous write load");
+    assert_eq!(refreshed, 64 * 1024);
+    worker.join().unwrap();
+}
+
+/// SPEC telemetry-and-lifecycle-ux DT-1 (refusal): DT-10 framing integrity wins
+/// over urgency — a mid-frame unwritten `pending_frame` that cannot drain must
+/// never allow `MSG_HEARTBEAT_REQ` to interleave on the wire.
+#[test]
+fn urgent_heartbeat_never_interleaves_mid_frame_pending_buffer() {
+    use std::io::Read;
+    let (client_sock, mut peer) = UnixStream::pair().unwrap();
+    // Saturate the peer receive buffer so nonblocking pending drain stalls.
+    client_sock.set_nonblocking(true).unwrap();
+    let filler = vec![0xAAu8; 64 * 1024];
+    while client_sock.try_clone().unwrap().write(&filler).is_ok() {}
+    client_sock.set_nonblocking(false).unwrap();
+
+    let mut client = IpcCacheClient::new(client_sock, Duration::from_millis(100), 4096);
+    client.cached_bytes = 128 * 1024;
+    client.cached_bytes_known = true;
+    client.last_heartbeat_at =
+        Some(Instant::now() - HEARTBEAT_FRESHNESS_URGENT - Duration::from_millis(50));
+    client.pending_frame = vec![0x55u8; 32];
+
+    // Returns last observed bytes without pushing a heartbeat frame mid-stream.
+    let observed = client
+        .refresh_until(Instant::now() + Duration::from_millis(100))
+        .expect("stalled pending_frame falls back to observed bytes");
+    assert_eq!(observed, 128 * 1024);
+    assert_eq!(client.seq, 0, "must not allocate or send MSG_HEARTBEAT_REQ");
+    let mut drain = [0u8; 16];
+    let _ = peer.read(&mut drain);
 }

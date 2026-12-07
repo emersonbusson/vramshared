@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -189,7 +188,7 @@ pub(crate) fn run_menu_cycle<B: Backend>(
             .map_err(|error| io::Error::other(error.to_string()))?;
         let transition = match runtime.next_event(POLL_INTERVAL) {
             Some(Event::Key(key)) => state.handle_key(key),
-            Some(Event::Mouse(mouse)) => state.handle_mouse(mouse, hit_map),
+            Some(Event::Mouse(mouse)) => state.handle_mouse(mouse, &hit_map),
             _ => MenuTransition::Stay,
         };
         match transition {
