@@ -24,7 +24,7 @@
 
 use std::fmt;
 
-use crate::monitor::MonitorOptions;
+use crate::monitor::{Language, MonitorOptions};
 use crate::resource_config::{BenchmarkAction, BenchmarkRequest, BenchmarkUseCase, ConfigMode};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +76,9 @@ pub(super) enum CliCommand {
     },
     Monitor {
         options: MonitorOptions,
+    },
+    Menu {
+        lang: Option<Language>,
     },
     Config {
         mode: ConfigMode,
@@ -210,6 +213,18 @@ fn parse_json_option(command: &'static str, options: &[String]) -> Result<bool, 
             command,
             options: options.to_vec(),
         }),
+    }
+}
+
+fn parse_menu_options(options: &[String]) -> Result<Option<Language>, CliParseError> {
+    let refusal = || CliParseError::InvalidOption {
+        command: "menu",
+        options: options.to_vec(),
+    };
+    match options {
+        [] => Ok(None),
+        [flag, value] if flag == "--lang" => Language::parse(value).map(Some).ok_or_else(refusal),
+        _ => Err(refusal()),
     }
 }
 
@@ -519,6 +534,9 @@ pub(super) fn parse_cli_command(args: &[String]) -> Result<CliCommand, CliParseE
                 })
             }
         }
+        "menu" => Ok(CliCommand::Menu {
+            lang: parse_menu_options(options)?,
+        }),
         "status" => Ok(CliCommand::Status {
             json: parse_json_option("status", options)?,
         }),

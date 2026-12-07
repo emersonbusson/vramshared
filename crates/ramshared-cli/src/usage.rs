@@ -51,6 +51,11 @@ struct Surface {
 #[cfg(test)]
 const SURFACES: &[Surface] = &[
     Surface {
+        command: "menu",
+        accepts: &["--lang"],
+        refuses: &[],
+    },
+    Surface {
         command: "run",
         accepts: &["--class", "--memory-max"],
         refuses: &[],
@@ -292,6 +297,10 @@ fn line(stderr: &mut dyn Write, text: &str) {
 pub(crate) fn write_usage(stderr: &mut dyn Write) {
     line(stderr, "usage:");
     line(stderr, "  ramshared --version | --build-info | --help");
+    line(
+        stderr,
+        "  ramshared menu [--lang en|pt-BR]   # interactive command hub (select or press hotkey to run commands)",
+    );
     line(
         stderr,
         "  ramshared run --class <interactive|build|browser-test|batch> [--memory-max MiB] -- <command> [args...]",

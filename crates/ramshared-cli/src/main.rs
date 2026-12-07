@@ -25,6 +25,7 @@ mod command;
 mod customer;
 mod diagnose;
 mod installed_image;
+mod menu;
 mod monitor;
 mod operation_progress;
 mod published_budget;
@@ -37,6 +38,7 @@ mod service;
 mod setup;
 mod stress;
 mod supervisor;
+mod tty_format;
 mod usage;
 mod workload;
 mod zram_compression;
@@ -49,10 +51,10 @@ fn main() -> ExitCode {
         return resource_config::benchmark::run_worker_from_stdin();
     }
     let mut actions = SystemCliActions;
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let mut stdout = stdout.lock();
-    let mut stderr = stderr.lock();
+    // Pass unlocked stdio handles so multi-threaded interactive commands
+    // (`menu`, `top`, `stress`) never deadlock on a held `StdoutLock`.
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
     run_from_args(&args, &mut actions, &mut stdout, &mut stderr)
 }
 
@@ -74,6 +76,10 @@ mod dispatch_contract_tests {
             cli_args(&["status", "--unsafe"]),
             cli_args(&["status", "--json", "--json"]),
             cli_args(&["down", "--force"]),
+            cli_args(&["menu", "--bad"]),
+            cli_args(&["menu", "--lang"]),
+            cli_args(&["menu", "--lang", "fr"]),
+            cli_args(&["menu", "--lang", "en", "--lang", "pt-BR"]),
             cli_args(&["migrate-cascade"]),
             cli_args(&["migrate-cascade", "--from-legacy", "--force"]),
         ] {

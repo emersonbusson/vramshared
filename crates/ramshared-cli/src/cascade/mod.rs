@@ -33,9 +33,10 @@ pub(in crate::cascade) use std::time::{Duration, SystemTime};
 
 /// The daemon's published cache-status document — the one that carries the
 /// `gpu_budget` sample. Declared once, in [`crate::published_budget`].
+pub(crate) use crate::published_budget::CACHE_STATUS_FILE;
 pub(in crate::cascade) use crate::published_budget::{
-    CACHE_STATUS_FILE, read_status_document, trusted_budget, trusted_cache_telemetry,
-    trusted_origin_cache_io, trusted_utilization,
+    read_status_document, trusted_budget, trusted_cache_telemetry, trusted_origin_cache_io,
+    trusted_utilization,
 };
 pub(in crate::cascade) use ramshared_vram::{
     GpuBudgetTelemetry, GpuUtilizationTelemetry, WorkerCacheTelemetry,
@@ -65,7 +66,7 @@ pub(in crate::cascade) const SOCK: &str = "/run/ramshared/wsl2d.sock";
 pub(in crate::cascade) const NBD: &str = "/dev/nbd0";
 pub(in crate::cascade) const ZRAM_DEV_FILE: &str = "/run/ramshared/zram-dev";
 pub(in crate::cascade) const SWAP_DEV_FILE: &str = "/run/ramshared/swap-dev";
-pub(in crate::cascade) const PID_FILE: &str = "/run/ramshared/ramsharedd.pid";
+pub(crate) const PID_FILE: &str = "/run/ramshared/ramsharedd.pid";
 /// Daemon demote counters for status --json (written by ramsharedd).
 pub(in crate::cascade) const DEMOTE_STATUS_FILE: &str = "/run/ramshared/demote-status.json";
 pub(in crate::cascade) const CAPACITY_STATUS_FILE: &str = "/run/ramshared/capacity-guaranteed";

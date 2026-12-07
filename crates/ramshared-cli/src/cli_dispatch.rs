@@ -12,15 +12,15 @@ use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
 
 use crate::command::{CliCommand, SwapRebalanceMode, parse_cli_command};
-use crate::monitor::MonitorOptions;
+use crate::monitor::{Language, MonitorOptions};
 use crate::readiness::{
     Decision, print_recommendations, print_text_report, recommendations_for, render_doctor_json,
     render_json, run_check,
 };
 use crate::resource_config::{self, ConfigMode};
 use crate::{
-    cascade, diagnose, installed_image, monitor, release_coherence, runtime, service, setup,
-    stress, supervisor, usage, workload,
+    cascade, diagnose, installed_image, menu, monitor, release_coherence, runtime, service, setup,
+    stress, supervisor, tty_format, usage, workload,
 };
 
 pub(crate) trait CliActionRunner {
@@ -61,6 +61,12 @@ pub(crate) trait CliActionRunner {
     fn monitor(
         &mut self,
         options: &MonitorOptions,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> ExitCode;
+    fn menu(
+        &mut self,
+        lang: Option<Language>,
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> ExitCode;
@@ -130,6 +136,12 @@ impl CliActionRunner for SystemCliActions {
         let report = run_check();
         let output = if json {
             writeln!(stdout, "{}", render_json(&report))
+        } else if tty_format::should_use_tty_format() {
+            writeln!(
+                stdout,
+                "{}",
+                tty_format::format_check_tty(&report, None, tty_format::TtyStyle::new(true))
+            )
         } else {
             print_text_report(&report, stdout)
         };
@@ -141,6 +153,16 @@ impl CliActionRunner for SystemCliActions {
         let recommendations = recommendations_for(&report);
         let output = if json {
             writeln!(stdout, "{}", render_doctor_json(&report, &recommendations))
+        } else if tty_format::should_use_tty_format() {
+            writeln!(
+                stdout,
+                "{}",
+                tty_format::format_check_tty(
+                    &report,
+                    Some(&recommendations),
+                    tty_format::TtyStyle::new(true),
+                )
+            )
         } else {
             print_text_report(&report, stdout)
                 .and_then(|()| print_recommendations(&recommendations, stdout))
@@ -256,6 +278,15 @@ impl CliActionRunner for SystemCliActions {
         stderr: &mut dyn Write,
     ) -> ExitCode {
         to_exit(monitor::run(options), stderr)
+    }
+
+    fn menu(
+        &mut self,
+        lang: Option<Language>,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> ExitCode {
+        menu::run(lang, stdout, stderr)
     }
 
     fn diagnose(
@@ -426,6 +457,7 @@ pub(crate) fn run_from_args<R: CliActionRunner>(
         Ok(CliCommand::Status { json }) => actions.status(json, stdout, stderr),
         Ok(CliCommand::Config { mode }) => actions.config(mode, stdout, stderr),
         Ok(CliCommand::Monitor { options }) => actions.monitor(&options, stdout, stderr),
+        Ok(CliCommand::Menu { lang }) => actions.menu(lang, stdout, stderr),
         Ok(CliCommand::Diagnose { args }) => actions.diagnose(&args, stdout, stderr),
         Ok(CliCommand::Setup { args }) => actions.setup(&args, stdout, stderr),
         Ok(CliCommand::Service { args }) => actions.service(&args, stdout, stderr),
