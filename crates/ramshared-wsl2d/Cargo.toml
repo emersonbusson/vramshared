@@ -13,6 +13,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Three-tier NBD/ublk block server, ZRAM two-phase spill pump, and isolated GPU cache daemon (ramsharedd)"
+documentation = "https://docs.rs/ramshared-wsl2d"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 name = "ramshared_wsl2d"
@@ -23,18 +28,18 @@ name = "ramsharedd"
 path = "src/main.rs"
 
 [dependencies]
-ramshared-config = { path = "../ramshared-config" }
-ramshared-exec = { path = "../ramshared-exec" }
-ramshared-cuda = { path = "../ramshared-cuda" }
-ramshared-dxg = { path = "../ramshared-dxg" }
-ramshared-vulkan = { path = "../ramshared-vulkan" }
-ramshared-vram = { path = "../ramshared-vram" }
-ramshared-block = { path = "../ramshared-block" }
-ramshared-broker = { path = "../ramshared-broker" }
-ramshared-tier = { path = "../ramshared-tier" }
-ramshared-integrity = { path = "../ramshared-integrity" }
-ramshared-uring = { path = "../ramshared-uring" }
-ramshared-ipc = { path = "../ramshared-ipc" }
+ramshared-config = { version = "1.0.7", path = "../ramshared-config" }
+ramshared-exec = { version = "1.0.7", path = "../ramshared-exec" }
+ramshared-cuda = { version = "1.0.7", path = "../ramshared-cuda" }
+ramshared-dxg = { version = "1.0.7", path = "../ramshared-dxg" }
+ramshared-vulkan = { version = "1.0.7", path = "../ramshared-vulkan" }
+ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
+ramshared-block = { version = "1.0.7", path = "../ramshared-block" }
+ramshared-broker = { version = "1.0.7", path = "../ramshared-broker" }
+ramshared-tier = { version = "1.0.7", path = "../ramshared-tier" }
+ramshared-integrity = { version = "1.0.7", path = "../ramshared-integrity" }
+ramshared-uring = { version = "1.0.7", path = "../ramshared-uring" }
+ramshared-ipc = { version = "1.0.7", path = "../ramshared-ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -49,4 +54,4 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dev-dependencies]
-ramshared-winsvc = { path = "../ramshared-winsvc" }
+ramshared-winsvc = { version = "1.0.7", path = "../ramshared-winsvc" }

@@ -13,9 +13,14 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Signed resource profile schemas, kernel capability sizing, and validation for vRamShared"
+documentation = "https://docs.rs/ramshared-config"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-ramshared-vram = { path = "../ramshared-vram" }
+ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 sha2 = "0.11"

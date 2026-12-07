@@ -13,6 +13,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+documentation = "https://docs.rs/ramshared-winsvc"
+readme = "README.md"
+keywords.workspace = true
+categories = ["os::windows-apis", "hardware-support", "memory-management"]
 description = "Windows userspace service for StorPort CUDA VRAM disk"
 
 [[bin]]
@@ -28,13 +32,13 @@ name = "ramshared_winsvc"
 path = "src/lib.rs"
 
 [dependencies]
-ramshared-block = { path = "../ramshared-block" }
-ramshared-broker = { path = "../ramshared-broker" }
-ramshared-ipc = { path = "../ramshared-ipc" }
-ramshared-winbroker = { path = "../ramshared-winbroker" }
-ramshared-vram = { path = "../ramshared-vram" }
+ramshared-block = { version = "1.0.7", path = "../ramshared-block" }
+ramshared-broker = { version = "1.0.7", path = "../ramshared-broker" }
+ramshared-ipc = { version = "1.0.7", path = "../ramshared-ipc" }
+ramshared-winbroker = { version = "1.0.7", path = "../ramshared-winbroker" }
+ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
 # Product CUDA path (probe + runtime); pure planning helpers are usable on all hosts.
-ramshared-cuda = { path = "../ramshared-cuda" }
+ramshared-cuda = { version = "1.0.7", path = "../ramshared-cuda" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1"
@@ -43,7 +47,7 @@ sha2 = "0.11"
 [target.'cfg(windows)'.dependencies]
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 windows-service = "0.8"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Security",

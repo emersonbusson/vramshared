@@ -13,6 +13,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "WSL2 /dev/dxg WDDM GPU memory budget and adapter identity probes for vRamShared"
+documentation = "https://docs.rs/ramshared-dxg"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [lints.clippy]
 unwrap_used = "deny"
@@ -20,4 +25,4 @@ expect_used = "deny"
 
 [dependencies]
 libc = "0.2.189"
-ramshared-vram = { path = "../ramshared-vram" }
+ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }

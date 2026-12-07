@@ -99,25 +99,28 @@ Host: WSL2 `6.18.64.1-microsoft-standard-WSL2` (`11.7 GiB` guest RAM, RTX 2060 6
 
 ## Quick Start
 
-Build the CLI and block tiering daemon from source:
+Install from crates.io or build the CLI and block tiering daemon from source:
 
 ```bash
+cargo install ramshared-cli
+# or build both CLI and daemon from source:
 git clone https://github.com/emersonbusson/vramshared.git
 cd vramshared
 cargo build --release --locked -p ramshared-cli -p ramshared-wsl2d
 ```
 
-Inspect readiness, hardware, and kernel optimization capabilities (read-only):
+Launch the **Minimal-Command Interactive Operations Hub** to browse, filter, and run diagnostics, plans, and `ramshared top` from one screen without memorizing flags:
 
 ```bash
-./target/release/ramshared config wizard
-./target/release/ramshared check --json
-./target/release/ramshared doctor
+ramshared menu
+ramshared menu --lang pt-BR
 ```
 
-Monitor an active cascade or run a configurable fill-and-drain stress qualification:
+Or run individual read-only readiness and monitoring commands directly:
 
 ```bash
+ramshared check
+ramshared doctor
 ramshared status
 ramshared top
 ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy-profile realistic
@@ -127,6 +130,7 @@ ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy
 
 | Command | Purpose |
 | --- | --- |
+| `ramshared menu [--lang en\|pt-BR]` | Interactive command hub: browse, filter (`/`), toggle EN/PT-BR (`l`), and execute commands via single-letter hotkeys with `[y]` confirmation on mutating verbs |
 | `ramshared install --plan` / `--approve-nbd-product-install ...` | Inspect or apply OpenPGP-signed sealed releases under `/opt/ramshared/releases/<ver>` with live swapoff-first drain |
 | `ramshared config` / `config wizard` / `config plan` / `config benchmark` | Interactive resource editor, read-only 6-surface setup assistant, profile planning, and native storage benchmarking |
 | `ramshared setup wizard` / `plan` / `apply` / `reconcile` | Native Linux prepared-origin planning and transactional setup |
@@ -153,9 +157,9 @@ Release bundles and packages (`.deb`, `.rpm`, sealed Linux bundle) are built
 from a single payload manifest (`scripts/package/package-payload-manifest.sh`):
 
 ```bash
-RAMSHARED_PACKAGE_VERSION=v1.0.6 ./scripts/package/build-linux-bundle.sh
-./scripts/package/build-deb-package.sh v1.0.6
-./scripts/package/build-rpm-package.sh v1.0.6
+RAMSHARED_PACKAGE_VERSION=v1.0.7 ./scripts/package/build-linux-bundle.sh
+./scripts/package/build-deb-package.sh v1.0.7
+./scripts/package/build-rpm-package.sh v1.0.7
 ```
 
 ## Documentation
