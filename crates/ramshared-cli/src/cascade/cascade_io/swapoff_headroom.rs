@@ -100,6 +100,21 @@ impl HeadroomDecision {
         self.verdict == HeadroomVerdict::Safe
     }
 
+    pub(super) fn to_tty_view(&self) -> crate::tty_format::DownPlanTtyView<'_> {
+        crate::tty_format::DownPlanTtyView {
+            safe: self.is_safe(),
+            reason: self.reason,
+            managed_bytes: self.managed_bytes,
+            available_bytes: self.available_bytes,
+            remaining_free_bytes: self.remaining_free_bytes,
+            reserve_bytes: self.reserve_bytes,
+            margin_bytes: self.margin_bytes,
+            required_bytes: self.required_bytes,
+            deficit_bytes: self.deficit_bytes,
+            absorber_required_bytes: self.absorber_required_bytes,
+        }
+    }
+
     pub(super) fn refusal_message(&self) -> String {
         format!(
             "swapoff headroom is not authorized: managed={} B available={} B emergency={} B remaining_free={} B (reported, not credited) reserve={} B margin={} B required={} B deficit={} B reason={}",

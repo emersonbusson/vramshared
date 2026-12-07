@@ -13,19 +13,24 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Hardware-accelerated three-tier memory cascade CLI, interactive menu hub, and real-time TUI (ramshared)"
+documentation = "https://docs.rs/ramshared-cli"
+readme = "README.md"
+keywords.workspace = true
+categories = ["command-line-utilities", "os::linux-apis", "hardware-support", "memory-management"]
 
 [[bin]]
 name = "ramshared"
 path = "src/main.rs"
 
 [dependencies]
-ramshared-block = { path = "../ramshared-block" }
-ramshared-exec = { path = "../ramshared-exec" }
-ramshared-tier = { path = "../ramshared-tier" }
-ramshared-config = { path = "../ramshared-config" }
-ramshared-cuda = { path = "../ramshared-cuda" }
-ramshared-vram = { path = "../ramshared-vram" }
-ramshared-ipc = { path = "../ramshared-ipc" }
+ramshared-block = { version = "1.0.7", path = "../ramshared-block" }
+ramshared-exec = { version = "1.0.7", path = "../ramshared-exec" }
+ramshared-tier = { version = "1.0.7", path = "../ramshared-tier" }
+ramshared-config = { version = "1.0.7", path = "../ramshared-config" }
+ramshared-cuda = { version = "1.0.7", path = "../ramshared-cuda" }
+ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
+ramshared-ipc = { version = "1.0.7", path = "../ramshared-ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

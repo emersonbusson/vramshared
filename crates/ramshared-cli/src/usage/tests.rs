@@ -331,6 +331,14 @@ fn every_accepted_flag_is_accepted_by_its_parser() {
         );
     }
     assert!(
+        crate::command::parse_cli_command(&strings(&["menu"])).is_ok(),
+        "bare menu must parse"
+    );
+    assert!(
+        crate::command::parse_cli_command(&strings(&["menu", "--lang", "pt-BR"])).is_ok(),
+        "menu --lang must parse"
+    );
+    assert!(
         crate::command::parse_cli_command(&strings(&[
             "package",
             "check-quiescent",
@@ -387,19 +395,33 @@ fn operator_guide_examples_use_only_advertised_flags() {
     // Operator-facing docs sit outside the crate, so they are bound here
     // at compile time: an example line that names a flag no parser reads
     // is the same defect as a wrong help text.
-    let guides = [
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let guide_paths = [
         (
             "operations.rst",
-            include_str!("../../../../Documentation/admin-guide/operations.rst"),
+            repo_root.join("Documentation/admin-guide/operations.rst"),
         ),
         (
             "configuration.rst",
-            include_str!("../../../../Documentation/admin-guide/configuration.rst"),
+            repo_root.join("Documentation/admin-guide/configuration.rst"),
         ),
     ];
+    if !guide_paths.iter().all(|(_, p)| p.is_file()) {
+        // Standalone packaged crate outside the monorepo skips repository-level docs check.
+        return;
+    }
+    let guides: Vec<(&str, String)> = guide_paths
+        .into_iter()
+        .map(|(name, path)| {
+            (
+                name,
+                std::fs::read_to_string(path).expect("read operator doc"),
+            )
+        })
+        .collect();
     let advertised = advertised_flags();
     let mut checked = 0;
-    for (name, guide) in guides {
+    for (name, guide) in &guides {
         for raw in guide.lines() {
             let line = raw.trim();
             let example = match line.strip_prefix("$ ") {

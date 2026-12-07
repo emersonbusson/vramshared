@@ -180,77 +180,131 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
     let snap = build_cascade_snapshot(&entries);
     let view = derive_lifecycle(&snap);
 
-    // Human text (SPEC ITEM-2)
     let protection = protection_state(&view, &snap);
     let protection_reason = protection_reason(&view, &snap);
-    println!("phase: {} ({})", view.phase.as_str(), view.phase_reason);
-    println!("protection: {} ({protection_reason})", protection.as_str());
-    // Cache residency is a separate claim from tier protection. `protection:
-    // ACTIVE` means the VRAM tier is attached and serving swap pages; it does
-    // not mean the GPU cache is populated. Both lines are printed so the two
-    // cannot be read as one.
-    println!("{}", cache_line(&snap));
-    // The roll-up inputs are printed before the verdict they produce. `ok` is
-    // the same verdict the JSON reports and the monitor reads; if the human
-    // line stopped at the tier order it would call a guarded control plane or
-    // a released cache healthy while the product itself reports BLOCKED.
-    println!("{}", overall_line(&view, &snap));
-    println!("ok: {}", status_ok(&view, &snap));
-    println!("topology_ok: {}", view.ok);
-    if !snap.measurement_errors.is_empty() {
-        println!("measurement_errors: {}", snap.measurement_errors.join(", "));
-    }
-    if !view.reasons.is_empty() {
-        println!("reasons: {}", view.reasons.join(", "));
-    }
-    print_tier("zram", &snap.zram);
-    if snap.topology.writeback_target_is_tier {
-        let bd_count_kib = read_zram_bd_count_kib(Path::new("/sys/block"), &entries);
-        println!("{}", writeback_backing_line(&snap, bd_count_kib));
-    } else {
-        print_tier(
-            match snap.origin_cache_mode {
-                Some(true) => "origin swap",
-                Some(false) => "vram",
-                None => "managed swap",
-            },
-            &snap.vram,
-        );
-    }
-    print_tier("disk", &snap.disk);
     let (pump_path, _, _, _) = health_documents::runtime_paths();
-    if let Ok(Some(pump)) = health_documents::read_pump_health(&pump_path) {
-        println!("{}", pump_health_line(&pump));
-    }
-    println!(
-        "daemon: {} pid={}",
-        if snap.daemon_alive { "alive" } else { "dead" },
-        snap.daemon_pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "null".into())
-    );
-    println!(
-        "demote: total={} last_reason={} in_progress={}",
-        snap.demote
-            .total
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "?".into()),
-        snap.demote.last_reason.as_deref().unwrap_or("?"),
-        snap.demote
-            .in_progress
-            .map(|v| if v { "true" } else { "false" }.to_string())
-            .unwrap_or_else(|| "?".into()),
-    );
-    println!(
-        "ghost: {} order_ok: {} active_kib: {}",
-        snap.ghost, snap.order_ok, snap.active_kib
-    );
-    // Keep legacy table for operators
-    if let Ok(table) = sh("swapon", &["--show"])
-        && !table.is_empty()
-    {
-        println!();
-        println!("{table}");
+    let pump_line = health_documents::read_pump_health(&pump_path)
+        .ok()
+        .flatten()
+        .map(|pump| pump_health_line(&pump));
+    let tier2_writeback_line = snap.topology.writeback_target_is_tier.then(|| {
+        let bd_count_kib = read_zram_bd_count_kib(Path::new("/sys/block"), &entries);
+        writeback_backing_line(&snap, bd_count_kib)
+    });
+    let tier2_name = match snap.origin_cache_mode {
+        Some(true) => "origin swap",
+        Some(false) => "vram",
+        None => "managed swap",
+    };
+    let swap_table = sh("swapon", &["--show"]).ok().filter(|t| !t.is_empty());
+
+    if crate::tty_format::should_use_tty_format() {
+        let rendered = crate::tty_format::format_status_tty(
+            &crate::tty_format::StatusTtyView {
+                overall: overall_state(&view, &snap).as_str(),
+                ok: status_ok(&view, &snap),
+                topology_ok: view.ok,
+                phase: view.phase.as_str(),
+                phase_reason: view.phase_reason,
+                protection: protection.as_str(),
+                protection_reason,
+                control: snap.control_state.as_str(),
+                origin: snap.origin_state.as_str(),
+                guardian: snap.guardian_state.as_str(),
+                cache_state: snap.cache_state.as_str(),
+                release: snap.release_coherence.as_str(),
+                vram_cached_kib: snap.vram_cached_kib,
+                gpu_headroom_kib: snap.gpu_headroom_kib,
+                zram: crate::tty_format::TierTtyRow {
+                    name: "zram",
+                    present: snap.zram.present,
+                    prio: snap.zram.prio,
+                    size_kib: snap.zram.size_kib,
+                    used_kib: snap.zram.used_kib,
+                },
+                tier2_writeback_line: tier2_writeback_line.as_deref(),
+                tier2_swap: (!snap.topology.writeback_target_is_tier).then_some(
+                    crate::tty_format::TierTtyRow {
+                        name: tier2_name,
+                        present: snap.vram.present,
+                        prio: snap.vram.prio,
+                        size_kib: snap.vram.size_kib,
+                        used_kib: snap.vram.used_kib,
+                    },
+                ),
+                disk: crate::tty_format::TierTtyRow {
+                    name: "disk",
+                    present: snap.disk.present,
+                    prio: snap.disk.prio,
+                    size_kib: snap.disk.size_kib,
+                    used_kib: snap.disk.used_kib,
+                },
+                pump_line: pump_line.as_deref(),
+                daemon_alive: snap.daemon_alive,
+                daemon_pid: snap.daemon_pid,
+                demote_total: snap.demote.total,
+                demote_reason: snap.demote.last_reason.as_deref(),
+                demote_in_progress: snap.demote.in_progress,
+                ghost: snap.ghost,
+                order_ok: snap.order_ok,
+                active_kib: snap.active_kib,
+                measurement_errors: &snap.measurement_errors,
+                reasons: &view.reasons,
+                swap_table: swap_table.as_deref(),
+            },
+            crate::tty_format::TtyStyle::new(true),
+        );
+        println!("{rendered}");
+    } else {
+        println!("phase: {} ({})", view.phase.as_str(), view.phase_reason);
+        println!("protection: {} ({protection_reason})", protection.as_str());
+        println!("{}", cache_line(&snap));
+        println!("{}", overall_line(&view, &snap));
+        println!("ok: {}", status_ok(&view, &snap));
+        println!("topology_ok: {}", view.ok);
+        if !snap.measurement_errors.is_empty() {
+            println!("measurement_errors: {}", snap.measurement_errors.join(", "));
+        }
+        if !view.reasons.is_empty() {
+            println!("reasons: {}", view.reasons.join(", "));
+        }
+        print_tier("zram", &snap.zram);
+        if let Some(wb) = tier2_writeback_line {
+            println!("{wb}");
+        } else {
+            print_tier(tier2_name, &snap.vram);
+        }
+        print_tier("disk", &snap.disk);
+        if let Some(pump) = pump_line {
+            println!("{pump}");
+        }
+        println!(
+            "daemon: {} pid={}",
+            if snap.daemon_alive { "alive" } else { "dead" },
+            snap.daemon_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "null".into())
+        );
+        println!(
+            "demote: total={} last_reason={} in_progress={}",
+            snap.demote
+                .total
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into()),
+            snap.demote.last_reason.as_deref().unwrap_or("?"),
+            snap.demote
+                .in_progress
+                .map(|v| if v { "true" } else { "false" }.to_string())
+                .unwrap_or_else(|| "?".into()),
+        );
+        println!(
+            "ghost: {} order_ok: {} active_kib: {}",
+            snap.ghost, snap.order_ok, snap.active_kib
+        );
+        if let Some(table) = swap_table {
+            println!();
+            println!("{table}");
+        }
     }
 
     let ghosts = ghost_vram_swaps(&entries);

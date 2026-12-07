@@ -23,7 +23,6 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
 #[cfg(test)]
 use rustix::process::{getpgid, test_kill_process_group};
-use std::fmt;
 use std::io;
 #[cfg(test)]
 use std::io::Read;
@@ -32,121 +31,15 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+mod types;
+pub use types::{BoundedOutput, ProcessSpawnError};
+
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub(crate) const REAP_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const OBSERVER_REAP_GRACE: Duration = Duration::from_millis(2_000);
 const CAPTURE_CLOSE_GRACE: Duration = Duration::from_millis(500);
 pub const DEFAULT_OUTPUT_LIMIT: usize = 64 * 1024;
 const FATAL_EXIT_CODE: i32 = 125;
-
-#[derive(Debug)]
-pub enum ProcessSpawnError {
-    BinaryNotFound {
-        command: String,
-    },
-    ExecutionTimeout {
-        command: String,
-        timeout: Duration,
-    },
-    NonZeroExit {
-        command: String,
-        exit_code: i32,
-        stderr: String,
-    },
-    SpawnFailed {
-        command: String,
-        kind: io::ErrorKind,
-        detail: String,
-    },
-    FatalContainment {
-        detail: String,
-    },
-    PipeError {
-        detail: String,
-    },
-    GenericError {
-        detail: String,
-    },
-}
-
-impl ProcessSpawnError {
-    pub(super) fn new(detail: impl Into<String>) -> Self {
-        let detail_str = detail.into();
-        if detail_str.contains("pipe") || detail_str.contains("capture") {
-            ProcessSpawnError::PipeError { detail: detail_str }
-        } else {
-            ProcessSpawnError::GenericError { detail: detail_str }
-        }
-    }
-
-    fn spawn(label: &str, error: io::Error) -> Self {
-        if error.kind() == io::ErrorKind::NotFound {
-            ProcessSpawnError::BinaryNotFound {
-                command: label.to_string(),
-            }
-        } else {
-            ProcessSpawnError::SpawnFailed {
-                command: label.to_string(),
-                kind: error.kind(),
-                detail: error.to_string(),
-            }
-        }
-    }
-
-    fn fatal(detail: impl Into<String>) -> Self {
-        ProcessSpawnError::FatalContainment {
-            detail: detail.into(),
-        }
-    }
-
-    fn is_fatal(&self) -> bool {
-        matches!(self, ProcessSpawnError::FatalContainment { .. })
-    }
-}
-
-impl fmt::Display for ProcessSpawnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ProcessSpawnError::BinaryNotFound { command } => {
-                write!(f, "spawn {command}: binary not found")
-            }
-            ProcessSpawnError::ExecutionTimeout { command, timeout } => write!(
-                f,
-                "{command} timed out after {} ms; process group killed and direct child reaped",
-                timeout.as_millis()
-            ),
-            ProcessSpawnError::NonZeroExit {
-                command,
-                exit_code,
-                stderr,
-            } => {
-                if stderr.is_empty() {
-                    write!(f, "{command} exited with {exit_code}")
-                } else {
-                    write!(f, "{command} exited with {exit_code}: {stderr}")
-                }
-            }
-            ProcessSpawnError::SpawnFailed {
-                command,
-                kind,
-                detail,
-            } => write!(f, "spawn {command} ({kind}): {detail}"),
-            ProcessSpawnError::FatalContainment { detail } => {
-                write!(f, "fatal containment selected: {detail}")
-            }
-            ProcessSpawnError::PipeError { detail } => write!(f, "{detail}"),
-            ProcessSpawnError::GenericError { detail } => write!(f, "{detail}"),
-        }
-    }
-}
-
-impl std::error::Error for ProcessSpawnError {}
-
-#[derive(Debug)]
-pub struct BoundedOutput {
-    pub status: ExitStatus,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
 
 pub(crate) trait FatalContainment {
     fn contain(&self, detail: &str);
@@ -159,6 +52,12 @@ impl FatalContainment for ExitController {
         eprintln!("ramshared fatal subprocess containment: {detail}");
         std::process::exit(FATAL_EXIT_CODE);
     }
+}
+
+struct ReturnErrorController;
+
+impl FatalContainment for ReturnErrorController {
+    fn contain(&self, _detail: &str) {}
 }
 
 trait ReapTarget {
@@ -532,17 +431,26 @@ fn collect_captures_before_reap(
     Ok((stdout, stderr))
 }
 
-struct SpawnedChildGuard {
+struct SpawnedChildGuard<'a> {
     child: Child,
     label: String,
+    reap_grace: Duration,
+    fatal: &'a dyn FatalContainment,
     armed: bool,
 }
 
-impl SpawnedChildGuard {
-    fn new(child: Child, label: &str) -> Self {
+impl<'a> SpawnedChildGuard<'a> {
+    fn new(
+        child: Child,
+        label: &str,
+        reap_grace: Duration,
+        fatal: &'a dyn FatalContainment,
+    ) -> Self {
         Self {
             child,
             label: label.to_string(),
+            reap_grace,
+            fatal,
             armed: true,
         }
     }
@@ -560,46 +468,81 @@ impl SpawnedChildGuard {
     }
 }
 
-impl Drop for SpawnedChildGuard {
+impl Drop for SpawnedChildGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let _ =
-                terminate_target_with(&mut self.child, &self.label, REAP_GRACE, &ExitController);
+                terminate_target_with(&mut self.child, &self.label, self.reap_grace, self.fatal);
         }
     }
 }
 
-pub fn run_capture_command<F>(
+pub fn run_capture_command<F: FnOnce(u32)>(
     command: &mut Command,
     label: &str,
     timeout: Duration,
     output_limit: usize,
     on_spawn: F,
-) -> Result<BoundedOutput, ProcessSpawnError>
-where
-    F: FnOnce(u32),
-{
-    run_capture_command_with_fatal(
+) -> Result<BoundedOutput, ProcessSpawnError> {
+    run_capture_command_with_policy(
         command,
         label,
         timeout,
         output_limit,
         on_spawn,
         &ExitController,
+        REAP_GRACE,
     )
 }
 
-fn run_capture_command_with_fatal<F>(
+/// Read-only observer capture: returns `Err` instead of `exit(125)` on reap timeout under swap pressure.
+pub fn run_capture_command_nonfatal<F: FnOnce(u32)>(
+    command: &mut Command,
+    label: &str,
+    timeout: Duration,
+    output_limit: usize,
+    on_spawn: F,
+) -> Result<BoundedOutput, ProcessSpawnError> {
+    run_capture_command_with_policy(
+        command,
+        label,
+        timeout,
+        output_limit,
+        on_spawn,
+        &ReturnErrorController,
+        OBSERVER_REAP_GRACE,
+    )
+}
+
+#[cfg(test)]
+fn run_capture_command_with_fatal<F: FnOnce(u32)>(
     command: &mut Command,
     label: &str,
     timeout: Duration,
     output_limit: usize,
     on_spawn: F,
     fatal: &dyn FatalContainment,
-) -> Result<BoundedOutput, ProcessSpawnError>
-where
-    F: FnOnce(u32),
-{
+) -> Result<BoundedOutput, ProcessSpawnError> {
+    run_capture_command_with_policy(
+        command,
+        label,
+        timeout,
+        output_limit,
+        on_spawn,
+        fatal,
+        REAP_GRACE,
+    )
+}
+
+fn run_capture_command_with_policy<F: FnOnce(u32)>(
+    command: &mut Command,
+    label: &str,
+    timeout: Duration,
+    output_limit: usize,
+    on_spawn: F,
+    fatal: &dyn FatalContainment,
+    reap_grace: Duration,
+) -> Result<BoundedOutput, ProcessSpawnError> {
     let program = command.get_program();
     if program.is_empty() {
         return Err(ProcessSpawnError::spawn(
@@ -635,13 +578,13 @@ where
     let child = command
         .spawn()
         .map_err(|error| ProcessSpawnError::spawn(label, error))?;
-    let mut child = SpawnedChildGuard::new(child, label);
+    let mut child = SpawnedChildGuard::new(child, label, reap_grace, fatal);
     let group_id = child.id();
     on_spawn(group_id);
     let stdout = match child.child_mut().stdout.take() {
         Some(stdout) => stdout,
         None => {
-            terminate_group_and_reap(child.child_mut(), label)?;
+            terminate_target_with(child.child_mut(), label, reap_grace, fatal)?;
             child.disarm();
             return Err(ProcessSpawnError::new(format!(
                 "{label}: stdout pipe was unavailable"
@@ -652,7 +595,7 @@ where
         Some(stderr) => stderr,
         None => {
             drop(stdout);
-            terminate_group_and_reap(child.child_mut(), label)?;
+            terminate_target_with(child.child_mut(), label, reap_grace, fatal)?;
             child.disarm();
             return Err(ProcessSpawnError::new(format!(
                 "{label}: stderr pipe was unavailable"
@@ -663,7 +606,7 @@ where
         Ok(worker) => worker,
         Err(error) => {
             drop(stderr);
-            terminate_group_and_reap(child.child_mut(), label)?;
+            terminate_target_with(child.child_mut(), label, reap_grace, fatal)?;
             child.disarm();
             return Err(ProcessSpawnError::new(format!(
                 "{label}: start stdout capture worker: {error}"
@@ -673,9 +616,9 @@ where
     let mut stderr = match CaptureWorker::spawn("stderr", stderr, output_limit) {
         Ok(worker) => worker,
         Err(error) => {
-            let proof = force_exit_observed(child.child_mut(), label, REAP_GRACE, fatal)?;
+            let proof = force_exit_observed(child.child_mut(), label, reap_grace, fatal)?;
             account_single_capture_before_reap(group_id, label, &mut stdout, fatal)?;
-            let _ = reap_observed_target(child.child_mut(), label, REAP_GRACE, fatal)?;
+            let _ = reap_observed_target(child.child_mut(), label, reap_grace, fatal)?;
             child.disarm();
             contain_group_errors(proof, fatal)?;
             return Err(ProcessSpawnError::new(format!(
@@ -703,7 +646,13 @@ where
             }
             Ok(false) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
             Ok(false) => {
-                let proof = force_exit_observed(child.child_mut(), label, REAP_GRACE, fatal)?;
+                let proof = match force_exit_observed(child.child_mut(), label, reap_grace, fatal) {
+                    Ok(proof) => proof,
+                    Err(err) => {
+                        child.disarm();
+                        return Err(err);
+                    }
+                };
                 break (
                     Some(ProcessSpawnError::ExecutionTimeout {
                         command: label.to_string(),
@@ -714,6 +663,7 @@ where
                 );
             }
             Err(error) => {
+                child.disarm();
                 return Err(fatal_error(
                     fatal,
                     format!("observe {label} without reaping: {error}"),
@@ -729,7 +679,13 @@ where
         fatal,
         initial_capture,
     );
-    let status = reap_observed_target(child.child_mut(), label, REAP_GRACE, fatal)?;
+    let status = match reap_observed_target(child.child_mut(), label, reap_grace, fatal) {
+        Ok(status) => status,
+        Err(err) => {
+            child.disarm();
+            return Err(err);
+        }
+    };
     child.disarm();
     contain_group_errors(proof, fatal)?;
     if let Some(error) = completion_error {

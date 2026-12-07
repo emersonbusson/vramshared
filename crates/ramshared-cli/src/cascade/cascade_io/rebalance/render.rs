@@ -30,7 +30,8 @@ struct PlanJson<'a> {
 #[derive(Serialize)]
 struct TargetJson<'a> {
     path: &'a str,
-    uuid: &'a str,
+    #[serde(rename = "uuid")]
+    swap_fs_id: &'a str,
     dev_t: &'a str,
     priority: i32,
     size_bytes: u64,
@@ -53,7 +54,7 @@ pub(super) fn render_plan(plan: &RebalancePlan, json: bool) -> Result<String, Ca
             schema: plan.schema,
             target: TargetJson {
                 path: &plan.target.path,
-                uuid: &plan.target.uuid,
+                swap_fs_id: &plan.target.swap_fs_id,
                 dev_t: &plan.target.dev_t,
                 priority: plan.target.priority,
                 size_bytes: plan.target.size_bytes,
@@ -88,7 +89,7 @@ pub(super) fn render_plan(plan: &RebalancePlan, json: bool) -> Result<String, Ca
         "schema={}\ntarget={} uuid={} dev={} priority={} size={} B used={} B last_resort={}\n",
         plan.schema,
         plan.target.path,
-        plan.target.uuid,
+        plan.target.swap_fs_id,
         plan.target.dev_t,
         plan.target.priority,
         plan.target.size_bytes,
@@ -142,7 +143,7 @@ pub(super) fn render_outcome(outcome: &RebalanceOutcome) -> String {
     format!(
         "fallback={} uuid={} priority={} used_before={} B\ntarget_after_used={} B\nswapoff={} swapon={} restored={} applied={}\nresult={}",
         outcome.target_before.path,
-        outcome.target_before.uuid,
+        outcome.target_before.swap_fs_id,
         outcome.target_before.priority,
         outcome.target_before.used_bytes,
         match outcome.target_after_used_bytes {

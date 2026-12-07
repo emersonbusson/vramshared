@@ -16,7 +16,7 @@ CtlCreateControlDevice(
 	_In_ PCWSTR Sddl,
 	_In_ const GUID *InterfaceGuid);
 
-VOID CtlDeleteControlDevice(VOID);
+VOID CtlDeleteControlDevice(void);
 
 /*
  * Install dispatch hooks: save StorPort originals, wrap for control device
@@ -25,4 +25,4 @@ VOID CtlDeleteControlDevice(VOID);
 NTSTATUS
 CtlInstallDispatchHooks(_In_ PDRIVER_OBJECT DriverObject);
 
-PDEVICE_OBJECT CtlGetControlDevice(VOID);
+PDEVICE_OBJECT CtlGetControlDevice(void);

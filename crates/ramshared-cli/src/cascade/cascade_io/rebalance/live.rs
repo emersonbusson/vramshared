@@ -17,7 +17,7 @@
 
 use super::*;
 
-fn read_swap_uuid<R: CommandRunner>(runner: &R, path: &str) -> Option<String> {
+fn read_swap_fs_id<R: CommandRunner>(runner: &R, path: &str) -> Option<String> {
     let output = runner
         .run_bounded(
             "blkid",
@@ -25,7 +25,7 @@ fn read_swap_uuid<R: CommandRunner>(runner: &R, path: &str) -> Option<String> {
             FALLBACK_IDENTITY_TIMEOUT,
         )
         .ok()?;
-    canonical_swap_uuid(&output)
+    canonical_swap_fs_id(&output)
 }
 
 fn managed_role(kind: ManagedDeviceKind) -> SwapTierRole {
@@ -47,16 +47,16 @@ pub(super) fn observe_target_at<R: CommandRunner>(
     root_fs: &Path,
     is_block: impl Fn(&fs::Metadata) -> bool,
 ) -> Result<RebalanceObservation, CascadeError> {
-    let uuids = swaps
+    let fs_ids = swaps
         .iter()
-        .map(|entry| read_swap_uuid(runner, &swap_row_path(entry)))
+        .map(|entry| read_swap_fs_id(runner, &swap_row_path(entry)))
         .collect::<Vec<_>>();
     let matches = swaps
         .iter()
         .enumerate()
         .filter(|(index, entry)| match selector {
             TargetSelector::Path(path) => &swap_row_path(entry) == path,
-            TargetSelector::Uuid(uuid) => uuids[*index].as_deref() == Some(uuid.as_str()),
+            TargetSelector::FsId(fs_id) => fs_ids[*index].as_deref() == Some(fs_id.as_str()),
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -70,9 +70,9 @@ pub(super) fn observe_target_at<R: CommandRunner>(
     let index = matches[0];
     let row = &swaps[index];
     let path = swap_row_path(row);
-    let uuid = match selector {
-        TargetSelector::Uuid(uuid) => uuid.clone(),
-        TargetSelector::Path(_) => uuids[index].clone().ok_or_else(|| {
+    let swap_fs_id = match selector {
+        TargetSelector::FsId(fs_id) => fs_id.clone(),
+        TargetSelector::Path(_) => fs_ids[index].clone().ok_or_else(|| {
             CascadeError::Precondition(format!(
                 "fallback rebalance refused: target {path} has no readable swap UUID"
             ))
@@ -83,10 +83,10 @@ pub(super) fn observe_target_at<R: CommandRunner>(
     let is_block_device = is_block(&metadata);
     let dev_t = linux_device_number(metadata.rdev());
 
-    let link = by_uuid_dir.join(&uuid);
+    let link = by_uuid_dir.join(&swap_fs_id);
     let resolved = fs::canonicalize(&link).map_err(|error| {
         CascadeError::Precondition(format!(
-            "fallback rebalance refused: UUID {uuid} has no usable {} link: {error}",
+            "fallback rebalance refused: UUID {swap_fs_id} has no usable {} link: {error}",
             link.display()
         ))
     })?;
@@ -95,7 +95,7 @@ pub(super) fn observe_target_at<R: CommandRunner>(
     })?;
     if resolved != expected {
         return Err(CascadeError::Precondition(format!(
-            "fallback rebalance refused: UUID {uuid} resolves to {} instead of {path}",
+            "fallback rebalance refused: UUID {swap_fs_id} resolves to {} instead of {path}",
             resolved.display()
         )));
     }
@@ -132,7 +132,7 @@ pub(super) fn observe_target_at<R: CommandRunner>(
     Ok(RebalanceObservation {
         target: TargetObservation {
             path,
-            uuid,
+            swap_fs_id,
             dev_t,
             priority: row.priority,
             size_bytes: row.size_kb.saturating_mul(1024),
@@ -140,11 +140,11 @@ pub(super) fn observe_target_at<R: CommandRunner>(
             is_block_device,
             is_ghost: row.is_ghost(),
             row_count: matches.len(),
-            other_swap_uuids: uuids
+            other_swap_fs_ids: fs_ids
                 .iter()
                 .enumerate()
                 .filter(|(other, _)| *other != index)
-                .map(|(_, uuid)| uuid.clone())
+                .map(|(_, fs_id)| fs_id.clone())
                 .collect(),
         },
         environment,
@@ -184,7 +184,7 @@ fn live_plan_with<R: CommandRunner>(
 
 /// RF-1 / DT-5: read-only plan. Root-only, no guard, no effect.
 pub(crate) fn swap_rebalance_plan(selector: &str, json: bool) -> Result<(), CascadeError> {
-    swap_rebalance_plan_with(
+    swap_rebalance_plan_with_mode(
         &SystemCommandRunner,
         &RuntimePaths::system(),
         Path::new("/dev/disk/by-uuid"),
@@ -192,10 +192,12 @@ pub(crate) fn swap_rebalance_plan(selector: &str, json: bool) -> Result<(), Casc
         rustix::process::geteuid().as_raw(),
         selector,
         json,
+        !json && crate::tty_format::should_use_tty_format(),
         |meta| meta.file_type().is_block_device(),
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn swap_rebalance_plan_with<R: CommandRunner>(
     runner: &R,
@@ -207,10 +209,71 @@ pub(super) fn swap_rebalance_plan_with<R: CommandRunner>(
     json: bool,
     is_block: impl Fn(&fs::Metadata) -> bool,
 ) -> Result<(), CascadeError> {
+    swap_rebalance_plan_with_mode(
+        runner,
+        paths,
+        by_uuid_dir,
+        root_fs,
+        euid,
+        selector,
+        json,
+        false,
+        is_block,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_rebalance_plan_with_mode<R: CommandRunner>(
+    runner: &R,
+    paths: &RuntimePaths,
+    by_uuid_dir: &Path,
+    root_fs: &Path,
+    euid: u32,
+    selector: &str,
+    json: bool,
+    use_tty: bool,
+    is_block: impl Fn(&fs::Metadata) -> bool,
+) -> Result<(), CascadeError> {
     require_euid(euid)?;
     let selector = parse_target_selector(selector)?;
     let plan = live_plan_with(runner, paths, &selector, by_uuid_dir, root_fs, is_block)?;
-    println!("{}", render_plan(&plan, json)?);
+    let rendered = if use_tty {
+        let higher: Vec<crate::tty_format::RebalanceTierTtyRow<'_>> = plan
+            .higher_tiers
+            .iter()
+            .map(|tier| crate::tty_format::RebalanceTierTtyRow {
+                path: &tier.path,
+                role: role_name(tier.role),
+                priority: tier.priority,
+                size_bytes: tier.size_bytes,
+                used_bytes: tier.used_bytes,
+            })
+            .collect();
+        crate::tty_format::format_rebalance_plan_tty(
+            &crate::tty_format::RebalancePlanTtyView {
+                safe: plan.verdict == HeadroomVerdict::Safe,
+                reason: plan.reason,
+                would_change: plan.would_change,
+                target_path: &plan.target.path,
+                target_swap_fs_id: &plan.target.swap_fs_id,
+                target_dev: &plan.target.dev_t,
+                target_priority: plan.target.priority,
+                target_size_bytes: plan.target.size_bytes,
+                target_used_bytes: plan.target.used_bytes,
+                higher_tiers: &higher,
+                available_bytes: plan.available_bytes,
+                remaining_swap_free_bytes: plan.remaining_swap_free_bytes,
+                reserve_bytes: plan.reserve_bytes,
+                margin_bytes: plan.margin_bytes,
+                required_bytes: plan.required_bytes,
+                deficit_bytes: plan.deficit_bytes,
+            },
+            crate::tty_format::TtyStyle::new(true),
+        )
+    } else {
+        render_plan(&plan, json)?
+    };
+    println!("{rendered}");
     if plan.verdict != HeadroomVerdict::Safe {
         return Err(CascadeError::Precondition(format!(
             "fallback rebalance is blocked: {}",

@@ -269,19 +269,21 @@ fn render_status(observation: BootPolicyObservation, json: bool) -> String {
 
 /// `ramshared service` dispatch. Returns the PRD-mapped exit code.
 pub(crate) fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
-    run_from(
+    run_from_mode(
         args,
         stdout,
         stderr,
         &SystemBootPolicyHost,
         &TransitionPaths::production(),
         &LiveObservation,
+        crate::tty_format::should_use_tty_format(),
     )
 }
 
 /// Dispatch with an injected host, layout and observation. The production
 /// wrapper above names the real ones; a test never reaches systemd, the product
 /// layout or the live readiness probes.
+#[cfg(test)]
 fn run_from(
     args: &[String],
     stdout: &mut dyn Write,
@@ -289,6 +291,18 @@ fn run_from(
     host: &impl BootPolicyHost,
     paths: &TransitionPaths,
     observer: &impl ServiceObserver,
+) -> u8 {
+    run_from_mode(args, stdout, stderr, host, paths, observer, false)
+}
+
+fn run_from_mode(
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    host: &impl BootPolicyHost,
+    paths: &TransitionPaths,
+    observer: &impl ServiceObserver,
+    use_tty: bool,
 ) -> u8 {
     let action = match parse_service_args(args) {
         Ok(action) => action,
@@ -303,7 +317,20 @@ fn run_from(
             // status must be cheap enough to run while an operator watches.
             match observe_boot_policy(host) {
                 Ok(observation) => {
-                    let _ = writeln!(stdout, "{}", render_status(observation, json));
+                    let rendered = if !json && use_tty {
+                        let (cascade_enabled, supervisor_enabled, host_gate_enabled) =
+                            observation.enablement().as_triple();
+                        crate::tty_format::format_service_status_tty(
+                            observation.as_str(),
+                            cascade_enabled,
+                            supervisor_enabled,
+                            host_gate_enabled,
+                            crate::tty_format::TtyStyle::new(true),
+                        )
+                    } else {
+                        render_status(observation, json)
+                    };
+                    let _ = writeln!(stdout, "{rendered}");
                     0
                 }
                 Err(error) => {

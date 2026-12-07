@@ -42,13 +42,13 @@ VOID VdTranslateSrb(_Inout_ PVIRTUAL_DISK Disk, _In_ PVOID DevExt,
 VOID VdTranslateSrbNoDisk(_In_ PVOID DevExt, _Inout_ PSCSI_REQUEST_BLOCK Srb);
 
 VOID VdSetAdapterExt(_In_opt_ PVOID DeviceExtension);
-PVOID VdGetAdapterExt(VOID);
+PVOID VdGetAdapterExt(void);
 NTSTATUS VdActivate(_In_ const RAMSHARED_DISK_PARAMS *Params);
-VOID VdDeactivate(VOID);
-PVIRTUAL_DISK VdGetActive(VOID);
-BOOLEAN VdIsActive(VOID);
+VOID VdDeactivate(void);
+PVIRTUAL_DISK VdGetActive(void);
+BOOLEAN VdIsActive(void);
 BOOLEAN VdOwnerMatches(_In_ PEPROCESS Process);
-BOOLEAN VdOwnerExited(VOID);
+BOOLEAN VdOwnerExited(void);
 BOOLEAN VdApplyRegisteredQueueDepth(_Inout_ PVIRTUAL_DISK Disk,
 				    _In_ PVOID DevExt);
 

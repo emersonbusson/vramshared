@@ -81,9 +81,8 @@ fn open_selected(
         (Some(path), None) => {
             let (origin, sealed) = open_wsl(path, size)?;
             eprintln!(
-                "[ramsharedd] mode=origin-cache logical={} MiB partuuid={}",
-                size >> 20,
-                sealed.partuuid
+                "[ramsharedd] mode=origin-cache logical={} MiB origin=sealed",
+                size >> 20
             );
             Ok(Some((OpenedOrigin::Wsl(origin, sealed), size)))
         }

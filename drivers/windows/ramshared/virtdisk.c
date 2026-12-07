@@ -39,7 +39,7 @@ VdSetAdapterExt(_In_opt_ PVOID DeviceExtension)
 }
 
 PVOID
-VdGetAdapterExt(VOID)
+VdGetAdapterExt(void)
 {
 	return g_AdapterExt;
 }
@@ -109,7 +109,7 @@ VdActivate(_In_ const RAMSHARED_DISK_PARAMS *Params)
 }
 
 VOID
-VdDeactivate(VOID)
+VdDeactivate(void)
 {
 	if (!g_Active) {
 		return;
@@ -132,7 +132,7 @@ VdOwnerMatches(_In_ PEPROCESS Process)
 }
 
 BOOLEAN
-VdOwnerExited(VOID)
+VdOwnerExited(void)
 {
 	if (!g_Active || g_ActiveDisk.OwnerProcess == NULL)
 		return FALSE;
@@ -140,13 +140,13 @@ VdOwnerExited(VOID)
 }
 
 PVIRTUAL_DISK
-VdGetActive(VOID)
+VdGetActive(void)
 {
 	return g_Active ? &g_ActiveDisk : NULL;
 }
 
 BOOLEAN
-VdIsActive(VOID)
+VdIsActive(void)
 {
 	return g_Active;
 }

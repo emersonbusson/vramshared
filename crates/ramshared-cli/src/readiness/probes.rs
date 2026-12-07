@@ -647,7 +647,7 @@ pub(crate) fn run_nvidia_smi() -> (Option<PathBuf>, Option<i32>, Option<String>)
         }
 
         let mut command = Command::new(&candidate);
-        if let Ok(output) = bounded_process::run_capture_command(
+        if let Ok(output) = bounded_process::run_capture_command_nonfatal(
             &mut command,
             &format!("{} probe", candidate.display()),
             PROBE_COMMAND_TIMEOUT,

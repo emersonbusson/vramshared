@@ -19,11 +19,35 @@ use ramshared_vram::host_identity::{
     HostGpuIdentity, HostGpuIdentityReport, HostGpuObservation, ProducerProcess,
 };
 use ramshared_vram::{GPU_BUDGET_MAX_AGE_MS, GpuAdapterIdentity};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const SECRET: &[u8] = b"catalog-test-secret";
-fn session(lease: u32, nonce: u8) -> CatalogSession {
-    versioned_session(lease, nonce, IPC_VERSION_4)
+
+#[derive(Clone, Copy)]
+enum HostFixture {
+    Primary,
+    Alternate,
+}
+
+/// Generate real OS CSPRNG nonces once per test binary so every test exercises
+/// non-hardcoded cryptographic nonces while keeping host/guest fixtures aligned
+/// within the same run.
+fn test_nonces() -> &'static [[u8; 32]; 3] {
+    static NONCES: OnceLock<[[u8; 32]; 3]> = OnceLock::new();
+    NONCES.get_or_init(|| {
+        let guest = ramshared_ipc::random_nonce().expect("OS CSPRNG guest nonce");
+        let primary = ramshared_ipc::random_nonce().expect("OS CSPRNG primary host nonce");
+        let mut alternate = ramshared_ipc::random_nonce().expect("OS CSPRNG alternate host nonce");
+        while alternate == primary {
+            alternate = ramshared_ipc::random_nonce().expect("distinct alternate host nonce");
+        }
+        [guest, primary, alternate]
+    })
+}
+
+fn session(lease: u32, fixture: HostFixture) -> CatalogSession {
+    versioned_session(lease, fixture, IPC_VERSION_4)
 }
 fn transcript(version: u32) -> HandshakeTranscript {
     HandshakeTranscript {
@@ -31,22 +55,26 @@ fn transcript(version: u32) -> HandshakeTranscript {
         max_version: version,
         boot_id: "boot".into(),
         distro_id: "distro".into(),
-        guest_nonce: [1; 32],
+        guest_nonce: test_nonces()[0],
     }
 }
-fn challenge(nonce: u8, version: u32) -> HostChallenge {
+fn challenge(fixture: HostFixture, version: u32) -> HostChallenge {
+    let host_nonce = match fixture {
+        HostFixture::Primary => test_nonces()[1],
+        HostFixture::Alternate => test_nonces()[2],
+    };
     HostChallenge {
         accepted_version: version,
         heartbeat_secs: 5,
         lease_timeout_secs: 15,
-        host_nonce: [nonce; 32],
+        host_nonce,
     }
 }
-fn versioned_session(lease: u32, nonce: u8, version: u32) -> CatalogSession {
+fn versioned_session(lease: u32, fixture: HostFixture, version: u32) -> CatalogSession {
     CatalogSession::new(
         SECRET,
         &transcript(version),
-        &challenge(nonce, version),
+        &challenge(fixture, version),
         lease,
     )
     .unwrap()
@@ -119,18 +147,23 @@ fn legacy_catalog_bytes_stay_compatible() {
         serde_json::to_string(&heartbeat).unwrap()
     );
     for version in [IPC_VERSION_4, IPC_VERSION_5] {
-        let binding = host_proof(SECRET, &transcript(version), &challenge(2, version)).unwrap();
+        let binding = host_proof(
+            SECRET,
+            &transcript(version),
+            &challenge(HostFixture::Primary, version),
+        )
+        .unwrap();
         let mut authenticated = b"ramshared-vsock-host-gpu-catalog-v1".to_vec();
         authenticated.extend_from_slice(&binding);
         authenticated.extend_from_slice(legacy_body.as_bytes());
         let proof = serde_json::to_string(&compute_hmac(SECRET, &authenticated)).unwrap();
         let legacy_wire = format!(r#"{{"body":{legacy_body},"proof":{proof}}}"#);
-        let wire = versioned_session(7, 2, version)
+        let wire = versioned_session(7, HostFixture::Primary, version)
             .seal_with_activity(SECRET, &heartbeat, None, Some(activity(50)))
             .unwrap();
         assert_eq!(wire, legacy_wire.as_bytes());
         assert!(
-            versioned_session(7, 2, version)
+            versioned_session(7, HostFixture::Primary, version)
                 .open_verified(SECRET, &heartbeat, &wire, 4, timing(Instant::now(), 0))
                 .unwrap()
                 .activity
@@ -144,7 +177,7 @@ fn activity_is_bound_to_catalog_lease_and_round() {
     let mut heartbeat = ack();
     heartbeat.lease_remaining_ms = 1_000;
     let sample = activity(90);
-    let mut host = versioned_session(7, 2, IPC_VERSION_6);
+    let mut host = versioned_session(7, HostFixture::Primary, IPC_VERSION_6);
     let mut guest = host.clone();
     let wire = host
         .seal_with_activity(SECRET, &heartbeat, None, Some(sample.clone()))
@@ -169,12 +202,12 @@ fn activity_is_bound_to_catalog_lease_and_round() {
             .is_err()
     );
     assert!(
-        versioned_session(8, 2, IPC_VERSION_6)
+        versioned_session(8, HostFixture::Primary, IPC_VERSION_6)
             .open_verified(SECRET, &heartbeat, &wire, 4, timing(started, 100))
             .is_err()
     );
     assert!(
-        versioned_session(7, 2, IPC_VERSION_5)
+        versioned_session(7, HostFixture::Primary, IPC_VERSION_5)
             .open_verified(SECRET, &heartbeat, &wire, 4, timing(started, 100))
             .is_err()
     );
@@ -205,7 +238,7 @@ fn activity_freshness_uses_guest_time_with_skewed_host_clock() {
     let mut heartbeat = ack();
     heartbeat.lease_remaining_ms = 1_000;
     let sample = activity(90);
-    let mut host = versioned_session(7, 2, IPC_VERSION_6);
+    let mut host = versioned_session(7, HostFixture::Primary, IPC_VERSION_6);
     let mut guest = host.clone();
     let wire = host
         .seal_with_activity(SECRET, &heartbeat, None, Some(sample.clone()))
@@ -246,7 +279,7 @@ fn process_activity_is_negotiated_and_downgrades() {
     sample.report.adapters[0].engines[0].processes = processes.clone();
     let heartbeat = ack();
     let verify = |version, sample: HostGpuActivityObservation| {
-        let mut host = versioned_session(7, 2, version);
+        let mut host = versioned_session(7, HostFixture::Primary, version);
         let mut guest = host.clone();
         let wire = host
             .seal_with_activity(SECRET, &heartbeat, None, Some(sample))
@@ -291,7 +324,7 @@ fn stale_activity_keeps_current_lease_telemetry() {
     invalid.report.adapters[0].engines[0].busy_pct = 101;
     for candidate in [stale.clone(), invalid] {
         let heartbeat = ack();
-        let mut host = versioned_session(7, 2, IPC_VERSION_6);
+        let mut host = versioned_session(7, HostFixture::Primary, IPC_VERSION_6);
         let mut guest = host.clone();
         let wire = host
             .seal_with_activity(SECRET, &heartbeat, Some(observation(100)), Some(candidate))
@@ -314,7 +347,7 @@ fn stale_activity_keeps_current_lease_telemetry() {
         .collect();
     assert!(stale.report.validate().is_ok());
     let heartbeat = ack();
-    let mut host = versioned_session(7, 2, IPC_VERSION_6);
+    let mut host = versioned_session(7, HostFixture::Primary, IPC_VERSION_6);
     let mut guest = host.clone();
     let wire = host
         .seal_with_activity(SECRET, &heartbeat, Some(observation(100)), Some(stale))
@@ -340,15 +373,17 @@ fn signed_host_memory_is_bound_to_ack_and_original_freshness() {
         page_size_bytes: 4096,
         vmmem_wsl_working_set_bytes: None,
     });
-    let wire = session(7, 2).seal(SECRET, &heartbeat, None).unwrap();
+    let wire = session(7, HostFixture::Primary)
+        .seal(SECRET, &heartbeat, None)
+        .unwrap();
     let mut changed = heartbeat.clone();
     changed.host_memory.as_mut().unwrap().available_bytes = 900;
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open_verified(SECRET, &changed, &wire, 4, timing(start, 100))
             .is_err()
     );
-    let verified = session(7, 2)
+    let verified = session(7, HostFixture::Primary)
         .open_verified(SECRET, &heartbeat, &wire, 4, timing(start, 100))
         .unwrap();
     assert!(verified.catalog.is_none());
@@ -395,8 +430,10 @@ fn signed_but_impossible_host_memory_never_becomes_a_permit() {
         page_size_bytes: 4096,
         vmmem_wsl_working_set_bytes: None,
     });
-    let wire = session(7, 2).seal(SECRET, &heartbeat, None).unwrap();
-    let verified = session(7, 2)
+    let wire = session(7, HostFixture::Primary)
+        .seal(SECRET, &heartbeat, None)
+        .unwrap();
+    let verified = session(7, HostFixture::Primary)
         .open_verified(SECRET, &heartbeat, &wire, 4, timing(start, 1))
         .unwrap();
     assert!(verified.host_memory.is_none());
@@ -404,8 +441,8 @@ fn signed_but_impossible_host_memory_never_becomes_a_permit() {
 #[test]
 fn catalog_round_trip_preserves_age_and_unavailable() {
     let start = Instant::now();
-    let mut host = session(7, 2);
-    let mut guest = session(7, 2);
+    let mut host = session(7, HostFixture::Primary);
+    let mut guest = session(7, HostFixture::Primary);
     let wire = host.seal(SECRET, &ack(), Some(observation(100))).unwrap();
     let catalog = guest
         .open(SECRET, &ack(), &wire, 4, timing(start, 10))
@@ -447,28 +484,28 @@ fn catalog_round_trip_preserves_age_and_unavailable() {
 #[test]
 fn catalog_refuses_other_session_lease_ack_sequence_and_tampering() {
     let start = Instant::now();
-    let wire = session(7, 2)
+    let wire = session(7, HostFixture::Primary)
         .seal(SECRET, &ack(), Some(observation(100)))
         .unwrap();
     assert!(
-        session(7, 3)
+        session(7, HostFixture::Alternate)
             .open(SECRET, &ack(), &wire, 4, timing(start, 1))
             .is_err()
     );
     assert!(
-        session(8, 2)
+        session(8, HostFixture::Primary)
             .open(SECRET, &ack(), &wire, 4, timing(start, 1))
             .is_err()
     );
     let mut modified = ack();
     modified.lease_remaining_ms += 1;
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(SECRET, &modified, &wire, 4, timing(start, 1))
             .is_err()
     );
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(b"wrong", &ack(), &wire, 4, timing(start, 1))
             .is_err()
     );
@@ -499,7 +536,7 @@ fn catalog_refuses_other_session_lease_ack_sequence_and_tampering() {
             _ => unreachable!(),
         }
         let changed = serde_json::to_vec(&json).unwrap();
-        let mut guest = session(7, 2);
+        let mut guest = session(7, HostFixture::Primary);
         assert!(
             guest
                 .open(SECRET, &ack(), &changed, 4, timing(start, 1))
@@ -531,11 +568,13 @@ fn catalog_bounds_complete_maximum_inventory() {
             interface_id: format!("{index:02}{}", "\u{e000}".repeat(257)),
         })
         .collect();
-    let wire = session(7, 2).seal(SECRET, &ack(), Some(sample)).unwrap();
+    let wire = session(7, HostFixture::Primary)
+        .seal(SECRET, &ack(), Some(sample))
+        .unwrap();
     assert!(wire.len() > 4096);
     assert!(wire.len() <= 65536);
     assert_eq!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(SECRET, &ack(), &wire, 4, timing(start, 1))
             .unwrap()
             .unwrap()
@@ -546,28 +585,28 @@ fn catalog_bounds_complete_maximum_inventory() {
         64
     );
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(SECRET, &ack(), &vec![b' '; 65537], 4, timing(start, 1))
             .is_err()
     );
     for age in [0, 1, GPU_BUDGET_MAX_AGE_MS, u64::MAX] {
         assert!(
-            session(7, 2)
+            session(7, HostFixture::Primary)
                 .seal(SECRET, &ack(), Some(observation(age)))
                 .is_err()
         );
     }
-    let wire = session(7, 2)
+    let wire = session(7, HostFixture::Primary)
         .seal(SECRET, &ack(), Some(observation(GPU_BUDGET_MAX_AGE_MS - 1)))
         .unwrap();
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(SECRET, &ack(), &wire, 4, timing(start, 1))
             .unwrap()
             .is_none()
     );
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(
                 SECRET,
                 &ack(),
@@ -587,10 +626,10 @@ fn catalog_lifetime_never_outlives_its_authenticated_lease() {
     let start = Instant::now();
     let mut short = ack();
     short.lease_remaining_ms = 5;
-    let wire = session(7, 2)
+    let wire = session(7, HostFixture::Primary)
         .seal(SECRET, &short, Some(observation(100)))
         .unwrap();
-    let catalog = session(7, 2)
+    let catalog = session(7, HostFixture::Primary)
         .open(SECRET, &short, &wire, 4, timing(start, 1))
         .unwrap()
         .unwrap();
@@ -600,7 +639,7 @@ fn catalog_lifetime_never_outlives_its_authenticated_lease() {
         "metadata access must end with the lease"
     );
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(SECRET, &short, &wire, 4, timing(start, 5))
             .is_err()
     );
@@ -613,13 +652,13 @@ fn catalog_requires_negotiated_version_nonempty_key_and_fresh_nonces() {
         max_version: 4,
         boot_id: "boot".into(),
         distro_id: "distro".into(),
-        guest_nonce: [1; 32],
+        guest_nonce: test_nonces()[0],
     };
     let challenge = HostChallenge {
         accepted_version: 4,
         heartbeat_secs: 5,
         lease_timeout_secs: 15,
-        host_nonce: [2; 32],
+        host_nonce: test_nonces()[1],
     };
     assert!(CatalogSession::new(&[], &transcript, &challenge, 7).is_err());
     assert!(CatalogSession::new(SECRET, &transcript, &challenge, 0).is_err());
@@ -636,11 +675,11 @@ fn catalog_requires_negotiated_version_nonempty_key_and_fresh_nonces() {
         assert!(CatalogSession::new(SECRET, &t, &c, 7).is_err(), "{field}");
     }
     let start = Instant::now();
-    let wire = session(7, 2)
+    let wire = session(7, HostFixture::Primary)
         .seal(SECRET, &ack(), Some(observation(4998)))
         .unwrap();
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(
                 SECRET,
                 &ack(),
@@ -655,7 +694,7 @@ fn catalog_requires_negotiated_version_nonempty_key_and_fresh_nonces() {
             .is_none()
     );
     assert!(
-        session(7, 2)
+        session(7, HostFixture::Primary)
             .open(SECRET, &ack(), b"not JSON", 4, timing(start, 1))
             .is_err()
     );
@@ -674,7 +713,7 @@ fn catalog_expiry_in_transit_keeps_the_authenticated_round_and_memory() {
         page_size_bytes: 4096,
         vmmem_wsl_working_set_bytes: None,
     });
-    let mut host = session(7, 2);
+    let mut host = session(7, HostFixture::Primary);
     let mut guest = host.clone();
     let wire = host
         .seal(

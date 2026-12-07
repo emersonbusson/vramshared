@@ -48,7 +48,7 @@ static DRIVER_DISPATCH CtlDispatchCleanup;
 static DRIVER_DISPATCH CtlDispatchDeviceControl;
 
 PDEVICE_OBJECT
-CtlGetControlDevice(VOID)
+CtlGetControlDevice(void)
 {
 	return g_ControlDevice;
 }
@@ -291,7 +291,7 @@ CtlCreateControlDevice(
 }
 
 VOID
-CtlDeleteControlDevice(VOID)
+CtlDeleteControlDevice(void)
 {
 	if (g_ControlDevice) {
 		IoDeleteSymbolicLink(&g_ControlLink);

@@ -11,6 +11,24 @@ File: CHANGELOG.md
 All notable changes to RamShared are documented in this file.
 The project adheres to Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.7] - 2026-12-07
+
+### Added
+
+- Interactive Command Hub (`ramshared menu [--lang en|pt-BR]`) providing a single discoverable terminal interface to browse, filter (`/`), toggle language (`l`), hover/scroll/click with mouse or navigate with keyboard (`↑`/`↓`, `j`/`k`, `PageUp`/`PageDown`, `Home`/`End`, `Tab`/`BackTab`, `Enter`), and execute RamShared commands via unique single-letter hotkeys with strict `[y]` confirmation on mutating actions, zero shell expansion, zero-subprocess header refreshes, and fail-closed non-TTY refusal (exit `2`).
+- Scannable ANSI TTY formatting (`tty_format`) for `status`, `check`, `doctor`, `down --plan`, `swap-rebalance --plan`, and `service status` when attached to an interactive terminal (honoring `NO_COLOR=1` while preserving byte-identical plain text on pipes and `--json`).
+- Full crates.io packaging metadata (`publish = true`, explicit workspace dependency versions, descriptions, categories, and docs.rs links) across all workspace crates (`cargo install ramshared-cli`).
+
+### Fixed
+
+- Non-fatal read-only observer subprocess containment (`run_capture_command_nonfatal`, `OBSERVER_REAP_GRACE = 2 s`, `ReturnErrorController`) wired across read-only `systemctl` / `nvidia-smi` / inventory probes so transient observer reap delays under `EMERGENCY` memory/swap pressure degrade gracefully instead of aborting `ramshared top` with exit code `125` and skipping terminal restoration.
+- Passed unlocked `stdout`/`stderr` handles in `ramshared-cli/src/main.rs` so multi-threaded interactive commands launched from `ramshared menu` cannot deadlock on a held `StdoutLock`.
+
+### Security & Dependencies
+
+- Resolved all 57 CodeQL static-analysis findings at the root: replaced stack zero-init nonce buffers with `MaybeUninit` in `ramshared-ipc::random_nonce()` and moved `gpu_catalog` integration tests to OS CSPRNG nonces; eliminated cleartext logging of raw partition identifiers in `ramsharedd` and renamed internal block-device ID / capture fields to avoid PII-taint collisions while preserving CLI/JSON contracts; standardized zero-argument Windows StorPort C prototypes to ISO C `(void)`; and removed dynamic `ref:` checkouts from `.github/workflows/release-packaging.yml` so every release job checks out the immutable workflow commit and verifies `HEAD` explicitly.
+- Updated workspace dependencies (`sha2` `0.11.3`, `io-uring` `0.7.17`, `windows-sys` `0.101.0`, `serde_json` `1.0.157`, `libc` `0.2.191`, `rustix` `1.1.6`, `toml` `1.2.3`).
+
 ## [1.0.6] - 2026-12-06
 
 ### Added

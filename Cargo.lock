@@ -428,7 +428,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -667,9 +667,9 @@ dependencies = [
 
 [[package]]
 name = "io-uring"
-version = "0.7.16"
+version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "878c26bc5e45fe089ce2ca25689260c152a87ce1d7de2ca86101efeea6973932"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -724,7 +724,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -809,7 +809,7 @@ dependencies = [
  "libc",
  "log",
  "wasi",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -926,14 +926,14 @@ dependencies = [
  "libc",
  "redox_syscall",
  "smallvec",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "portable-atomic"
@@ -983,7 +983,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ramshared-agent"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "ramshared-broker",
  "ramshared-exec",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-block"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "ramshared-config",
  "ramshared-vram",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-broker"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-cli"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "flate2",
  "libc",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-config"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "ramshared-vram",
  "serde",
@@ -1045,17 +1045,17 @@ dependencies = [
 
 [[package]]
 name = "ramshared-cuda"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "cuda-async",
  "cuda-core",
  "ramshared-vram",
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "ramshared-dxg"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "libc",
  "ramshared-vram",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-exec"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "libc",
  "rustix",
@@ -1072,18 +1072,18 @@ dependencies = [
 
 [[package]]
 name = "ramshared-hostlaunch"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "ramshared-integrity"
-version = "1.0.6"
+version = "1.0.7"
 
 [[package]]
 name = "ramshared-ipc"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "libc",
  "ramshared-vram",
@@ -1091,16 +1091,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "ramshared-tier"
-version = "1.0.6"
+version = "1.0.7"
 
 [[package]]
 name = "ramshared-uring"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "io-uring",
  "libc",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-vram"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-vulkan"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "ash",
  "ramshared-vram",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "ramshared-winbroker"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "ramshared-broker",
  "serde",
@@ -1132,12 +1132,12 @@ dependencies = [
  "sha2",
  "toml",
  "windows-service",
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "ramshared-winsvc"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64",
  "ramshared-block",
@@ -1151,12 +1151,12 @@ dependencies = [
  "sha2",
  "toml",
  "windows-service",
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "ramshared-wsl2d"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "libc",
  "ramshared-block",
@@ -1307,7 +1307,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1366,9 +1366,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -1399,9 +1399,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -1538,7 +1538,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1717,6 +1717,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-service"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1724,7 +1730,7 @@ checksum = "857224b3b211c6f3616921f081ee54721ee3ad2ace2fac6a6337e032f7b4dcf2"
 dependencies = [
  "bitflags",
  "widestring",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1733,7 +1739,16 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

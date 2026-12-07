@@ -27,6 +27,31 @@ System Requirements
 Pre-Flight Readiness
 ====================
 
+Interactive Command Hub (``menu``)
+----------------------------------
+
+RamShared follows a **Minimal-Command Interactive Operations Hub** strategy so
+operators can observe status, run diagnostics, inspect dry-run plans, launch
+``ramshared top``, and execute guarded actions from one interactive screen::
+
+    $ ramshared menu
+    $ ramshared menu --lang pt-BR
+
+Inside ``ramshared menu``:
+
+* Press any displayed single-letter hotkey (``t`` top, ``s`` status, ``c``
+  check, ``o`` doctor, ``v`` service status, ``p`` down plan, ``i`` build info,
+  ``h`` CLI help), move with ``Up``/``Down`` (``j``/``k``/``PageUp``/``PageDown``/``Home``/``End``/``Tab``) + ``Enter``, or hover/scroll/left-click directly with the mouse.
+* Press ``/`` to filter commands live, ``l`` to toggle English / Português
+  (Brasil), ``r`` to refresh the zero-subprocess header, and ``q`` to exit.
+* Mutating or pressure-generating entries (``b`` bounded stress demo, ``x``
+  ordered teardown) always require explicit ``[y]`` confirmation.
+* Non-TTY stdin/stdout invocations fail closed with exit code ``2`` and point
+  to ``ramshared --help``. Interactive terminal runs of ``status``, ``check``,
+  ``doctor``, ``down --plan``, ``swap-rebalance --plan``, and ``service status``
+  automatically render colored, aligned human views (honoring ``NO_COLOR=1``)
+  while pipes and ``--json`` remain byte-identical.
+
 Run ``check`` (admission gate: exit ``0`` when ready, ``1`` when blocked) or
 ``doctor`` (readiness plus repair guidance)::
 

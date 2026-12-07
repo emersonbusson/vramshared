@@ -13,6 +13,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Three-tier memory cascade drain headroom, reserve budgets, and eviction policy math for vRamShared"
+documentation = "https://docs.rs/ramshared-tier"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -337,7 +337,7 @@ pub(super) fn run_bounded_command(
     label: &str,
     output_limit: usize,
 ) -> Result<Vec<u8>, InventoryError> {
-    let output = crate::bounded_process::run_capture_command(
+    let output = crate::bounded_process::run_capture_command_nonfatal(
         command,
         label,
         DISCOVERY_TIMEOUT,
@@ -385,15 +385,18 @@ if ($distro) {
     }
 }
 if ($null -ne $entry -and $entry.BasePath) {
-        $vhdx = Join-Path ([string]$entry.BasePath) 'ext4.vhdx'
-        $drive = $null
-        if (Test-Path -LiteralPath $vhdx) {
-            $drive = [System.IO.Path]::GetPathRoot($vhdx).TrimEnd('\').TrimEnd(':')
-        }
-        $wsl = [pscustomobject]@{
-            distro = [string]$distro
-            vhdx_path = [string]$vhdx
-            drive_letter = $drive
+        $basePath = ([string]$entry.BasePath).Trim() -replace '^\\\\\?\\', ''
+        if ($basePath) {
+            $vhdx = [System.IO.Path]::Combine($basePath, 'ext4.vhdx')
+            $drive = $null
+            if (Test-Path -LiteralPath $vhdx) {
+                $drive = [System.IO.Path]::GetPathRoot($vhdx).TrimEnd('\').TrimEnd(':')
+            }
+            $wsl = [pscustomobject]@{
+                distro = [string]$distro
+                vhdx_path = [string]$vhdx
+                drive_letter = $drive
+            }
         }
 }
 $volumes = @(Get-Volume -ErrorAction Stop | ForEach-Object {

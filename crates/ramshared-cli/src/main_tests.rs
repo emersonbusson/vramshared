@@ -199,6 +199,16 @@ impl CliActionRunner for RecordingCliActions {
         self.result()
     }
 
+    fn menu(
+        &mut self,
+        lang: Option<Language>,
+        _stdout: &mut dyn std::io::Write,
+        _stderr: &mut dyn std::io::Write,
+    ) -> ExitCode {
+        self.calls.push(CliCommand::Menu { lang });
+        self.result()
+    }
+
     fn diagnose(
         &mut self,
         args: &[String],

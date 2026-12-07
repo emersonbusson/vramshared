@@ -13,6 +13,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Cooperative host pressure agent and lease coordinator for vRamShared"
+documentation = "https://docs.rs/ramshared-agent"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 name = "ramshared_agent"
@@ -31,7 +36,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dependencies]
-ramshared-broker = { path = "../ramshared-broker" }
-ramshared-exec = { path = "../ramshared-exec" }
+ramshared-broker = { version = "1.0.7", path = "../ramshared-broker" }
+ramshared-exec = { version = "1.0.7", path = "../ramshared-exec" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

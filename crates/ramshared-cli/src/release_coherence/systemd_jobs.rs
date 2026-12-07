@@ -99,7 +99,7 @@ fn observe_unit_with(bin: &str, unit: &str, timeout: Duration, require_mask: boo
         "--",
         unit,
     ]);
-    let output = bounded_process::run_capture_command(
+    let output = bounded_process::run_capture_command_nonfatal(
         &mut command,
         "preparation unit observation",
         timeout,

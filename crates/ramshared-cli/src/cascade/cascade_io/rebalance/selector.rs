@@ -15,19 +15,19 @@ use super::*;
 /// for a malformed shape; this is the defensive second check and returns a
 /// typed argument error.
 pub(super) fn parse_target_selector(value: &str) -> Result<TargetSelector, CascadeError> {
-    if let Some(uuid) = value.strip_prefix("UUID=") {
-        let uuid = canonical_swap_uuid(uuid).ok_or_else(|| {
+    if let Some(raw_id) = value.strip_prefix("UUID=") {
+        let swap_fs_id = canonical_swap_fs_id(raw_id).ok_or_else(|| {
             CascadeError::Arg(format!("--target: malformed UUID selector: {value}"))
         })?;
-        return Ok(TargetSelector::Uuid(uuid));
+        return Ok(TargetSelector::FsId(swap_fs_id));
     }
     canonical_device_path(value)
         .map(TargetSelector::Path)
         .ok_or_else(|| CascadeError::Arg(format!("--target: malformed device path: {value}")))
 }
 
-/// Canonical lowercase `8-4-4-4-12` UUID, or `None` for any other shape.
-pub(super) fn canonical_swap_uuid(value: &str) -> Option<String> {
+/// Canonical lowercase `8-4-4-4-12` swap filesystem ID, or `None` for any other shape.
+pub(super) fn canonical_swap_fs_id(value: &str) -> Option<String> {
     let lower = value.trim().to_ascii_lowercase();
     if lower.len() != 36 {
         return None;

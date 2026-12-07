@@ -640,12 +640,13 @@ pub(super) fn down_with_runtime<R: CommandRunner>(
 /// removal.
 pub fn down_plan(json: bool) -> Result<(), CascadeError> {
     let paths = RuntimePaths::system();
-    down_plan_with_paths(&paths, json)
-}
-
-fn down_plan_with_paths(paths: &RuntimePaths, json: bool) -> Result<(), CascadeError> {
     let swaps = read_swaps()?;
-    down_plan_with_swaps(paths, &swaps, json)
+    down_plan_with_mode(
+        &paths,
+        &swaps,
+        json,
+        !json && crate::tty_format::should_use_tty_format(),
+    )
 }
 
 /// Read-only live drain-safety check reused by `down --plan` and seamless
@@ -713,20 +714,40 @@ fn evaluate_down_plan_with_swaps(
     }))
 }
 
+#[cfg(test)]
 fn down_plan_with_swaps(
     paths: &RuntimePaths,
     swaps: &[SwapEntry],
     json: bool,
 ) -> Result<(), CascadeError> {
-    let Some(headroom) = evaluate_down_plan_with_swaps(paths, swaps, true)? else {
-        if json {
-            println!("{{\"verdict\":\"no_lifecycle\"}}");
-        } else {
-            println!("no sealed lifecycle is present — no action");
-        }
+    down_plan_with_mode(paths, swaps, json, false)
+}
+
+fn down_plan_with_mode(
+    paths: &RuntimePaths,
+    swaps: &[SwapEntry],
+    json: bool,
+    use_tty: bool,
+) -> Result<(), CascadeError> {
+    let Some(h) = evaluate_down_plan_with_swaps(paths, swaps, true)? else {
+        println!(
+            "{}",
+            if json {
+                "{\"verdict\":\"no_lifecycle\"}"
+            } else {
+                "no sealed lifecycle is present — no action"
+            }
+        );
         return Ok(());
     };
-    let rendered = render_plan(&headroom, json)?;
+    let rendered = if use_tty {
+        crate::tty_format::format_down_plan_tty(
+            &h.to_tty_view(),
+            crate::tty_format::TtyStyle::new(true),
+        )
+    } else {
+        render_plan(&h, json)?
+    };
     println!("{rendered}");
     Ok(())
 }

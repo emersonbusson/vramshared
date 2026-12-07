@@ -13,14 +13,19 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Authoritative SSD origin, volatile GPU VRAM read-through cache worker, and emergency swap absorber for vRamShared"
+documentation = "https://docs.rs/ramshared-block"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-ramshared-vram = { path = "../ramshared-vram" }
+ramshared-vram = { version = "1.0.7", path = "../ramshared-vram" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ramshared-config = { path = "../ramshared-config" }
+ramshared-config = { version = "1.0.7", path = "../ramshared-config" }
 # Descriptor-bound Linux origin and emergency backing operations.
 rustix = { version = "1.1.4", features = ["fs"] }
 
