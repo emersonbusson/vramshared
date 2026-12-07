@@ -8,8 +8,8 @@ Source: https://github.com/emersonbusson/vramshared
 File: crates/ramshared-hostlaunch/README.md
 -->
 
-Windowless Windows host launcher for non-interactive WSL-to-Windows product
-calls (`SPEC wsl2-transparent-tier-service`, DT-11/DT-12).
+Windowless Windows host launcher for non-interactive WSL-to-Windows service
+calls without allocating a visible console window.
 
 ## Scope & Responsibility
 

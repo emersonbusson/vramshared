@@ -58,14 +58,24 @@ a bounded local IPC channel (``ramshared-block``):
   WDDM budgets (``120 ms`` codec sub-deadline, ``180 ms`` cache read budget,
   ``350 ms`` IPC read timeout), poisoning the codec fail-closed if a real
   deadline ever expires.
+* **Unstarved GPU heartbeats & pre-inline status publication:** Under sustained
+  NBD writeback, write-mirror traffic yields to worker heartbeat/invalidation
+  exchanges once heartbeat age reaches ``3 s`` (inside the ``5 s`` GPU budget
+  freshness gate) while preserving mid-frame IPC framing, and ``ramsharedd``
+  flushes due status snapshots immediately before falling back to inline NBD
+  request handling.
 * **Continuous host GPU catalog streaming:** A dedicated ``poll(2)`` drain
   thread in the worker continuously drains the authenticated host GPU catalog
   socket so rapid host budget bursts never stall the parent broker or cause
   spurious worker evictions.
-* **Bounded two-phase ZRAM spill pump:** In ``writeback`` posture,
-  ``ramsharedd`` drains incompressible ``huge`` pages before aged ``idle``
-  pages within a single per-tick budget, keeping Tier 1 compression ratios high
-  and monitoring ``/proc/pressure/memory`` (PSI) to adapt writeback pacing.
+* **Bounded two-phase ZRAM spill pump & cold ``zstd`` recompression:** In
+  ``writeback`` posture, ``ramsharedd`` uses responsive micro-batches
+  (``16 MiB`` @ ``1 s`` elevated, ``24 MiB`` @ ``500 ms`` saturated, ``256``-page
+  floor) to drain incompressible ``huge`` pages before aged ``idle`` pages and
+  triggers best-effort per-epoch ``CONFIG_ZRAM_MULTI_COMP`` recompression
+  (``type=idle threshold=2048``, falling back to ``type=idle`` on ``EINVAL``),
+  keeping Tier 1 dense and monitoring ``/proc/pressure/memory`` (PSI) to adapt
+  writeback pacing without multi-second stalls.
 * **Fail-closed hardware & heartbeat ordering:** ``ramshared-host-gate.service``
   pulls ``ramshared-cascade-health.service`` ahead of host-gate verification
   and refuses contradictory ``clean`` hardware verdicts paired with nonzero

@@ -11,6 +11,20 @@ File: CHANGELOG.md
 All notable changes to RamShared are documented in this file.
 The project adheres to Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.8] - 2026-12-07
+
+### Added
+
+- Intelligent fail-closed lifecycle presentation in `ramshared top` (`NOT INSTALLED` cyan setup view, `IN PROGRESS` / `UPGRADING` cyan live operation banner, `STANDBY` / `STOPPING` yellow state, and `HEALTHY` green dashboard), replacing alarming red `BLOCKED` and `not measured` screens before or during installation while strictly preserving red `BLOCKED` verdicts on ghost swap, stale samples, and faulted stress or benchmark runs (#49).
+- Best-effort per-epoch cold-page `zstd` recompression (`type=idle threshold=2048` with `EINVAL` fallback to `type=idle`) in the ZRAM spill pump whenever the kernel exposes `CONFIG_ZRAM_MULTI_COMP` (`/sys/block/<zram>/recompress`) (#49).
+- Redesigned `ramshared menu` command hub with dark-slate, Rust amber, cyan, and emerald developer styling, grouped sections (`OBSERVE`, `DIAGNOSE`, `OPERATE`, `SYSTEM`) with hit-tested mouse row mapping, structured `COMMAND` / `WHAT IT DOES` / `WHEN TO USE` / `CASCADE ARCHITECTURE` inspector cards, and keycap footer in English and Portuguese (Brazil) (#49).
+
+### Fixed
+
+- Added urgent GPU worker heartbeat yielding (`HEARTBEAT_FRESHNESS_URGENT = 3 s` inside the `5 s` freshness window) in `ramshared-block` and pre-inline due status publication in `ramshared-wsl2d`, eliminating transient `gpu_*_telemetry_invalid_or_stale` ticks during sustained NBD writeback (#49).
+- Switched the adaptive ZRAM spill pump from 128/256 MiB bursts to responsive micro-batches (`16 MiB` @ `1 s` elevated, `24 MiB` @ `500 ms` saturated, `256`-page floor), cutting `writeback_p99_ms` from `7,361 ms` to `3,988 ms` (`-45.8%`) with zero slow-cycle stalls (#49).
+- Subtracted deduplicated ZRAM `same_pages * 4096` alongside `backed_data_bytes` when calculating resident ZRAM bytes in `ramshared top`, preventing fully spilled ZRAM with zero/same-filled pages from displaying `zram: not measured` (#49).
+
 ## [1.0.7] - 2026-12-07
 
 ### Added
