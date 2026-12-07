@@ -129,19 +129,17 @@ pub struct HostChallenge {
 /// `SystemFunction036` on Windows). An all-zero result is refused: it means
 /// the CSPRNG did not produce a fresh value.
 pub fn random_nonce() -> Result<[u8; 32], HandshakeError> {
-    let mut nonce = [0u8; 32];
+    let mut raw = core::mem::MaybeUninit::<[u8; 32]>::uninit();
+    let buf_ptr = raw.as_mut_ptr().cast::<u8>();
     #[cfg(target_os = "linux")]
     {
         let mut filled = 0usize;
-        while filled < nonce.len() {
-            // SAFETY: `nonce[filled..]` is a valid mutable byte slice of the
-            // requested length; `getrandom` writes at most that many bytes.
+        while filled < 32 {
+            // SAFETY: `buf_ptr.add(filled)` points inside the 32-byte
+            // `MaybeUninit<[u8; 32]>` storage with `32 - filled` writable
+            // bytes remaining; `getrandom` writes at most that many bytes.
             let n = unsafe {
-                libc::getrandom(
-                    nonce[filled..].as_mut_ptr().cast::<libc::c_void>(),
-                    nonce.len() - filled,
-                    0,
-                )
+                libc::getrandom(buf_ptr.add(filled).cast::<libc::c_void>(), 32 - filled, 0)
             };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
@@ -166,18 +164,21 @@ pub fn random_nonce() -> Result<[u8; 32], HandshakeError> {
                 random_buffer_length: u32,
             ) -> u8;
         }
-        // SAFETY: `nonce` is a valid 32-byte buffer; the API writes exactly
-        // `random_buffer_length` bytes and returns non-zero on success.
-        let ok = unsafe { SystemFunction036(nonce.as_mut_ptr().cast(), nonce.len() as u32) };
+        // SAFETY: `buf_ptr` points to 32 writable bytes; the API writes
+        // exactly 32 bytes and returns non-zero on success.
+        let ok = unsafe { SystemFunction036(buf_ptr.cast(), 32) };
         if ok == 0 {
             return Err(HandshakeError::NonceGenerationFailed);
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
+        let _ = buf_ptr;
         return Err(HandshakeError::NonceGenerationFailed);
     }
-    if nonce == [0u8; 32] {
+    // SAFETY: All 32 bytes were written by the OS CSPRNG above.
+    let nonce = unsafe { raw.assume_init() };
+    if nonce.iter().all(|&byte| byte == 0) {
         return Err(HandshakeError::NonceNotFresh);
     }
     Ok(nonce)

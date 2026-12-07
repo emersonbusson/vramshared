@@ -34,7 +34,7 @@ const REBALANCE_SCHEMA: &str = "ramshared-swap-rebalance/v1";
 mod render;
 mod selector;
 use render::{render_outcome, render_plan};
-use selector::{canonical_swap_uuid, parse_target_selector};
+use selector::{canonical_swap_fs_id, parse_target_selector};
 
 // The live host adapter (binding, authorization, `/proc`, `/dev` probes) is a
 // separate effect module; the policy and the testable effect seam stay here.
@@ -46,14 +46,14 @@ pub(crate) use live::{swap_rebalance_apply, swap_rebalance_plan};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TargetSelector {
     Path(String),
-    Uuid(String),
+    FsId(String),
 }
 
 /// One target row observed from `/proc/swaps` plus block-device metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct TargetObservation {
     pub path: String,
-    pub uuid: String,
+    pub swap_fs_id: String,
     pub dev_t: String,
     pub priority: i32,
     pub size_bytes: u64,
@@ -61,8 +61,8 @@ pub(super) struct TargetObservation {
     pub is_block_device: bool,
     pub is_ghost: bool,
     pub row_count: usize,
-    /// UUID of every other active swap row; `None` means unreadable.
-    pub other_swap_uuids: Vec<Option<String>>,
+    /// Swap filesystem ID of every other active swap row; `None` means unreadable.
+    pub other_swap_fs_ids: Vec<Option<String>>,
 }
 
 /// The live-lifecycle facts the pure plan consumes. Only the live wrapper may
@@ -86,7 +86,7 @@ pub(super) struct HigherTier {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct RebalanceTarget {
     pub path: String,
-    pub uuid: String,
+    pub swap_fs_id: String,
     pub dev_t: String,
     pub priority: i32,
     pub size_bytes: u64,
@@ -179,7 +179,7 @@ fn plan_from_observation(
             target.path
         )));
     }
-    if target.uuid.is_empty() {
+    if target.swap_fs_id.is_empty() {
         return Err(CascadeError::Precondition(format!(
             "fallback rebalance refused: target {} has no readable swap UUID",
             target.path
@@ -191,17 +191,17 @@ fn plan_from_observation(
             target.path
         )));
     }
-    for other in &target.other_swap_uuids {
+    for other in &target.other_swap_fs_ids {
         match other {
             None => {
                 return Err(CascadeError::Precondition(
                     "fallback rebalance refused: an active swap row has no readable UUID".into(),
                 ));
             }
-            Some(uuid) if *uuid == target.uuid => {
+            Some(other_id) if *other_id == target.swap_fs_id => {
                 return Err(CascadeError::Precondition(format!(
                     "fallback rebalance refused: UUID {} is also active on another swap row",
-                    target.uuid
+                    target.swap_fs_id
                 )));
             }
             Some(_) => {}
@@ -302,7 +302,7 @@ fn plan_from_observation(
     Ok(RebalancePlan {
         target: RebalanceTarget {
             path: target.path.clone(),
-            uuid: target.uuid.clone(),
+            swap_fs_id: target.swap_fs_id.clone(),
             dev_t: target.dev_t.clone(),
             priority: target.priority,
             size_bytes: target.size_bytes,
@@ -392,7 +392,7 @@ fn ensure_same_plan(first: &RebalancePlan, fresh: &RebalancePlan) -> Result<(), 
     if first.target.path != fresh.target.path {
         return Err(changed("target path"));
     }
-    if first.target.uuid != fresh.target.uuid {
+    if first.target.swap_fs_id != fresh.target.swap_fs_id {
         return Err(changed("target UUID"));
     }
     if first.target.dev_t != fresh.target.dev_t {
@@ -425,7 +425,7 @@ fn ensure_same_plan(first: &RebalancePlan, fresh: &RebalancePlan) -> Result<(), 
 /// names this UUID or this canonical path — never `swapon -a`.
 struct RestoreGuard<'a, R: CommandRunner> {
     runner: &'a R,
-    uuid: String,
+    swap_fs_id: String,
     priority: i32,
     path: String,
     armed: bool,
@@ -435,7 +435,7 @@ impl<'a, R: CommandRunner> RestoreGuard<'a, R> {
     fn new(runner: &'a R, target: &RebalanceTarget) -> Self {
         Self {
             runner,
-            uuid: target.uuid.clone(),
+            swap_fs_id: target.swap_fs_id.clone(),
             priority: target.priority,
             path: target.path.clone(),
             armed: false,
@@ -450,12 +450,12 @@ impl<'a, R: CommandRunner> RestoreGuard<'a, R> {
         self.armed = false;
     }
 
-    fn swapon_uuid(&self) -> Result<String, CascadeError> {
+    fn swapon_by_fs_id(&self) -> Result<String, CascadeError> {
         let priority = self.priority.to_string();
-        let uuid = format!("UUID={}", self.uuid);
+        let selector = format!("UUID={}", self.swap_fs_id);
         self.runner.run_bounded(
             "swapon",
-            &["-p", priority.as_str(), uuid.as_str()],
+            &["-p", priority.as_str(), selector.as_str()],
             FALLBACK_SWAPON_TIMEOUT,
         )
     }
@@ -472,11 +472,11 @@ impl<'a, R: CommandRunner> RestoreGuard<'a, R> {
     /// Restore by UUID, then once by the exact canonical path. Any other
     /// device is never named.
     fn restore_explicit(&self) -> Result<(), CascadeError> {
-        match self.swapon_uuid() {
+        match self.swapon_by_fs_id() {
             Ok(_) => Ok(()),
-            Err(uuid_error) => self.swapon_path().map(|_| ()).map_err(|path_error| {
+            Err(fs_id_error) => self.swapon_path().map(|_| ()).map_err(|path_error| {
                 CascadeError::Precondition(format!(
-                    "restore by UUID failed: {uuid_error}; restore by path failed: {path_error}"
+                    "restore by UUID failed: {fs_id_error}; restore by path failed: {path_error}"
                 ))
             }),
         }
@@ -486,14 +486,14 @@ impl<'a, R: CommandRunner> RestoreGuard<'a, R> {
 impl<R: CommandRunner> Drop for RestoreGuard<'_, R> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.swapon_uuid();
+            let _ = self.swapon_by_fs_id();
             self.armed = false;
         }
     }
 }
 
 fn manual_restore_command(target: &RebalanceTarget) -> String {
-    format!("swapon -p {} UUID={}", target.priority, target.uuid)
+    format!("swapon -p {} UUID={}", target.priority, target.swap_fs_id)
 }
 
 /// A row matches its target by the `/proc/swaps` spelling or by the canonical
@@ -605,7 +605,7 @@ where
     );
     let swapoff = runner.run_bounded(
         "swapoff",
-        &[format!("UUID={}", target.uuid).as_str()],
+        &[format!("UUID={}", target.swap_fs_id).as_str()],
         FALLBACK_SWAPOFF_TIMEOUT,
     );
     tracker.finish();

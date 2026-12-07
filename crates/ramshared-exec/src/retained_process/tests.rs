@@ -242,14 +242,14 @@ fn retained_worker_stays_owned_until_the_blocked_capture_finishes() {
     // Account the original bounded pipe worker before replacing its reader.
     let deadline = Instant::now() + Duration::from_secs(1);
     while !matches!(
-        account_capture(&mut flight.stdout, &mut flight.out),
+        collect_capture(&mut flight.stdout, &mut flight.out),
         Ok(true)
     ) && Instant::now() < deadline
     {
         std::thread::sleep(POLL);
     }
     assert!(matches!(
-        account_capture(&mut flight.stdout, &mut flight.out),
+        collect_capture(&mut flight.stdout, &mut flight.out),
         Ok(true)
     ));
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -277,7 +277,7 @@ fn retained_capture_panic_is_accounted_without_terminating_owner() {
     let mut output = None;
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        match account_capture(&mut worker, &mut output) {
+        match collect_capture(&mut worker, &mut output) {
             Ok(false) if Instant::now() < deadline => std::thread::sleep(POLL),
             Err(_) => break,
             other => panic!("panic capture incorrectly completed: {other:?}"),

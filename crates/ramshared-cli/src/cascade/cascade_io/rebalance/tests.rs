@@ -91,7 +91,7 @@ fn base_observation(
     RebalanceObservation {
         target: TargetObservation {
             path: path.to_string(),
-            uuid: TARGET_UUID.into(),
+            swap_fs_id: TARGET_UUID.into(),
             dev_t: dev_t.to_string(),
             priority: -2,
             size_bytes,
@@ -99,7 +99,7 @@ fn base_observation(
             is_block_device: true,
             is_ghost: false,
             row_count: 1,
-            other_swap_uuids: vec![Some(OTHER_UUID.into())],
+            other_swap_fs_ids: vec![Some(OTHER_UUID.into())],
         },
         environment: EnvironmentObservation {
             root_dev_t: "8:0".into(),
@@ -213,7 +213,7 @@ fn parse_target_accepts_path_and_uuid_and_refuses_other_shapes() {
     );
     assert_eq!(
         parse_target_selector("UUID=ABCdef01-2345-4678-8abc-def012345678").expect("uuid"),
-        TargetSelector::Uuid("abcdef01-2345-4678-8abc-def012345678".into())
+        TargetSelector::FsId("abcdef01-2345-4678-8abc-def012345678".into())
     );
     for refused in [
         "sdc",
@@ -249,7 +249,7 @@ fn plan_requires_exact_active_fallback_block_device() {
     );
 
     let mut no_uuid = base_observation(&path, &dev_t, size_bytes, 4096);
-    no_uuid.target.uuid.clear();
+    no_uuid.target.swap_fs_id.clear();
     assert!(
         plan_from_observation(&no_uuid)
             .expect_err("a missing UUID refuses")
@@ -293,7 +293,7 @@ fn plan_refuses_swap_file_ghost_and_duplicate_row() {
 fn plan_refuses_duplicate_or_unreadable_uuid() {
     let (path, dev_t, size_bytes) = temp_device("uuid");
     let mut duplicate = base_observation(&path, &dev_t, size_bytes, 4096);
-    duplicate.target.other_swap_uuids = vec![Some(TARGET_UUID.into())];
+    duplicate.target.other_swap_fs_ids = vec![Some(TARGET_UUID.into())];
     assert!(
         plan_from_observation(&duplicate)
             .expect_err("a cloned UUID refuses")
@@ -302,7 +302,7 @@ fn plan_refuses_duplicate_or_unreadable_uuid() {
     );
 
     let mut unreadable = base_observation(&path, &dev_t, size_bytes, 4096);
-    unreadable.target.other_swap_uuids = vec![None];
+    unreadable.target.other_swap_fs_ids = vec![None];
     assert!(
         plan_from_observation(&unreadable)
             .expect_err("an unreadable other UUID refuses")
@@ -887,7 +887,7 @@ fn live_rebalance_plan_and_apply_validate_uuid_symlinks_and_execute_with_custody
             total_bytes: 16 * 1024 * 1024 * 1024,
             available_bytes: 8 * 1024 * 1024 * 1024,
         },
-        &TargetSelector::Uuid(TARGET_UUID.into()),
+        &TargetSelector::FsId(TARGET_UUID.into()),
         &uuid_dir,
         &root,
         |_| true,
@@ -1016,7 +1016,7 @@ fn live_rebalance_plan_and_apply_validate_uuid_symlinks_and_execute_with_custody
             total_bytes: 16 * 1024 * 1024 * 1024,
             available_bytes: 8 * 1024 * 1024 * 1024,
         },
-        &TargetSelector::Uuid(TARGET_UUID.into()),
+        &TargetSelector::FsId(TARGET_UUID.into()),
         &missing_uuid_dir,
         &root,
         |_| true,

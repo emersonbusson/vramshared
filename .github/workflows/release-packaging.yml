@@ -44,7 +44,6 @@ jobs:
       - name: Check Out Candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Verify Commit, Checks and Version
@@ -54,9 +53,14 @@ jobs:
           TRIGGER: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           EXPECTED_TAG: ${{ inputs.version }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           commit=$(git rev-parse HEAD)
+          if [[ "$TRIGGER" == workflow_run && "$commit" != "$WORKFLOW_RUN_HEAD_SHA" ]]; then
+            echo "The workflow_run commit does not match the checked-out main tip."
+            exit 0
+          fi
           main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
           if [[ "$TRIGGER" != push && "$commit" != "$main" ]]; then
             echo "The candidate is no longer the tip of main."
@@ -109,8 +113,14 @@ jobs:
       - name: Check Out Verified Commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.release-source.outputs.commit }}
           persist-credentials: false
+
+      - name: Verify Checked-Out Commit Matches Release Source
+        env:
+          TARGET_COMMIT: ${{ needs.release-source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_COMMIT"
 
       - name: Install Build Dependencies
         run: |
@@ -188,7 +198,6 @@ jobs:
       - name: Check Out Release Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.release-source.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
           path: source
@@ -209,6 +218,7 @@ jobs:
           TRIGGER: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          test "$(git -C ../source rev-parse HEAD)" = "$TARGET_COMMIT"
           sha256sum --check --strict SHA256SUMS.txt
 
           tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')

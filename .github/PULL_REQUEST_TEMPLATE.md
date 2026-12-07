@@ -16,6 +16,8 @@ Describe what changed and why.
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace -- --test-threads=1`
+- [ ] Anti-hardcode & anti-spaghetti audit (cohesive functions `<= 50–80` lines, named/canonical constants instead of magic numbers or duplicated paths, zero copy-pasted logic)
+- [ ] Static security / CodeQL zero-alert hygiene (OS CSPRNG via `MaybeUninit` + `random_nonce()` in tests, no cleartext logging of sensitive identifiers, ISO C `(void)` in kernel/WDK C, no dynamic `actions/checkout` `ref:` from `workflow_run`/outputs)
 - [ ] Kernel style/ABI gates (when touching `drivers/block/ramshared/`)
 
 ## Rollback Trigger

@@ -307,8 +307,8 @@ impl Flight {
         (self.stderr, self.err) = start_capture("stderr", self.child.stderr.take(), limit);
     }
     fn poll(&mut self, control: &impl ProcessControl, now: Instant) -> Option<Completion> {
-        let out = account_capture(&mut self.stdout, &mut self.out);
-        let err = account_capture(&mut self.stderr, &mut self.err);
+        let out = collect_capture(&mut self.stdout, &mut self.out);
+        let err = collect_capture(&mut self.stderr, &mut self.err);
         if let Err(detail) = &out {
             self.fail(detail.clone());
         }
@@ -454,7 +454,7 @@ fn start_capture<R: io::Read + Send + 'static>(
         None => (None, Some(Err(format!("missing {stream} pipe")))),
     }
 }
-fn account_capture(
+fn collect_capture(
     worker: &mut Option<CaptureWorker>,
     result: &mut Option<CapturedBytes>,
 ) -> Result<bool, String> {
