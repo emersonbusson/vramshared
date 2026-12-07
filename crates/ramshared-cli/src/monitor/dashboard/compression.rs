@@ -35,12 +35,17 @@ pub(super) fn compression_line(
         .get("backed_data_bytes")
         .and_then(|value| value.as_u64())
         .unwrap_or(0);
+    let same_bytes = zram
+        .get("same_pages")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0)
+        .saturating_mul(ZRAM_PAGE_BYTES);
     let ratio = ratio.map_or_else(
         || text.not_measured.to_string(),
         |ratio| format!("{}:1", language.number(format!("{ratio:.2}"))),
     );
     let saved = cost.map_or(0, |bytes| original.saturating_sub(bytes));
-    let resident_orig = original.saturating_sub(backed);
+    let resident_orig = original.saturating_sub(backed).saturating_sub(same_bytes);
     let mut line = if resident_orig == 0 && stored == 0 {
         let zero_resident = match language {
             Language::En => format!(" {}: 0 B resident", text.zram),

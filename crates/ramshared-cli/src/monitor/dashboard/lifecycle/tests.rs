@@ -270,5 +270,14 @@ fn faults_ghost_swap_live_daemon_and_stale_samples_refuse_non_live_views() {
         LifecyclePresentation::ActiveOperation { cascade_live: true }
     );
     assert!(!pres.calm_panels());
-    assert!(header_verdict(pres, Language::En).is_none());
+    assert!(header_verdict(&live_op, pres, Language::En).is_none());
+
+    // Intentional teardown on a live cascade shows calm yellow STOPPING (unless ghost).
+    live_op.operation_progress.as_mut().unwrap().kind = OperationKind::Teardown;
+    assert_eq!(
+        header_verdict(&live_op, pres, Language::En).map(|(w, _, c)| (w, c)),
+        Some(("STOPPING", Color::Yellow))
+    );
+    live_op.status.insert("ghost".into(), json!(true));
+    assert!(header_verdict(&live_op, pres, Language::En).is_none());
 }

@@ -26,6 +26,7 @@ use super::super::model::Observation;
 use super::super::render::DashboardMetadata;
 use super::operation_banner::has_active_operation;
 use super::pick;
+use crate::operation_progress::OperationKind;
 
 /// The one status word every tier publishes when it is cleanly stopped.
 const TIER_OFF: &str = "OFF";
@@ -105,8 +106,9 @@ fn has_managed_swap_tier(observation: &Observation) -> bool {
     })
 }
 
-/// Header verdict word, cause and color for a non-live lifecycle state.
+/// Header verdict word, cause and color for a non-live or draining lifecycle state.
 pub(super) fn header_verdict(
+    observation: &Observation,
     presentation: LifecyclePresentation,
     language: Language,
 ) -> Option<(&'static str, &'static str, Color)> {
@@ -128,10 +130,39 @@ pub(super) fn header_verdict(
             pick(language, "operation running", "operação em execução"),
             Color::Cyan,
         )),
-        // A live cascade keeps its fail-closed verdict even during an
-        // operation: a stress run must never hide a genuine BLOCKED.
-        LifecyclePresentation::ActiveOperation { cascade_live: true }
-        | LifecyclePresentation::Live => None,
+        // Intentional teardown/install drain on a live cascade shows a calm
+        // yellow/cyan header instead of red BLOCKED (unless ghost/stale).
+        // Stress/benchmark/rebalance always keep their strict fail-closed verdict.
+        LifecyclePresentation::ActiveOperation { cascade_live: true } => {
+            if observation.bool_value("ghost") == Some(true)
+                || observation_sample_is_stale(observation)
+            {
+                return None;
+            }
+            let kind = observation.operation_progress.as_ref()?.kind;
+            match kind {
+                OperationKind::Teardown | OperationKind::SwapDrain => Some((
+                    pick(language, "STOPPING", "PARANDO"),
+                    pick(
+                        language,
+                        "draining swap safely",
+                        "drenando swap com segurança",
+                    ),
+                    Color::Yellow,
+                )),
+                OperationKind::SetupInstall | OperationKind::ReleaseInstall => Some((
+                    pick(language, "UPGRADING", "ATUALIZANDO"),
+                    pick(
+                        language,
+                        "quiescing cascade safely",
+                        "pausando cascata com segurança",
+                    ),
+                    Color::Cyan,
+                )),
+                _ => None,
+            }
+        }
+        LifecyclePresentation::Live => None,
     }
 }
 

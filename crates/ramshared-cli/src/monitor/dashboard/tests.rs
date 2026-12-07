@@ -587,6 +587,24 @@ fn compression_summary_distinguishes_zero_resident_and_spilled_from_not_measured
     observation.status.insert(
         "zram_compression".into(),
         json!({
+            "orig_data_bytes": 1_775_386_624u64,
+            "backed_data_bytes": 1_765_924_864u64,
+            "same_pages": 2_310u64,
+            "compr_data_bytes": 0u64,
+            "mem_used_bytes": 0u64,
+            "huge_pages": 0u64,
+            "compressor": "lzo-rle"
+        }),
+    );
+    let spilled_with_same = compression_line(&observation, Language::En, 120).unwrap();
+    assert!(
+        spilled_with_same.contains("0 B in RAM") && spilled_with_same.contains("on origin"),
+        "spilled + same_pages zram must not say not measured: {spilled_with_same}"
+    );
+
+    observation.status.insert(
+        "zram_compression".into(),
+        json!({
             "orig_data_bytes": 0u64,
             "backed_data_bytes": 0u64,
             "compr_data_bytes": 0u64,

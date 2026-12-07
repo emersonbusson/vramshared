@@ -56,7 +56,11 @@ pub(super) fn draw_header(
         None if stale_sample => Some(text.stale.to_string()),
         None => degraded_cause(observation, language),
     };
-    let lifecycle_verdict = header_verdict(classify_lifecycle(observation, metadata), language);
+    let lifecycle_verdict = header_verdict(
+        observation,
+        classify_lifecycle(observation, metadata),
+        language,
+    );
     let (overall_label, cause) = match lifecycle_verdict {
         Some((word, why, _)) => (word.to_string(), Some(why.to_string())),
         None => (overall_label, cause),
