@@ -348,7 +348,14 @@ fn drive_nbd_loop(
                     state.request_shutdown();
                     continue 'serve;
                 }
-                WMsg::Job(job) => backend.submit_job(job),
+                WMsg::Job(job) => {
+                    // Flush any due telemetry/heartbeat publication before submitting
+                    // work so sustained worker-pool bursts cannot starve heartbeats.
+                    if backend.publication_due() {
+                        backend.on_tick(nbd_dev, &mut state, starter);
+                    }
+                    backend.submit_job(job)
+                }
                 WMsg::ZeroExport { base, len, done } => {
                     let ok = backend.zero_export(base, len);
                     let _ = done.send(ok);
@@ -570,6 +577,7 @@ mod pre_inline_tests {
     struct OrderRecordingBackend {
         events: Vec<&'static str>,
         due: bool,
+        accept_in_pool: bool,
     }
 
     impl NbdServeBackend for OrderRecordingBackend {
@@ -582,7 +590,20 @@ mod pre_inline_tests {
         }
 
         fn submit_job(&mut self, job: Job) -> Option<Job> {
-            Some(job)
+            self.events.push("submit_job");
+            if self.accept_in_pool {
+                let _ = job.reply.send(Reply {
+                    reply: ramshared_block::encode_simple_reply(0, job.req.handle),
+                    data: Vec::new(),
+                    credit: job.credit,
+                    disconnect: false,
+                    silent_disconnect: false,
+                });
+                None
+            } else {
+                // Simulate ServePool::SubmitError::Full forcing inline execution.
+                Some(job)
+            }
         }
 
         fn serve_inline(&mut self, req: &Request, _payload: &[u8]) -> ServeOutcome {
@@ -653,6 +674,10 @@ mod pre_inline_tests {
         }
     }
 
+    /// When ServePool is full and `publication_due()` is true, `drive_nbd_loop`
+    /// flushes `on_tick()` BEFORE submitting or entering synchronous
+    /// `serve_inline()` so slow origin I/O never starves cache-status or
+    /// heartbeat publication.
     #[test]
     fn inline_fallback_flushes_due_publication_before_blocking_serve_inline() {
         let (jobs_tx, jobs_rx) = sync_channel::<WMsg>(4);
@@ -682,13 +707,68 @@ mod pre_inline_tests {
         let mut backend = OrderRecordingBackend {
             events: Vec::new(),
             due: true,
+            accept_in_pool: false,
         };
         let mut starter = MinimalStarter;
         let _permit = drive_nbd_loop("/dev/nbd0", &jobs_rx, &mut backend, &mut starter);
         let _reply = reply_rx.recv().unwrap();
 
-        assert!(backend.events.len() >= 2, "{:?}", backend.events);
+        assert!(
+            backend.events.len() >= 3,
+            "expected on_tick -> submit_job -> serve_inline, got {:?}",
+            backend.events
+        );
         assert_eq!(backend.events[0], "on_tick");
-        assert_eq!(backend.events[1], "serve_inline");
+        assert_eq!(backend.events[1], "submit_job");
+        assert_eq!(backend.events[2], "serve_inline");
+    }
+
+    /// Even when `submit_job` accepts every request into the worker pool, a due
+    /// telemetry tick flushes before `submit_job`; when not due, no extra tick
+    /// runs before submission.
+    #[test]
+    fn drive_nbd_loop_flushes_due_tick_before_worker_pool_submit() {
+        for (due, expected_first) in [(true, "on_tick"), (false, "submit_job")] {
+            let (jobs_tx, jobs_rx) = sync_channel::<WMsg>(4);
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Reply>();
+            let credit = ramshared_wsl2d::reply_budget::ReplyBudget::new(2, 0)
+                .admit(0)
+                .unwrap();
+            let req = Request {
+                flags: 0,
+                cmd: Command::Flush,
+                handle: 9,
+                offset: 0,
+                len: 0,
+            };
+            jobs_tx
+                .send(WMsg::Job(Job {
+                    export: 0,
+                    req,
+                    payload: Vec::new(),
+                    reply: reply_tx,
+                    credit,
+                }))
+                .unwrap();
+            jobs_tx.send(WMsg::Shutdown).unwrap();
+            drop(jobs_tx);
+
+            let mut backend = OrderRecordingBackend {
+                events: Vec::new(),
+                due,
+                accept_in_pool: true,
+            };
+            let mut starter = MinimalStarter;
+            let _permit = drive_nbd_loop("/dev/nbd0", &jobs_rx, &mut backend, &mut starter);
+            let _reply = reply_rx.recv().unwrap();
+            assert_eq!(
+                backend.events.first().copied(),
+                Some(expected_first),
+                "due={due} events={:?}",
+                backend.events
+            );
+            assert!(backend.events.contains(&"submit_job"));
+            assert!(!backend.events.contains(&"serve_inline"));
+        }
     }
 }
