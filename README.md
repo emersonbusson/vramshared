@@ -55,23 +55,27 @@ Tier 3 (prio -2)    OS / WSL2 fallback disk swap (last-resort overflow)
   pressure need headroom.
 - **Process-isolated GPU worker & CUDA/PTX LZ4 codec:** CUDA/NVML/Vulkan/DXG
   calls run inside a dedicated child worker with continuous `poll(2)` host GPU
-  catalog streaming, urgent `3 s` heartbeat yielding inside the `5 s` freshness
-  window, pre-inline status publication, and calibrated WDDM codec deadlines
-  (`120 ms` codec / `180 ms` cache read / `350 ms` IPC), so sustained writeback
-  or transient driver stalls never starve telemetry or block the block server.
+  catalog streaming, urgent `1.5 s` heartbeat yielding inside the `5 s`
+  freshness window, pre-submit status publication before every NBD worker-pool
+  job, and calibrated WDDM codec deadlines (`120 ms` codec / `180 ms` cache
+  read / `350 ms` IPC), so sustained writeback or shared-VHDX contention never
+  starves telemetry or blocks the block server.
 - **Two-phase ZRAM spill pump & cold `zstd` recompression:** In `writeback`
-  posture, `ramsharedd` uses responsive micro-batches (`16 MiB` @ `1 s`
-  elevated, `24 MiB` @ `500 ms` saturated) to drain incompressible `huge` pages
-  before aged `idle` pages and triggers per-epoch `CONFIG_ZRAM_MULTI_COMP` cold
-  `zstd` recompression (`type=idle threshold=2048`), keeping Tier 1 dense and
-  writeback tail latency bounded.
+  posture, `ramsharedd` uses throughput-capped adaptive micro-batches (`16 MiB`
+  @ `1 s` elevated, `24 MiB` @ `500 ms` saturated, capped to
+  `last_effective_mib_per_s * 2 s` under shared storage contention) to drain
+  incompressible `huge` pages before aged `idle` pages and triggers per-epoch
+  `CONFIG_ZRAM_MULTI_COMP` cold `zstd` recompression (`type=idle threshold=2048`),
+  keeping Tier 1 dense and writeback tail latency bounded.
 - **Swapoff-first teardown, live signed upgrades & lifecycle-aware TUI:**
   `ramshared down --plan` verifies resident RAM headroom before draining;
   `ramshared install` performs OpenPGP-verified live upgrades with swapoff-first
   drain, atomic release switching, and automatic flicker-free `ramshared top`
   in-place re-exec; `ramshared top` distinguishes `NOT INSTALLED`, `IN PROGRESS`
-  / `UPGRADING`, `STANDBY` / `STOPPING`, and `HEALTHY` states while preserving
-  strict fail-closed `BLOCKED` verdicts on real faults.
+  / `UPGRADING`, `STANDBY` / `STOPPING`, and `HEALTHY` states, switches to a
+  live `ZRAM & CASCADE ENGINE` panel with kernel ZRAM CPU utilization telemetry
+  when no GPU VRAM cache is present, and preserves strict fail-closed `BLOCKED`
+  verdicts on real faults.
 - **Safe Rust control plane:** `ramshared` and `ramsharedd` enforce
   `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]` with FFI confined to
   dedicated provider crates (`ramshared-cuda`, `ramshared-vulkan`, `ramshared-dxg`).
@@ -155,10 +159,10 @@ ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy
 | `ramshared check [--json]` / `doctor [--json]` | Fail-closed pre-flight admission gate and repair diagnostics |
 | `ramshared up` / `boot` | Arm the 3-tier cascade (`zram` + `ramsharedd` NBD/ublk origin/VRAM cache + fallback swap) |
 | `ramshared down --plan [--json]` / `down` | Read-only teardown headroom verification and strict swapoff-first cascade teardown |
-| `ramshared status [--json]` | Snapshot of release coherence, tier occupancy, origin state, GPU cache state, and control plane |
-| `ramshared top` | Interactive real-time TUI dashboard (English & `pt-BR` via `[l]`, pressure `[p]`, details `[d]`, flicker-free live upgrade re-exec) |
-| `ramshared monitor [--jsonl] [--compact] [--once]` | Scriptable JSONL / plain-text telemetry stream and heartbeat publisher |
-| `ramshared stress` / `bench` | Multi-wave fill-compress-verify-drain stress governor with `--waves`, `--drain-sec`, `--entropy-profile`, and SHA-256 verification |
+| `ramshared status [--json]` | Snapshot of release coherence, tier occupancy, ZRAM compression savings, origin state, GPU cache state, and control plane |
+| `ramshared top` | Interactive real-time TUI dashboard (English & `pt-BR` via `[l]`, pressure `[p]`, details `[d]`, ZRAM CPU & engine view when GPU-less, flicker-free live upgrade re-exec) |
+| `ramshared monitor [--jsonl] [--compact] [--once]` | Scriptable JSONL / plain-text telemetry stream (including `/sys/block/zram*/stat` ZRAM CPU counters) and heartbeat publisher |
+| `ramshared stress` / `bench` | Multi-wave fill-compress-verify-drain stress governor with `--waves`, `--drain-sec`, `--entropy-profile`, `--memory-max-mb`, and streaming SHA-256 verification |
 | `ramshared swap-rebalance --plan \| --apply --target <DEV>` | Drain a single fallback swap device back into higher-priority tiers without tearing down the cascade |
 | `ramshared run --class <CLASS> -- <CMD>` / `session` | Launch memory-bounded workloads inside `ramshared-workloads.slice` |
 | `ramshared diagnose export --output <FILE>` | Export a bounded (`<= 16 MiB`), redacted diagnostic bundle or summarize event logs |
@@ -175,9 +179,9 @@ Release bundles and packages (`.deb`, `.rpm`, sealed Linux bundle) are built
 from a single payload manifest (`scripts/package/package-payload-manifest.sh`):
 
 ```bash
-RAMSHARED_PACKAGE_VERSION=v1.0.8 ./scripts/package/build-linux-bundle.sh
-./scripts/package/build-deb-package.sh v1.0.8
-./scripts/package/build-rpm-package.sh v1.0.8
+RAMSHARED_PACKAGE_VERSION=v1.0.9 ./scripts/package/build-linux-bundle.sh
+./scripts/package/build-deb-package.sh v1.0.9
+./scripts/package/build-rpm-package.sh v1.0.9
 ```
 
 ## Documentation

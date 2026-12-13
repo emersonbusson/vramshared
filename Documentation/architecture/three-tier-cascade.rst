@@ -58,24 +58,31 @@ a bounded local IPC channel (``ramshared-block``):
   WDDM budgets (``120 ms`` codec sub-deadline, ``180 ms`` cache read budget,
   ``350 ms`` IPC read timeout), poisoning the codec fail-closed if a real
   deadline ever expires.
-* **Unstarved GPU heartbeats & pre-inline status publication:** Under sustained
+* **Unstarved GPU heartbeats & pre-submit status publication:** Under sustained
   NBD writeback, write-mirror traffic yields to worker heartbeat/invalidation
-  exchanges once heartbeat age reaches ``3 s`` (inside the ``5 s`` GPU budget
-  freshness gate) while preserving mid-frame IPC framing, and ``ramsharedd``
-  flushes due status snapshots immediately before falling back to inline NBD
-  request handling.
+  exchanges once heartbeat age reaches ``1.5 s`` (leaving >= ``3.5 s`` of
+  jitter margin inside the ``5 s`` GPU budget freshness gate) while preserving
+  mid-frame IPC framing, and ``ramsharedd`` flushes due status snapshots
+  immediately before submitting queued NBD work to the worker pool or inline
+  fallback.
 * **Continuous host GPU catalog streaming:** A dedicated ``poll(2)`` drain
   thread in the worker continuously drains the authenticated host GPU catalog
   socket so rapid host budget bursts never stall the parent broker or cause
   spurious worker evictions.
 * **Bounded two-phase ZRAM spill pump & cold ``zstd`` recompression:** In
-  ``writeback`` posture, ``ramsharedd`` uses responsive micro-batches
-  (``16 MiB`` @ ``1 s`` elevated, ``24 MiB`` @ ``500 ms`` saturated, ``256``-page
-  floor) to drain incompressible ``huge`` pages before aged ``idle`` pages and
-  triggers best-effort per-epoch ``CONFIG_ZRAM_MULTI_COMP`` recompression
-  (``type=idle threshold=2048``, falling back to ``type=idle`` on ``EINVAL``),
-  keeping Tier 1 dense and monitoring ``/proc/pressure/memory`` (PSI) to adapt
-  writeback pacing without multi-second stalls.
+  ``writeback`` posture, ``ramsharedd`` uses throughput-capped adaptive
+  micro-batches (``16 MiB`` @ ``1 s`` elevated, ``24 MiB`` @ ``500 ms``
+  saturated, scaled to ``last_effective_mib_per_s * 2 s`` under shared VHDX
+  contention with a ``256``-page floor) to drain incompressible ``huge`` pages
+  before aged ``idle`` pages and triggers best-effort per-epoch
+  ``CONFIG_ZRAM_MULTI_COMP`` recompression (``type=idle threshold=2048``,
+  falling back to ``type=idle`` on ``EINVAL``), keeping Tier 1 dense and
+  monitoring ``/proc/pressure/memory`` (PSI) to adapt writeback pacing without
+  multi-second stalls.
+* **Hardware-truthful GPU discovery:** Vulkan ICD manifest discovery cross-checks
+  real DRM PCI vendor IDs under ``/sys/class/drm/card*/device/vendor`` (and
+  ``/dev/dxg`` for Mesa Dozen on WSL2) so stock distro manifests on GPU-less or
+  integrated-GPU-only guests never claim physical VRAM.
 * **Fail-closed hardware & heartbeat ordering:** ``ramshared-host-gate.service``
   pulls ``ramshared-cascade-health.service`` ahead of host-gate verification
   and refuses contradictory ``clean`` hardware verdicts paired with nonzero

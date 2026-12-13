@@ -132,10 +132,17 @@ displaying misleading error screens before setup:
 
 In live mode, ``ramshared top`` displays real-time Tier 1 ZRAM compression
 (accounting for both backed origin bytes and deduplicated ``same_pages`` so
-fully spilled ZRAM reports ``0 B in RAM (<backed> on origin)`` rather than
-unmeasured telemetry), the active RamShared CUDA/PTX LZ4 worker alongside a
-6-second stabilized list of Windows host WDDM PIDs, and physical/logical VRAM
-slab occupancy. Pressing ``[l]`` toggles English / Português (Brasil); ``[p]``
+fully spilled ZRAM reports ``0 B in RAM (<backed> on origin)`` and ``zram 0 B``
+in the ``NOW`` footer rather than unmeasured telemetry), the active RamShared
+CUDA/PTX LZ4 worker alongside a 6-second stabilized list of Windows host WDDM
+PIDs, and physical/logical VRAM slab occupancy. On hosts without a discrete GPU
+VRAM cache (integrated-GPU/UMA machines, CPU-only VMs, or origin-only
+deployments), the bottom panel switches automatically to a bilingual
+**ZRAM & CASCADE ENGINE** view showing compression ratio, net RAM saved,
+``zsmalloc`` overhead, ``same_pages``/``huge_pages`` counts, live kernel ZRAM
+CPU utilization (host %, 1-core %, sparkline, read/write MiB/s, and per-op
+``µs/op`` latency from ``/sys/block/zram*/stat``), spill-pump status, and Tier
+1/2/3 summaries. Pressing ``[l]`` toggles English / Português (Brasil); ``[p]``
 opens the pressure view and ``[d]`` opens details.
 
 Export a bounded (<= 16 MiB, redacted) diagnostic bundle or summarize an event log::
@@ -163,10 +170,14 @@ Key stress options:
   compressibility (``realistic`` mixes 60% compressible, 25% medium-entropy,
   and 15% incompressible pages to trigger both ZRAM compression and ``huge``
   page writeback).
+* ``--memory-max-mb <64-65536>`` — writes ``memory.high`` (75%, floored at
+  ``32 MiB``) and ``memory.max`` (100%) inside the isolated
+  ``ramshared-stress-<pid>`` leaf cgroup so three-tier saturation runs keep
+  host RAM bounded without an external ``systemd-run`` wrapper.
 
-To saturate all three swap tiers on a memory-capped WSL2 guest without starving
-the guest kernel or ``ramshared-control.slice``, launch ``ramshared stress``
-inside a memory-bounded cgroup (for example ``systemd-run --scope -p MemoryHigh=128M -p MemoryMax=256M -p MemorySwapMax=infinity``).
+Post-wave SHA-256 readback streams verify-and-drop chunk by chunk so readback
+RSS stays bounded to a single chunk instead of faulting an entire multi-GiB
+wave back into RAM simultaneously.
 
 Control-Plane Memory Reserve Policy
 ===================================

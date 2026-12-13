@@ -11,6 +11,22 @@ File: CHANGELOG.md
 All notable changes to RamShared are documented in this file.
 The project adheres to Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.9] - 2026-12-13
+
+### Added
+
+- Rich bilingual `ZRAM & CASCADE ENGINE` panel in `ramshared top` whenever no GPU VRAM cache surface or history is active (such as integrated-GPU/UMA hosts, CPU-only VMs, or origin-only deployments), replacing the empty `not measured` VRAM cache grid with live ZRAM compression bars, allocator (`zsmalloc`) overhead, `same_pages`/`huge_pages` anatomy, spill-pump posture, Tier 1/2/3 summaries, and RamShared safety guards (#51).
+- Live kernel ZRAM CPU utilization telemetry (`ZramCpuObservation` from unprivileged `/sys/block/zram*/stat` counters, emitted in `ramshared monitor --jsonl` and rendered in `ramshared top` with host %, 1-core %, sparkline, read/write MiB/s, and per-op `µs/op` compression/decompression latency) (#51).
+- Native `--memory-max-mb <64-65536>` stress flag in `ramshared stress`, writing `memory.high` (75%, floored at 32 MiB) and `memory.max` (100%) directly inside the isolated `ramshared-stress-<pid>` leaf cgroup so three-tier saturation runs need no external `systemd-run` wrapper (#51).
+- `vm.page-cluster = 0` in `packaging/systemd/99-ramshared-performance.conf` together with `ramshared check` / `doctor` detection, warnings, recommendations, JSON/TTY reporting, and a live `zram compression` efficiency line in `ramshared status` TTY (#51).
+
+### Fixed
+
+- Tightened `HEARTBEAT_FRESHNESS_URGENT` from `3 s` to `1.5 s` in `ramshared-block`, flushed due telemetry ticks in `ramshared-wsl2d::nbd_runtime::drive_nbd_loop` before every worker-pool job submission, and added throughput-capped adaptive spill micro-batching (`EffectiveSchedule::for_utilization_and_rate`, bounding cycles to `last_effective_mib_per_s * 2 s`) to keep GPU telemetry fresh under simultaneous Tier 2/Tier 3 VHDX contention (#51).
+- Switched post-wave SHA-256 verification in `ramshared stress` to streaming verify-and-drop (`verify_and_drop_chunks_sha256`), bounding readback RSS to a single chunk instead of faulting an entire multi-GiB wave back into RAM at once (#51).
+- Cross-checked installed Vulkan ICD manifests against live DRM PCI vendor IDs (`/sys/class/drm/card*/device/vendor`) and WSL2 `/dev/dxg`, eliminating false-positive hardware Vulkan admission and contradictory `GPU: unavailable (ready)` TTY lines on GPU-less and integrated-GPU-only hosts (#51).
+- Fixed `ramshared top` `NOW` footer `zram_ratio_line()` parity so fully spilled zero-resident ZRAM displays `zram 0 B` instead of `not measured` (#51).
+
 ## [1.0.8] - 2026-12-07
 
 ### Added
