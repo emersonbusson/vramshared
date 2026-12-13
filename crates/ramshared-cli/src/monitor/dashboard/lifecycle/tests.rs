@@ -55,6 +55,7 @@ fn clean_off_observation() -> Observation {
         },
         gpu: None,
         tier_devices: TierDeviceNames::default(),
+        zram_cpu: None,
         operation_progress: None,
         top_processes: Vec::new(),
         errors: Vec::new(),

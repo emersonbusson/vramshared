@@ -482,3 +482,60 @@ fn io_uring_runtime_detail_names_value_or_unknown() {
         "kernel.io_uring_disabled=2"
     );
 }
+
+#[test]
+fn classify_vulkan_ics_with_drm_rejects_unbacked_stock_mesa_icds() {
+    let stock_ubuntu_mesa = vec![
+        "{\"ICD\":{\"library_path\":\"libvulkan_intel.so\"}}".to_string(),
+        "{\"ICD\":{\"library_path\":\"libvulkan_radeon.so\"}}".to_string(),
+        "{\"ICD\":{\"library_path\":\"libvulkan_lvp.so\"}}".to_string(),
+    ];
+
+    // Refusal (WSL2 iGPU-only / GPU-less host with only vgem): stock Mesa ICDs
+    // without a backing PCI vendor must NOT claim hardware Vulkan VRAM.
+    assert_eq!(
+        classify_vulkan_ics_with_drm(&stock_ubuntu_mesa, Some(&[]), true),
+        Observation::Measured(GpuProviderKind::SoftwareAdapter)
+    );
+
+    // Legitimate (native Linux with real AMD PCI GPU 0x1002): hardware Vulkan admitted.
+    assert_eq!(
+        classify_vulkan_ics_with_drm(&stock_ubuntu_mesa, Some(&[0x1002]), false),
+        Observation::Measured(GpuProviderKind::Vulkan)
+    );
+
+    // Legitimate (WSL2 with Mesa Dozen ICD + /dev/dxg): hardware Vulkan admitted,
+    // while Dozen without /dev/dxg falls back to software adapter.
+    let with_dozen = vec![
+        "{\"ICD\":{\"library_path\":\"libvulkan_dzn.so\"}}".to_string(),
+        "{\"ICD\":{\"library_path\":\"libvulkan_lvp.so\"}}".to_string(),
+    ];
+    assert_eq!(
+        classify_vulkan_ics_with_drm(&with_dozen, Some(&[]), true),
+        Observation::Measured(GpuProviderKind::Vulkan)
+    );
+    assert_eq!(
+        classify_vulkan_ics_with_drm(&with_dozen, Some(&[]), false),
+        Observation::Measured(GpuProviderKind::SoftwareAdapter)
+    );
+}
+
+#[test]
+fn probe_drm_pci_vendors_in_parses_pci_and_ignores_vgem() {
+    let dir = std::env::temp_dir().join(format!("ramshared-drm-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // vgem card0 has no device/vendor file (WSL2/headless default).
+    std::fs::create_dir_all(dir.join("card0/device")).unwrap();
+    assert_eq!(probe_drm_pci_vendors_in(&dir), Some(Vec::new()));
+
+    // Real PCI AMD GPU card1 exposes 0x1002; connector entries (card1-DP-1) are ignored.
+    std::fs::create_dir_all(dir.join("card1/device")).unwrap();
+    std::fs::write(dir.join("card1/device/vendor"), "0x1002\n").unwrap();
+    std::fs::create_dir_all(dir.join("card1-DP-1/device")).unwrap();
+    std::fs::write(dir.join("card1-DP-1/device/vendor"), "0x10de\n").unwrap();
+    assert_eq!(probe_drm_pci_vendors_in(&dir), Some(vec![0x1002]));
+
+    // Refusal: unreadable/absent DRM root returns None.
+    assert_eq!(probe_drm_pci_vendors_in(&dir.join("missing")), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

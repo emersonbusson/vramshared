@@ -216,6 +216,15 @@ pub(super) fn cache_snapshot(observation: &Observation) -> CacheSnapshot {
     }
 }
 
+pub(super) fn has_vram_cache_surface(cache: &CacheSnapshot, history: &DashHistory) -> bool {
+    cache.active()
+        || cache.codec.is_some()
+        || cache.target_bytes.is_some()
+        || cache.held_bytes.is_some()
+        || !history.cache_hit_rate.is_empty()
+        || !history.cache_origin_reads.is_empty()
+}
+
 pub(super) fn draw_cache(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -225,6 +234,17 @@ pub(super) fn draw_cache(
 ) {
     let text = text(language);
     let cache = cache_snapshot(observation);
+    if !has_vram_cache_surface(&cache, history) {
+        super::zram_engine_panel::draw_zram_engine_panel(
+            frame,
+            area,
+            observation,
+            &cache,
+            history,
+            language,
+        );
+        return;
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .title(text.cache_origin);

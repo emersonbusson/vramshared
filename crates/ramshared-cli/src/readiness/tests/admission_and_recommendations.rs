@@ -294,3 +294,146 @@ fn backend_env_permutations_cover_all_branches() {
     let _ = open;
     let _ = gpu_unknown();
 }
+
+#[test]
+fn page_cluster_nonzero_warns_and_recommends_sysctl_profile() {
+    let mut non_optimal = obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::NativeLinux),
+            "6.18.0-generic",
+        ),
+        gpu_vulkan_hardware(),
+        backends_ready(),
+        Observation::Measured(Vec::new()),
+    );
+    non_optimal.sysctl.page_cluster = Some(3);
+    let warned = report_from_observations(non_optimal);
+    assert!(
+        warned
+            .warnings
+            .iter()
+            .any(|w| w.contains("vm.page-cluster")),
+        "expected page-cluster warning: {:?}",
+        warned.warnings
+    );
+    let recs = recommendations_for(&warned);
+    assert!(
+        recs.iter().any(|r| r.contains("vm.page-cluster=0")),
+        "expected sysctl recommendation: {recs:?}"
+    );
+    let json_out = render_json(&warned);
+    assert!(json_out.contains("\"page_cluster\":3"));
+
+    // Legitimate: page_cluster = 0 emits zero page-cluster warning.
+    let optimal = report_from_observations(obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::NativeLinux),
+            "6.18.0-generic",
+        ),
+        gpu_vulkan_hardware(),
+        backends_ready(),
+        Observation::Measured(Vec::new()),
+    ));
+    assert!(
+        !optimal
+            .warnings
+            .iter()
+            .any(|w| w.contains("vm.page-cluster")),
+        "page-cluster=0 must not warn: {:?}",
+        optimal.warnings
+    );
+}
+
+#[test]
+fn readiness_evaluates_sysctl_kernel_and_transport_branches() {
+    // 1. Native Linux + CUDA selects ublk when nbd is unavailable; low min_free_kbytes warns.
+    let mut linux_cuda = obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::NativeLinux),
+            "6.18.0-generic",
+        ),
+        gpu_cuda(),
+        BackendProbe {
+            nbd_status: Status::Fail,
+            nbd_detail: "nbd absent".to_string(),
+            ublk_status: Status::Ok,
+            ublk_detail: "ready".to_string(),
+        },
+        Observation::Measured(Vec::new()),
+    );
+    linux_cuda.sysctl.min_free_kbytes = Some(65_536);
+    linux_cuda.kernel.swap = Some(KernelConfig::Disabled);
+    linux_cuda.kernel.io_uring = Some(KernelConfig::Disabled);
+    let r1 = report_from_observations(linux_cuda);
+    assert_eq!(r1.surface.transport, TransportKind::Ublk);
+    assert!(
+        !r1.blockers.iter().any(|b| b.contains("WSL GPU stack")),
+        "Native Linux CUDA does not require WSL GPU stack"
+    );
+    assert!(
+        r1.blockers
+            .iter()
+            .any(|b| b.contains("CONFIG_SWAP is disabled"))
+    );
+    assert!(
+        r1.warnings
+            .iter()
+            .any(|w| w.contains("CONFIG_IO_URING is disabled"))
+    );
+    assert!(
+        r1.warnings
+            .iter()
+            .any(|w| w.contains("vm.min_free_kbytes is low"))
+    );
+
+    // 2. WSL1 + Unavailable transport + unknown kernel configs + failed CUDA.
+    let mut bad_gpu = gpu_cuda();
+    bad_gpu.status = Status::Fail;
+    bad_gpu.detail = "driver missing".to_string();
+    let mut wsl1_unavail = obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::Wsl1),
+            "4.4.0-19041-Microsoft",
+        ),
+        bad_gpu,
+        BackendProbe {
+            nbd_status: Status::Fail,
+            nbd_detail: "no nbd".to_string(),
+            ublk_status: Status::Fail,
+            ublk_detail: "no ublk".to_string(),
+        },
+        Observation::Unknown,
+    );
+    wsl1_unavail.kernel.swap = None;
+    wsl1_unavail.kernel.io_uring = None;
+    let r2 = report_from_observations(wsl1_unavail);
+    assert_eq!(r2.surface.transport, TransportKind::Unavailable);
+    assert!(r2.blockers.iter().any(|b| b.contains("WSL1")));
+    assert!(r2.blockers.iter().any(|b| b.contains("no block backend")));
+    assert!(r2.blockers.iter().any(|b| b.contains("CUDA unavailable")));
+    assert!(r2.blockers.iter().any(|b| b.contains("/proc/swaps")));
+    assert!(
+        r2.warnings
+            .iter()
+            .any(|w| w.contains("could not confirm CONFIG_SWAP"))
+    );
+    assert!(
+        r2.warnings
+            .iter()
+            .any(|w| w.contains("could not confirm CONFIG_IO_URING"))
+    );
+
+    // 3. Unknown platform emits classification blocker.
+    let r3 = report_from_observations(obs(
+        platform_probe(Observation::Unknown, "unknown-release"),
+        gpu_unknown(),
+        backends_ready(),
+        Observation::Measured(Vec::new()),
+    ));
+    assert!(r3.blockers.iter().any(|b| b.contains("could not classify")));
+    assert!(r3.blockers.iter().any(|b| b.contains("no GPU provider")));
+
+    // 4. Read-only live probe pass returns a well-formed report without mutating host state.
+    let live = run_check();
+    assert!(!live.platform.release.is_empty());
+}

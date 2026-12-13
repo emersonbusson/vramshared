@@ -255,6 +255,7 @@ fn active_cache_observation() -> Observation {
         },
         gpu: None,
         tier_devices: TierDeviceNames::default(),
+        zram_cpu: None,
         operation_progress: None,
         top_processes: Vec::new(),
         errors: Vec::new(),
@@ -1243,5 +1244,203 @@ fn main_dashboard_renders_live_idle_stale_and_unmeasured_gpu_busy() {
     assert_eq!(
         gpu_busy_line(&observation, Language::PtBr, 58),
         format!(" {}", text(Language::PtBr).gpu_busy)
+    );
+}
+
+#[test]
+fn zram_ratio_line_separates_zero_resident_from_unmeasured() {
+    let mut observation = active_cache_observation();
+
+    // Legitimate: spilled zero-resident ZRAM (all data written back to origin)
+    // renders `zram 0 B` instead of `not measured` / `não medido`.
+    observation.status.insert(
+        "zram_compression".to_string(),
+        json!({
+            "orig_data_bytes": 4_096_000u64,
+            "backed_data_bytes": 4_096_000u64,
+            "compr_data_bytes": 0u64,
+            "same_pages": 0u64
+        }),
+    );
+    assert_eq!(zram_ratio_line(&observation, Language::En), "zram 0 B");
+    assert_eq!(zram_ratio_line(&observation, Language::PtBr), "zram 0 B");
+
+    // Legitimate: resident compressed payload computes exact ratio excluding backed bytes.
+    observation.status.insert(
+        "zram_compression".to_string(),
+        json!({
+            "orig_data_bytes": 4_000_000u64,
+            "backed_data_bytes": 1_000_000u64,
+            "compr_data_bytes": 1_000_000u64,
+            "same_pages": 0u64
+        }),
+    );
+    assert_eq!(zram_ratio_line(&observation, Language::En), "zram 3.00:1");
+
+    // Refusal: absent or malformed zram_compression remains `not measured` / `não medido`.
+    observation.status.remove("zram_compression");
+    assert_eq!(
+        zram_ratio_line(&observation, Language::En),
+        text(Language::En).not_measured
+    );
+    assert_eq!(
+        zram_ratio_line(&observation, Language::PtBr),
+        text(Language::PtBr).not_measured
+    );
+}
+
+#[test]
+fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
+    let mut observation = active_cache_observation();
+    observation
+        .status
+        .insert("cache_state".into(), json!("OFF"));
+    observation.status.remove("gpu_cache");
+    observation.status.remove("vram_cached_kib");
+    observation.status.remove("cache_hits");
+    observation.status.remove("cache_fallback_reads");
+    observation.status.remove("origin_cache_io");
+    observation.status.insert(
+        "capacity".into(),
+        json!({
+            "guaranteed_kib": null,
+            "cache_target_kib": null,
+            "logical_capacity_kib": null,
+            "vram_cached_kib": null,
+            "gpu_headroom_kib": null,
+            "ssd_origin_written_kib": null,
+            "fallback_swap_used_kib": 1_677_721u64
+        }),
+    );
+    observation.status.insert(
+        "zram_compression".into(),
+        json!({
+            "orig_data_bytes": 9_859_207_168u64,
+            "backed_data_bytes": 0u64,
+            "compr_data_bytes": 2_876_058_604u64,
+            "mem_used_bytes": 2_950_598_656u64,
+            "huge_pages": 50_911u64,
+            "same_pages": 25_835u64,
+            "compressor": "zstd"
+        }),
+    );
+    let mut history = DashHistory::default();
+    let sample_t0 = crate::monitor::observations::parse_zram_cpu_stat(
+        "zram0",
+        "10000 0 80000 100 20000 0 160000 200 0 280 300 0 0 0 0 0 0",
+        12,
+    )
+    .expect("valid sysfs stat");
+    assert!(crate::monitor::observations::parse_zram_cpu_stat("zram0", "bad line", 12).is_none());
+    assert!(
+        crate::monitor::observations::parse_zram_cpu_stat("zram0", "1 2 3 4 5 6 7 8 9 10 11", 0)
+            .is_none()
+    );
+    let mut obs_t0 = observation.clone();
+    obs_t0.epoch_ms = 10_000;
+    obs_t0.zram_cpu = Some(sample_t0);
+    history.push_observation(&obs_t0);
+
+    // Second frame +1,000 ms later: +120 ms read CPU + 240 ms write CPU = 360 ms / 1,000 ms
+    // = 36.0% of 1 core = 3.0% of a 12-CPU host!
+    let sample_t1 = crate::monitor::observations::parse_zram_cpu_stat(
+        "zram0",
+        "20000 0 160000 220 30000 0 240000 440 0 600 660 0 0 0 0 0 0",
+        12,
+    )
+    .expect("valid sysfs stat t1");
+    observation.epoch_ms = 11_000;
+    observation.zram_cpu = Some(sample_t1.clone());
+    history.push_observation(&observation);
+    let rate = history
+        .last_zram_cpu_rate
+        .expect("computed live ZRAM CPU rate");
+    assert!((rate.host_cpu_pct - 3.0).abs() < 0.01, "{rate:?}");
+    assert!((rate.core_cpu_pct - 36.0).abs() < 0.01, "{rate:?}");
+    // Refusal: counter reset / non-advancing timestamp never fabricates CPU%.
+    assert!(
+        crate::monitor::render::compute_zram_cpu_rate(11_000, &sample_t1, 11_000, &sample_t1)
+            .is_none()
+    );
+
+    let render_for = |lang: Language| {
+        let mut terminal = Terminal::new(TestBackend::new(130, 38)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &observation,
+                    &history,
+                    &metadata(),
+                    lang,
+                    Screen::Main,
+                )
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(130)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Legitimate (EN & PT-BR): replaces empty `ORIGIN CACHE (VRAM)` `not measured`
+    // grid with detailed live ZRAM savings, ZRAM CPU%, anatomy, tiers, and RamShared guards.
+    let en = render_for(Language::En);
+    assert!(
+        en.contains("ZRAM & CASCADE ENGINE (NO GPU VRAM CACHE)"),
+        "{en}"
+    );
+    assert!(en.contains("3.43:1"), "{en}");
+    assert!(en.contains("zstd"), "{en}");
+    assert!(en.contains("ZRAM CPU"), "{en}");
+    assert!(en.contains("3.0%"), "{en}");
+    assert!(en.contains("36.0% 1c"), "{en}");
+    assert!(en.contains("50911"), "{en}");
+    assert!(en.contains("swapoff-first"), "{en}");
+    assert!(!en.contains("ORIGIN CACHE (VRAM)"), "{en}");
+
+    let pt = render_for(Language::PtBr);
+    assert!(
+        pt.contains("ZRAM E MOTOR DA CASCATA (SEM CACHE VRAM)"),
+        "{pt}"
+    );
+    assert!(pt.contains("3,43:1"), "{pt}");
+    assert!(pt.contains("3,0%"), "{pt}");
+    assert!(pt.contains("economizados"), "{pt}");
+    assert!(pt.contains("CAMADAS CASCATA"), "{pt}");
+
+    // Refusal: when GPU VRAM cache IS active, ORIGIN CACHE (VRAM) stays intact.
+    let active_obs = active_cache_observation();
+    let mut terminal = Terminal::new(TestBackend::new(130, 38)).expect("terminal");
+    terminal
+        .draw(|frame| {
+            draw(
+                frame,
+                &active_obs,
+                &history,
+                &metadata(),
+                Language::En,
+                Screen::Main,
+            )
+        })
+        .expect("draw");
+    let active_rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(130)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        active_rendered.contains("ORIGIN CACHE (VRAM)"),
+        "{active_rendered}"
+    );
+    assert!(
+        !active_rendered.contains("ZRAM & CASCADE ENGINE"),
+        "{active_rendered}"
     );
 }

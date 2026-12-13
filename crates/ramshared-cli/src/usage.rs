@@ -243,6 +243,7 @@ const SURFACES: &[Surface] = &[
             "--drain-sec",
             "--entropy-profile",
             "--min-ram-mb",
+            "--memory-max-mb",
             "--threads",
             "--battery",
             "--cascade",
@@ -479,7 +480,7 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
-        "                         [--min-ram-mb N] [--threads N] \\",
+        "                         [--min-ram-mb N] [--memory-max-mb N] [--threads N] \\",
     );
     line(
         stderr,

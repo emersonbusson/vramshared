@@ -573,6 +573,8 @@ pub struct TierDeviceNames {
     pub disk: Vec<String>,
 }
 
+pub use super::observations::ZramCpuObservation;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Observation {
     #[serde(flatten)]
@@ -604,6 +606,8 @@ pub struct Observation {
     /// and carries no device names, while this is the monitor's own `/proc/swaps`
     /// read. Both describe the same host at the same instant.
     pub tier_devices: TierDeviceNames,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zram_cpu: Option<ZramCpuObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_progress: Option<crate::operation_progress::OperationProgressV1>,
     pub top_processes: Vec<ProcessObservation>,
