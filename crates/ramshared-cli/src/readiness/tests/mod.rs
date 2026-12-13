@@ -111,6 +111,7 @@ pub(super) fn sysctl_ok() -> SysctlTuning {
         watermark_boost_factor: Some(0),
         watermark_scale_factor: Some(125),
         page_lock_unfairness: Some(1),
+        page_cluster: Some(0),
     }
 }
 

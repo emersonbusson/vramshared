@@ -6,7 +6,7 @@
 # File: packaging/arch/PKGBUILD
 # Maintainer: Emerson Busson
 pkgname=ramshared
-pkgver=1.0.8
+pkgver=1.0.9
 pkgrel=1
 pkgdesc="Hardware-accelerated VRAM memory tiering & low-level kernel block drivers"
 # Only advertise architectures the release has qualified, so users never

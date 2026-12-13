@@ -337,6 +337,9 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
     control_plane.unmanaged_memory_kib = unmanaged_kib;
     control_plane.unmanaged_processes = unmanaged_count;
 
+    let zram_cpu =
+        observations::collect_zram_cpu_observation(Path::new("/sys/block"), &tier_devices.zram);
+
     Ok(Observation {
         status: status_map.into_iter().collect(),
         epoch_ms: unix_epoch_ms(),
@@ -353,6 +356,7 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
         control_plane,
         gpu,
         tier_devices,
+        zram_cpu,
         operation_progress: crate::operation_progress::read_live_operation_progress(),
         top_processes,
         errors,

@@ -107,6 +107,16 @@ To build a WSL2 kernel with these symbols enabled, use::
 
     ./scripts/kernel/build-wsl-kernel.sh
 
+Recommended Kernel Sysctl Profile
+---------------------------------
+
+``packaging/systemd/99-ramshared-performance.conf`` sets
+``vm.min_free_kbytes = 524288``, ``vm.swappiness = 100``,
+``vm.vfs_cache_pressure = 50``, and ``vm.page-cluster = 0`` (eliminating
+multi-page HDD swap-in readahead decompression overhead on ZRAM primary swap).
+``ramshared check`` and ``ramshared doctor`` inspect ``/proc/sys/vm/page-cluster``
+and warn whenever it exceeds ``0``.
+
 Systemd Boot Integration
 ========================
 

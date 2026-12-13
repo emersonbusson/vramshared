@@ -32,9 +32,10 @@ use crate::cascade::{SwapEntry, SwapTierRole, swap_tier_role};
 mod block_io;
 #[cfg_attr(not(test), allow(dead_code))]
 mod telemetry_docs;
-pub(super) use block_io::collect_per_tier_io;
+pub use block_io::ZramCpuObservation;
+pub(super) use block_io::{collect_per_tier_io, collect_zram_cpu_observation};
 #[cfg(test)]
-pub(super) use block_io::{parse_per_tier_diskstats, parse_swap_diskstats};
+pub(super) use block_io::{parse_per_tier_diskstats, parse_swap_diskstats, parse_zram_cpu_stat};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(super) use telemetry_docs::{
     BENCHMARK_STATUS_AWAITING, BENCHMARK_STATUS_PATH_NOT_FOUND, cache_telemetry_record,

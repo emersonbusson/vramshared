@@ -89,6 +89,7 @@ fn clamp_history(history: &mut DashHistory, limit: usize) {
         &mut history.ram,
         &mut history.gpu,
         &mut history.zram_saved,
+        &mut history.zram_cpu_pct,
         &mut history.cache_saved,
         &mut history.cache_held,
         &mut history.cache_hit_rate,

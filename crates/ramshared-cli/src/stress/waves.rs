@@ -221,9 +221,40 @@ pub(super) fn chunk_sha256(chunk: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Read back and verify every allocated chunk's SHA-256 digest while dropping
+/// each chunk immediately after hashing so readback RSS stays bounded to one
+/// chunk instead of faulting an entire multi-GiB wave back into RAM at once.
+///
+/// Returns `(chunks_verified, bytes_verified, mismatches)`.
+pub(super) fn verify_and_drop_chunks_sha256(
+    chunks: &mut Vec<Vec<u8>>,
+    expected_digests: &[[u8; 32]],
+) -> (u64, u64, u64) {
+    let chunk_count = chunks.len();
+    let expected_count = expected_digests.len();
+    let count = chunk_count.min(expected_count);
+    let mut bytes_verified = 0u64;
+    let mut mismatches = 0u64;
+    for (idx, chunk) in chunks.drain(..).enumerate() {
+        if idx < count {
+            let actual = chunk_sha256(&chunk);
+            bytes_verified = bytes_verified.saturating_add(chunk.len() as u64);
+            if actual != expected_digests[idx] {
+                mismatches = mismatches.saturating_add(1);
+            }
+        }
+        drop(chunk);
+    }
+    if chunk_count != expected_count {
+        mismatches = mismatches.saturating_add(chunk_count.abs_diff(expected_count) as u64);
+    }
+    (count as u64, bytes_verified, mismatches)
+}
+
 /// Read back every allocated chunk end-to-end and verify its SHA-256 digest.
 ///
 /// Returns `(chunks_verified, bytes_verified, mismatches)`.
+#[cfg(test)]
 pub(super) fn verify_all_chunks_sha256(
     chunks: &[Vec<u8>],
     expected_digests: &[[u8; 32]],
@@ -365,8 +396,9 @@ pub(super) fn finalize_wave_and_drain<E: StressEnvironment>(
     wave_allocated_mb: u64,
     drain_sec: u64,
 ) -> (WaveSummary, Duration) {
-    let (chunks_verified, bytes_verified, mismatches) = if let Ok(guard) = ctx.chunks.lock() {
-        verify_all_chunks_sha256(&guard, &state.chunk_digests)
+    let t_drop = Instant::now();
+    let (chunks_verified, bytes_verified, mismatches) = if let Ok(mut guard) = ctx.chunks.lock() {
+        verify_and_drop_chunks_sha256(&mut guard, &state.chunk_digests)
     } else {
         (0, 0, 0)
     };
@@ -381,10 +413,6 @@ pub(super) fn finalize_wave_and_drain<E: StressEnvironment>(
         state.fatal_halt = true;
     }
 
-    let t_drop = Instant::now();
-    if let Ok(mut guard) = ctx.chunks.lock() {
-        guard.clear();
-    }
     state.chunk_digests.clear();
     let drop_duration = t_drop.elapsed();
 
@@ -462,6 +490,39 @@ mod tests {
     }
 
     #[test]
+    fn verify_and_drop_chunks_sha256_streams_drops_and_detects_corruption() {
+        let mut c0 = vec![0x11u8; 4 * STRESS_PAGE_BYTES];
+        let c1 = vec![0x22u8; 4 * STRESS_PAGE_BYTES];
+        let d0 = chunk_sha256(&c0);
+        let d1 = chunk_sha256(&c1);
+
+        // Legitimate: verifies both chunks and drains the Vec to empty.
+        let mut live = vec![c0.clone(), c1.clone()];
+        let (verified, bytes, mismatches) = verify_and_drop_chunks_sha256(&mut live, &[d0, d1]);
+        assert_eq!(verified, 2);
+        assert_eq!(bytes, (8 * STRESS_PAGE_BYTES) as u64);
+        assert_eq!(mismatches, 0);
+        assert!(live.is_empty(), "streaming verifier must drop every chunk");
+
+        // Refusal 1: single-bit flip increments mismatches while still draining.
+        c0[STRESS_PAGE_BYTES + 7] ^= 0x80;
+        let mut corrupted = vec![c0.clone(), c1.clone()];
+        let (verified_bad, _, mismatches_bad) =
+            verify_and_drop_chunks_sha256(&mut corrupted, &[d0, d1]);
+        assert_eq!(verified_bad, 2);
+        assert_eq!(mismatches_bad, 1);
+        assert!(corrupted.is_empty());
+
+        // Refusal 2: chunk/digest count divergence increments mismatches and drains.
+        let mut extra = vec![c1];
+        let (verified_div, _, mismatches_div) =
+            verify_and_drop_chunks_sha256(&mut extra, &[d1, d0]);
+        assert_eq!(verified_div, 1);
+        assert_eq!(mismatches_div, 1);
+        assert!(extra.is_empty());
+    }
+
+    #[test]
     fn wave_duration_and_writeback_tier2_target_behave_deterministically() {
         let mut opts = StressOptions {
             duration_sec: Some(210),
@@ -522,5 +583,123 @@ mod tests {
             super::super::parse_stress_args(&["--entropy-profile".into(), "invalid".into()])
                 .is_err()
         );
+    }
+
+    struct DrainMockEnv {
+        stop_after_first_probe: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StressEnvironment for DrainMockEnv {
+        fn read_mem_info(&self) -> Option<super::super::MemInfoKib> {
+            Some(super::super::MemInfoKib {
+                total_kib: 8 * 1024 * 1024,
+                avail_kib: 4 * 1024 * 1024,
+            })
+        }
+
+        fn read_swap_tiers(&self) -> Option<super::super::SwapTiersKib> {
+            Some(super::super::SwapTiersKib {
+                zram_kib: 512 * 1024,
+                vram_kib: 0,
+                ssd_kib: 256 * 1024,
+            })
+        }
+
+        fn read_swap_tier_capacities(
+            &self,
+        ) -> Option<(TierCapacityStats, TierCapacityStats, TierCapacityStats)> {
+            Some((
+                TierCapacityStats {
+                    total_kib: 1024 * 1024,
+                    used_kib: 512 * 1024,
+                },
+                TierCapacityStats::default(),
+                TierCapacityStats {
+                    total_kib: 1024 * 1024,
+                    used_kib: 256 * 1024,
+                },
+            ))
+        }
+
+        fn read_psi_full(&self) -> Option<f64> {
+            Some(0.25)
+        }
+
+        fn probe_allocation_latency_ms(&self) -> f64 {
+            self.stop_after_first_probe.store(true, Ordering::Relaxed);
+            0.4
+        }
+
+        fn read_tier_disk_total_bytes(&self) -> (u64, u64, u64) {
+            (4096, 0, 4096)
+        }
+
+        fn read_zram_compression(&self) -> Option<crate::zram_compression::ZramCompression> {
+            None
+        }
+    }
+
+    #[test]
+    fn finalize_wave_and_drain_verifies_streams_and_samples_downslope() {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::AtomicU64};
+
+        let opts = StressOptions {
+            json: true,
+            ..StressOptions::default()
+        };
+        let term = Arc::new(AtomicBool::new(false));
+        let hb = Arc::new(AtomicU64::new(0));
+        let mut chunk = vec![0u8; 2 * STRESS_PAGE_BYTES];
+        fill_page_for_profile(
+            &mut chunk[..STRESS_PAGE_BYTES],
+            EntropyProfile::Mixed,
+            1,
+            0,
+            0,
+        );
+        let digest = chunk_sha256(&chunk);
+        let chunks = Arc::new(Mutex::new(vec![chunk]));
+
+        let ctx = RunExecutionContext {
+            opts: &opts,
+            qualification_opts: &opts,
+            cascade_mode: false,
+            writeback_posture: false,
+            required_psi: false,
+            ram_total_kib: 8 * 1024 * 1024,
+            ram_total_mb: Some(8192),
+            initial_ssd_used_kib: Some(0),
+            term_signal: &term,
+            last_heartbeat: &hb,
+            chunks: &chunks,
+            run_start: Instant::now(),
+            wave_index: 1,
+            wave_duration_sec: Some(5),
+        };
+        let env = DrainMockEnv {
+            stop_after_first_probe: Arc::clone(&term),
+        };
+        let mut state = StressRunState::new((0, 0, 0));
+        state.chunk_digests.push(digest);
+
+        // Legitimate: verifies SHA-256 while draining chunk Vec and records downslope sample.
+        let (summary, _) =
+            finalize_wave_and_drain(&ctx, &env, &mut state, 1, Instant::now(), 16, 1);
+        assert_eq!(summary.sha256_chunks_verified, 1);
+        assert_eq!(summary.sha256_mismatches, 0);
+        assert_eq!(summary.post_drain_swap_mb, Some(768));
+        assert_eq!(summary.post_drain_free_ram_mb, Some(4096));
+        assert!(state.readings_count >= 1);
+        assert!(!state.safety_halt);
+        assert!(chunks.lock().unwrap().is_empty());
+
+        // Refusal: corrupted digest triggers fatal safety_halt even with drain_sec=0.
+        chunks.lock().unwrap().push(vec![0xAAu8; STRESS_PAGE_BYTES]);
+        state.chunk_digests.push([0u8; 32]);
+        let (bad_summary, _) =
+            finalize_wave_and_drain(&ctx, &env, &mut state, 2, Instant::now(), 16, 0);
+        assert_eq!(bad_summary.sha256_mismatches, 1);
+        assert!(state.safety_halt);
+        assert!(state.fatal_halt);
     }
 }

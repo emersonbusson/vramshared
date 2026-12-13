@@ -83,6 +83,7 @@ pub(super) fn observation(ok: bool, with_gpu: bool) -> Observation {
             .expect("fixture GPU budget")
         }),
         tier_devices: TierDeviceNames::default(),
+        zram_cpu: None,
         operation_progress: None,
         top_processes: Vec::new(),
         errors: Vec::new(),

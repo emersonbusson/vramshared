@@ -14,6 +14,7 @@ mod host_memory;
 mod lifecycle;
 mod operation_banner;
 mod views;
+mod zram_engine_panel;
 
 use cache_panel::{cache_snapshot, codec_line, draw_cache};
 use compression::compression_line;
@@ -536,23 +537,39 @@ fn tier_bytes(observation: &Observation, name: &str) -> Option<(u64, u64)> {
 }
 
 fn zram_ratio_line(observation: &Observation, language: Language) -> String {
-    let ratio = observation
-        .value("zram_compression")
-        .and_then(|value| {
-            value
-                .get("orig_data_bytes")
-                .and_then(|value| value.as_u64())
-                .zip(
-                    value
-                        .get("compr_data_bytes")
-                        .and_then(|value| value.as_u64()),
-                )
-        })
-        .and_then(|(orig, stored)| (stored > 0).then(|| orig as f64 / stored as f64));
-    ratio.map_or_else(
-        || text(language).not_measured.to_string(),
-        |ratio| format!("zram {}:1", language.number(format!("{ratio:.2}"))),
-    )
+    const PAGE_BYTES: u64 = 4096;
+    let Some(zram) = observation.value("zram_compression") else {
+        return text(language).not_measured.to_string();
+    };
+    let Some(orig) = zram.get("orig_data_bytes").and_then(|v| v.as_u64()) else {
+        return text(language).not_measured.to_string();
+    };
+    let Some(stored) = zram.get("compr_data_bytes").and_then(|v| v.as_u64()) else {
+        return text(language).not_measured.to_string();
+    };
+    let backed = zram
+        .get("backed_data_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let same_bytes = zram
+        .get("same_pages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .saturating_mul(PAGE_BYTES);
+    let resident_orig = orig.saturating_sub(backed).saturating_sub(same_bytes);
+    if stored > 0 {
+        let numerator = if resident_orig > 0 {
+            resident_orig
+        } else {
+            orig
+        };
+        let ratio = numerator as f64 / stored as f64;
+        format!("zram {}:1", language.number(format!("{ratio:.2}")))
+    } else if resident_orig == 0 {
+        "zram 0 B".to_string()
+    } else {
+        text(language).not_measured.to_string()
+    }
 }
 
 fn fmt_rate(rate: Option<f64>) -> String {

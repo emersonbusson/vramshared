@@ -95,4 +95,4 @@ Examples
     $ ramshared check --json
     $ ramshared config wizard --json
     $ ramshared monitor --jsonl --output /var/log/ramshared/monitor.jsonl
-    $ ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy-profile realistic --json
+    $ ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy-profile realistic --memory-max-mb 768 --json

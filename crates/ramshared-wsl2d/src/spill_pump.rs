@@ -598,7 +598,9 @@ impl PumpRunner {
         if self.stopped {
             return true;
         }
-        let schedule = adaptive::EffectiveSchedule::for_utilization(&self.config, zram_util_pct);
+        let (cfg, rate) = (&self.config, self.health.effective_mib_per_s);
+        let schedule =
+            adaptive::EffectiveSchedule::for_utilization_and_rate(cfg, zram_util_pct, rate);
         self.next_interval = schedule.interval;
         let effective = schedule.apply_to(&self.config);
         let (outcome, sample) = if self.two_phase.is_active() {

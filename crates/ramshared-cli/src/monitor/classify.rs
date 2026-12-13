@@ -132,6 +132,7 @@ mod tests {
             control_plane: ControlPlaneObservation::default(),
             gpu: None,
             tier_devices: TierDeviceNames::default(),
+            zram_cpu: None,
             operation_progress: None,
             top_processes: Vec::new(),
             errors: errors.iter().map(|error| (*error).to_string()).collect(),

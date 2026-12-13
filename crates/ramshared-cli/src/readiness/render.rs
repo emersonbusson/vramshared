@@ -243,6 +243,9 @@ fn print_details<W: Write + ?Sized>(report: &CheckReport, output: &mut W) -> std
     if let Some(vfs) = report.sysctl.vfs_cache_pressure {
         writeln!(output, "  vm.vfs_cache_pressure: {vfs}")?;
     }
+    if let Some(pc) = report.sysctl.page_cluster {
+        writeln!(output, "  vm.page-cluster: {pc}")?;
+    }
     Ok(())
 }
 
@@ -323,11 +326,14 @@ pub(crate) fn recommendations_for(report: &CheckReport) -> Vec<&'static str> {
         );
     }
 
-    if let Some(mfk) = report.sysctl.min_free_kbytes
-        && mfk < 262144
-    {
+    let needs_perf_sysctl = report
+        .sysctl
+        .min_free_kbytes
+        .is_some_and(|mfk| mfk < 262144)
+        || report.sysctl.page_cluster.is_some_and(|pc| pc > 0);
+    if needs_perf_sysctl {
         recommendations.push(
-            "Apply `packaging/systemd/99-ramshared-performance.conf` to set vm.min_free_kbytes=524288 and prevent Hyper-V vCPU Direct Reclaim freezes",
+            "Apply `packaging/systemd/99-ramshared-performance.conf` to set vm.min_free_kbytes=524288 and vm.page-cluster=0 for low-latency ZRAM swap-in and Hyper-V Direct Reclaim protection",
         );
     }
 
@@ -403,13 +409,14 @@ pub(crate) fn render_json(report: &CheckReport) -> String {
     };
 
     let sysctl_json = format!(
-        "{{\"min_free_kbytes\":{},\"swappiness\":{},\"vfs_cache_pressure\":{},\"watermark_boost_factor\":{},\"watermark_scale_factor\":{},\"page_lock_unfairness\":{}}}",
+        "{{\"min_free_kbytes\":{},\"swappiness\":{},\"vfs_cache_pressure\":{},\"watermark_boost_factor\":{},\"watermark_scale_factor\":{},\"page_lock_unfairness\":{},\"page_cluster\":{}}}",
         opt_u64(report.sysctl.min_free_kbytes),
         opt_u64(report.sysctl.swappiness.map(u64::from)),
         opt_u64(report.sysctl.vfs_cache_pressure.map(u64::from)),
         opt_u64(report.sysctl.watermark_boost_factor.map(u64::from)),
         opt_u64(report.sysctl.watermark_scale_factor.map(u64::from)),
         opt_u64(report.sysctl.page_lock_unfairness.map(u64::from)),
+        opt_u64(report.sysctl.page_cluster.map(u64::from)),
     );
 
     format!(

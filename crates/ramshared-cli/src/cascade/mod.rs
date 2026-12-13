@@ -276,7 +276,7 @@ pub use snapshot::{
     build_cascade_snapshot, stress_continuation, stress_readiness, writeback_posture_active,
 };
 
-mod status_view;
+pub(crate) mod status_view;
 pub use status_view::status;
 #[allow(unused_imports)]
 pub(in crate::cascade) use status_view::{

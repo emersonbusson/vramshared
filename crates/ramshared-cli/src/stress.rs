@@ -69,6 +69,8 @@ const TIER3_HEAVY_TOUCH_STRIDE_BYTES: usize = 32 * 1024;
 const NORMAL_TOUCH_STRIDE_BYTES: usize = 16 * 1024;
 const CASCADE_RAMP_LIMIT_PCT: u64 = 1_000;
 const TIER3_QUALIFICATION_RAMP_LIMIT_PCT: u64 = 6_000;
+pub(crate) const MIN_STRESS_MEMORY_MAX_MB: u64 = 64;
+pub(crate) const MAX_STRESS_MEMORY_MAX_MB: u64 = 65_536;
 #[derive(Clone, Debug, PartialEq)]
 pub struct StressOptions {
     pub start_pct: u64,
@@ -78,6 +80,7 @@ pub struct StressOptions {
     pub hold_sec: u64,
     pub duration_sec: Option<u64>,
     pub min_ram_mb: u64,
+    pub memory_max_mb: Option<u64>,
     pub max_psi_full: f64,
     pub max_latency_ms: f64,
     pub tier1_target_pct: u64,
@@ -107,6 +110,7 @@ impl Default for StressOptions {
             hold_sec: 10,
             duration_sec: None,
             min_ram_mb: 600,
+            memory_max_mb: None,
             max_psi_full: 20.0,
             max_latency_ms: 8.0,
             tier1_target_pct: TIER1_AND_TIER2_QUALIFICATION_PCT,
@@ -297,6 +301,24 @@ pub fn parse_stress_args(args: &[String]) -> Result<StressOptions, String> {
                     .ok_or_else(|| "--min-ram-mb requires a value".to_string())?
                     .parse()
                     .map_err(|_| "invalid --min-ram-mb value")?;
+            }
+            "--memory-max-mb" => {
+                i += 1;
+                let mb: u64 = args
+                    .get(i)
+                    .ok_or_else(|| {
+                        format!(
+                            "--memory-max-mb requires a value ({MIN_STRESS_MEMORY_MAX_MB}-{MAX_STRESS_MEMORY_MAX_MB})"
+                        )
+                    })?
+                    .parse()
+                    .map_err(|_| "invalid --memory-max-mb value")?;
+                if !(MIN_STRESS_MEMORY_MAX_MB..=MAX_STRESS_MEMORY_MAX_MB).contains(&mb) {
+                    return Err(format!(
+                        "--memory-max-mb must be within {MIN_STRESS_MEMORY_MAX_MB}-{MAX_STRESS_MEMORY_MAX_MB} MiB"
+                    ));
+                }
+                opts.memory_max_mb = Some(mb);
             }
             "--battery" => {
                 opts.battery = true;

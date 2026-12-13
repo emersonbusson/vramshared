@@ -318,6 +318,13 @@ fn evaluate_sysctl(sysctl: &SysctlTuning, warnings: &mut Vec<String>) {
             "vm.min_free_kbytes is low ({mfk} KiB < 128 MiB); recommended >= 524288 KiB (512 MiB) to prevent Direct Reclaim stalls"
         ));
     }
+    if let Some(pc) = sysctl.page_cluster
+        && pc > 0
+    {
+        warnings.push(format!(
+            "vm.page-cluster is {pc} (> 0); recommended 0 for ZRAM primary swap to avoid multi-page swap-in readahead decompression overhead"
+        ));
+    }
 }
 
 /// A managed-style swap already active is a new-activation blocker regardless

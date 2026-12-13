@@ -9,6 +9,7 @@
 //! Extracted from `cascade/mod.rs` to isolate status inspection and output formatting from snapshot construction.
 
 use super::*;
+use crate::zram_compression::ZramCompression;
 use std::fs;
 
 pub(super) fn capacity_field(key: &str) -> Option<String> {
@@ -197,6 +198,10 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
         None => "managed swap",
     };
     let swap_table = sh("swapon", &["--show"]).ok().filter(|t| !t.is_empty());
+    let zram_compression_line = snap
+        .zram_compression
+        .as_ref()
+        .and_then(format_zram_compression_tty_line);
 
     if crate::tty_format::should_use_tty_format() {
         let rendered = crate::tty_format::format_status_tty(
@@ -222,6 +227,7 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
                     size_kib: snap.zram.size_kib,
                     used_kib: snap.zram.used_kib,
                 },
+                zram_compression_line: zram_compression_line.as_deref(),
                 tier2_writeback_line: tier2_writeback_line.as_deref(),
                 tier2_swap: (!snap.topology.writeback_target_is_tier).then_some(
                     crate::tty_format::TierTtyRow {
@@ -465,6 +471,36 @@ pub(super) fn cache_line(snap: &CascadeSnapshot) -> String {
         "cache: {} (vram_cached_kib={cached} gpu_headroom_kib={headroom}; separate claim from protection)",
         snap.cache_state.as_str()
     )
+}
+
+/// Concise ZRAM compression ratio and net RAM savings line for `ramshared status` TTY.
+pub(crate) fn format_zram_compression_tty_line(zram: &ZramCompression) -> Option<String> {
+    if zram.orig_data_bytes == 0 {
+        return None;
+    }
+    let algo = zram
+        .compressor
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let orig = crate::tty_format::format_bytes_human(zram.orig_data_bytes);
+    let ram = crate::tty_format::format_bytes_human(zram.mem_used_bytes);
+    let saved = zram.orig_data_bytes.saturating_sub(zram.mem_used_bytes);
+    let saved_label = crate::tty_format::format_bytes_human(saved);
+    let huge_suffix = zram
+        .huge_pages
+        .filter(|&pages| pages > 0)
+        .map_or_else(String::new, |pages| format!(", {pages} huge"));
+    if zram.compr_data_bytes > 0 {
+        let ratio = zram.orig_data_bytes as f64 / zram.compr_data_bytes as f64;
+        Some(format!(
+            "{algo} {ratio:.2}:1  ({orig} -> {ram} RAM, +{saved_label} saved{huge_suffix})"
+        ))
+    } else {
+        Some(format!(
+            "{algo} same-filled  ({orig} -> {ram} RAM, +{saved_label} saved{huge_suffix})"
+        ))
+    }
 }
 
 /// One human-readable line for the severity roll-up behind `ok`.
