@@ -8,11 +8,66 @@ Source: https://github.com/emersonbusson/vramshared
 File: README.md
 -->
 
-vRamShared (CLI/daemon: `ramshared` / `ramsharedd`) is a hardware-accelerated
-three-tier memory cascade and experimental Linux kernel block driver stack for
-Linux and WSL2. It places idle GPU VRAM (with GPU-side CUDA/PTX LZ4
-compression) as a volatile, bounded, write-through read cache between
-compressed RAM (`zram`) and an authoritative SSD origin.
+**Running out of RAM in WSL2 or Linux while your GPU sits idle?**
+
+**vRamShared** (`ramshared` / `ramsharedd`) puts idle GPU VRAM to work as a
+crash-safe, compressed read cache inside a three-tier system memory cascade
+(`ZRAM -> GPU VRAM + SSD -> Fallback Swap`). It lets memory-constrained Linux
+and WSL2 machines absorb heavy builds, containers, and large working sets
+without OOM kills — and without risking data loss if a game, LLM, or driver
+reclaims your GPU.
+
+> **Looking for GPU-to-GPU VRAM pooling?** vRamShared is **system RAM / swap
+> tiering** (expanding host or VM memory with idle VRAM), not multi-GPU
+> peer-to-peer VRAM sharing between graphics cards.
+
+## What You Get
+
+- **Up to 2x addressable memory on constrained WSL2/Linux hosts:** On an
+  `11.7 GiB` WSL2 guest with an RTX 2060 (6 GiB VRAM), vRamShared combined
+  `23.7 GiB` of addressable memory (`11.7 GiB` RAM + `4.0 GiB` ZRAM + `8.0 GiB`
+  fallback, backed by a `4.0 GiB` SSD origin and `416.1 MiB` VRAM cache) and
+  absorbed `5,194 MiB` peak swap with `0` OOMs and `0` SHA-256 readback
+  mismatches across `3,584 MiB` verified.
+- **Zero data loss on GPU eviction or contention:** Every dirty page persists
+  to the authoritative SSD origin. GPU VRAM acts strictly as a volatile
+  read-through accelerator — if an external GPU workload starts, WDDM reclaims
+  memory, or no discrete GPU is present, vRamShared yields VRAM immediately and
+  continues serving from `ZRAM + SSD`.
+- **Safe teardown and signed live upgrades:** `ramshared down --plan` verifies
+  free RAM headroom before draining swap, and `ramshared install` performs
+  OpenPGP-verified live upgrades with swapoff-first drain while preserving
+  verified foreign ZRAM predecessors on inactive hosts without disturbing active
+  swap.
+- **Interactive terminal hub & monitor:** Browse commands and monitor all three
+  tiers live with `ramshared menu` and `ramshared top` (English and Português
+  (Brasil), toggled live with `[l]`).
+
+## Check Your Machine First (Read-Only)
+
+Install the CLI and run the read-only pre-flight checks — nothing on your
+system is modified until you explicitly approve a plan:
+
+```bash
+cargo install ramshared-cli
+ramshared check
+ramshared doctor
+ramshared menu
+```
+
+For sealed installation, OpenPGP signature verification, and setup workflows,
+see [Documentation/admin-guide/install-and-wizard.rst](Documentation/admin-guide/install-and-wizard.rst).
+
+## When It Helps — and When It Won't
+
+| Scenario | Fit for vRamShared |
+| --- | --- |
+| **WSL2 or Linux host with 8–16 GiB RAM and idle discrete GPU VRAM** running Rust/C++ builds, Docker, browsers, or heavy dev workloads | **Strong fit** — compresses hot RAM in ZRAM (`~3.48:1`), spills cold/incompressible pages to SSD, and serves hot spill reads from VRAM (`~4.93:1` CUDA/PTX LZ4) |
+| **Integrated GPU (UMA / AMD iGPU)** | **Origin-only (`ZRAM + SSD`) today** — reports adapter topology truthfully with `0 B` VRAM admitted without verified host placement authority, avoiding double-accounting shared system RAM |
+| **Machine with no GPU** wanting structured ZRAM + SSD swap management, safe teardown, and `ramshared top` observability | **Works** — runs cleanly in origin-only mode (`ZRAM -> SSD`) with full fail-closed safety |
+| **Workstation with plenty of free RAM** that never hits swap | **Not needed** — if you are not paging, a swap cascade adds no benefit |
+| **GPU VRAM 100% saturated continuously** (e.g., full-VRAM LLM training/inference) | **Limited VRAM cache benefit** — vRamShared automatically yields VRAM headroom to your GPU workload and falls back to `ZRAM + SSD` |
+| **Pooling VRAM across two GPUs for a single CUDA/LLM model** | **Different problem** — vRamShared expands system memory, not cross-GPU P2P VRAM |
 
 ## Live Demo (`ramshared top` & `ramshared menu`)
 
@@ -35,7 +90,10 @@ and post-stress `ramshared status` + `ramshared down --plan [SAFE]`.
 
 </details>
 
-## Architecture
+## How It Works (Architecture)
+
+*You do not need these internals to use vRamShared, but if you want the systems
+design behind the safety guarantees:*
 
 ```text
 Tier 1 (prio 200)   zram (compressed RAM: lzo-rle/lz4 + optional zstd multi-comp)
