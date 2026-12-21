@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_lifecycle/system.rs
 
 //! Native service effects for installer activation and supporting units.
@@ -14,6 +13,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use super::super::install_apply::map_predecessor_observation_error;
 use super::super::install_drain::systemd::SystemStop;
 use super::super::install_fs::fs_error;
 use super::super::install_units::{UnitHost, resolve_systemctl_bin};
@@ -21,6 +21,8 @@ use super::super::{CustomerError, CustomerReason, CustomerState};
 use super::{DrainSafetyVerdict, LifecycleHost, LiveRuntimeState, observe_systemd_runtime};
 use crate::bounded_process::run_capture_command;
 use crate::cascade::boot_policy_effect::{BootPolicyHost, CASCADE_UNIT};
+use crate::cascade::cascade_io::predecessor_swap::PinnedBaseline;
+use crate::cascade::cascade_io::predecessor_swap::observe::observe_foreign_predecessor_baseline_system;
 use crate::operation_progress::{OperationKind, OperationProgressGuard};
 
 const START_CASCADE_TIMEOUT: Duration = Duration::from_secs(150);
@@ -159,6 +161,14 @@ impl LifecycleHost for SystemLifecycleHost {
     ) -> Result<LiveRuntimeState, CustomerError> {
         let active_managed_swap = !matches!(crate::cascade::evaluate_live_down_plan(), Ok(None));
         observe_systemd_runtime(unit_host, boot_host, active_managed_swap)
+    }
+
+    fn observe_foreign_predecessor_baseline(
+        &self,
+    ) -> Result<Option<PinnedBaseline>, CustomerError> {
+        observe_foreign_predecessor_baseline_system()
+            .map(Some)
+            .map_err(map_predecessor_observation_error)
     }
 
     fn evaluate_drain_safety(&self) -> Result<DrainSafetyVerdict, CustomerError> {

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_apply/drain_verification/tests.rs
 #![allow(clippy::unwrap_used)]
 
@@ -130,7 +129,7 @@ fn native_quiescence_gate_respects_the_managed_lifecycle() {
     let prior = absent_install();
 
     let before = crate::cascade::evaluate_live_down_plan();
-    let result = verify_quiesced_install(&env, &prior, || Ok(()));
+    let result = verify_quiesced_install(&env, &prior, None, || Ok(()));
     let after = crate::cascade::evaluate_live_down_plan();
     match (before, after) {
         (Ok(None), Ok(None)) => result.unwrap(),
@@ -307,10 +306,7 @@ fn install_only_keeps_predecessor_and_rejects_unknown_or_active_drain() {
     .collect();
     let req = parse_install_args(&valid_args).unwrap();
     assert!(req.allow_legacy_zram_predecessor && req.no_enroll && req.no_activate);
-    assert!(matches!(
-        super::super::validate_apply_inputs(&req),
-        Err(err) if err.detail.contains("LEGACY_PREDECESSOR_CUSTODY_UNAVAILABLE")
-    ));
+    assert!(super::super::validate_apply_inputs(&req).is_ok());
     let mut ordinary = req.clone();
     ordinary.allow_legacy_zram_predecessor = false;
     assert!(super::super::validate_apply_inputs(&ordinary).is_ok());
@@ -362,7 +358,7 @@ fn install_only_keeps_predecessor_and_rejects_unknown_or_active_drain() {
     }
 
     // 2. Real Windows host memory probe output -> MemoryRequirement::admits_at refuses exhausted
-    // host commit despite ample free physical RAM (`contract requirement`, Round 3 `H4`).
+    // host commit despite ample free physical RAM.
     let now_ms = 1_700_000_000_000u64;
     let exhausted_commit_json = br#"{"total_bytes":17179869184,"available_bytes":8589934592,"commit_total_bytes":17179869184,"commit_limit_bytes":17179869184}"#;
     let host = parse_windows_host_memory_json(exhausted_commit_json, now_ms, now_ms).unwrap();
@@ -577,26 +573,112 @@ fn install_only_keeps_predecessor_and_rejects_unknown_or_active_drain() {
         .unwrap_err();
     assert_eq!(unproved_err.reason.exit_code(), 6);
 
-    // Prior install already present -> predecessor opt-in refuses non-fresh install (exit 4).
-    let non_fresh = PriorInstallState {
-        prior_root: Some(tmp.join("old")),
-        prior_identity: Some((1, 2)),
+    // Pinned predecessor revalidation passes on a quiescent selector and maps every refusal
+    // class to its exact exit code (4 for active/runtime/drift, 6 for unverifiable).
+    let expected_roles = crate::cascade::cascade_io::predecessor_swap::Roles {
+        managed: Vec::new(),
+        legacy_predecessors: vec![live[0].clone()],
+        preserved_fallbacks: vec![live[1].clone()],
+    };
+    let selector = env.selector_path();
+    assert!(
+        verify_pinned_predecessor_quiescence(
+            &selector,
+            &prior,
+            || Ok(()),
+            || Ok(expected_roles.clone()),
+        )
+        .is_ok()
+    );
+    use crate::cascade::cascade_io::predecessor_swap::observe::PredecessorObservationError;
+    assert_eq!(
+        verify_pinned_predecessor_quiescence(
+            &selector,
+            &prior,
+            || Ok(()),
+            || Err(PredecessorObservationError::RuntimeEvidencePresent(
+                "pid".into()
+            )),
+        )
+        .unwrap_err()
+        .reason
+        .exit_code(),
+        4
+    );
+    assert_eq!(
+        verify_pinned_predecessor_quiescence(
+            &selector,
+            &prior,
+            || Ok(()),
+            || Err(PredecessorObservationError::ManagedOrGhostSwapPresent(
+                "zram200".into()
+            )),
+        )
+        .unwrap_err()
+        .reason
+        .exit_code(),
+        4
+    );
+    assert_eq!(
+        verify_pinned_predecessor_quiescence(
+            &selector,
+            &prior,
+            || Ok(()),
+            || Err(PredecessorObservationError::BaselineDrift("diskseq".into())),
+        )
+        .unwrap_err()
+        .reason
+        .exit_code(),
+        4
+    );
+    assert_eq!(
+        verify_pinned_predecessor_quiescence(
+            &selector,
+            &prior,
+            || Ok(()),
+            || Err(PredecessorObservationError::UnverifiableIdentity(
+                "sysfs".into()
+            )),
+        )
+        .unwrap_err()
+        .reason
+        .exit_code(),
+        6
+    );
+    let mut managed_roles = expected_roles.clone();
+    managed_roles.managed.push(live[0].clone());
+    assert_eq!(
+        verify_pinned_predecessor_quiescence(&selector, &prior, || Ok(()), || Ok(managed_roles),)
+            .unwrap_err()
+            .reason,
+        CustomerReason::ActiveSession
+    );
+    // Unsealed / drifted prior selector refuses before revalidation with IdentityChanged (exit 4).
+    let prior_dir = tmp.join("prior-release");
+    std::fs::create_dir_all(&prior_dir).unwrap();
+    std::fs::create_dir_all(&env.product_root).unwrap();
+    std::os::unix::fs::symlink(&prior_dir, &selector).unwrap();
+    let prior_meta = std::fs::symlink_metadata(&prior_dir).unwrap();
+    let unsealed_upgrade = PriorInstallState {
+        prior_root: Some(prior_dir),
+        prior_identity: Some((prior_meta.dev(), prior_meta.ino())),
         action: PackageAction::Upgrade,
-        old_release: "v1.0.9".into(),
+        old_release: "v1.0.8".into(),
         old_hash: "b".repeat(64),
         prev_evidence_bundle: None,
     };
-    let non_fresh_err = verify_quiesced_install_with_predecessor(
-        &env,
-        &non_fresh,
-        &inactive,
-        true,
-        Some(&live),
-        Some(&baseline),
-        || Ok(None),
-    )
-    .unwrap_err();
-    assert_eq!(non_fresh_err.reason, CustomerReason::ActiveSession);
+    assert_eq!(
+        verify_pinned_predecessor_quiescence(
+            &selector,
+            &unsealed_upgrade,
+            || Ok(()),
+            || panic!("drifted selector must refuse before revalidation"),
+        )
+        .unwrap_err()
+        .reason,
+        CustomerReason::IdentityChanged
+    );
+    let _ = std::fs::remove_file(&selector);
 
     // Invalid foreign baseline partition -> refused with IdentityChanged (exit 4).
     let bad_part_err = verify_quiesced_install_with_predecessor(
@@ -659,6 +741,30 @@ fn install_only_keeps_predecessor_and_rejects_unknown_or_active_drain() {
     assert_eq!(CustomerReason::IdentityChanged.exit_code(), 4);
     assert_eq!(CustomerReason::RecoveryRequired.exit_code(), 5);
     assert_eq!(CustomerReason::ObservationUnavailable.exit_code(), 6);
+
+    // Exercise read_prior_sink absent/malformed/missing-field/unavailable-sink branches and
+    // verify_quiesced_install dispatch (both Some(pinned) and None short-circuit).
+    let sink_root = tmp.join("prior-sink-cases");
+    assert!(read_prior_sink(&sink_root).unwrap().is_none());
+    std::fs::create_dir_all(&sink_root).unwrap();
+    assert!(read_prior_sink(&sink_root).unwrap().is_none());
+    std::fs::write(sink_root.join("INSTALL_PROVENANCE.json"), b"not-json").unwrap();
+    assert!(read_prior_sink(&sink_root).unwrap().is_none());
+    std::fs::write(sink_root.join("INSTALL_PROVENANCE.json"), b"{}").unwrap();
+    assert!(read_prior_sink(&sink_root).unwrap().is_none());
+    std::fs::write(
+        sink_root.join("INSTALL_PROVENANCE.json"),
+        b"{\"lower_sink\":{\"canonical_path\":\"/nonexistent/ramshared/sink\"}}",
+    )
+    .unwrap();
+    assert_eq!(
+        read_prior_sink(&sink_root).err().unwrap().reason,
+        CustomerReason::IdentityChanged
+    );
+    assert!(verify_quiesced_install(&env, &prior, Some(&baseline), || Ok(())).is_err());
+    assert!(
+        verify_quiesced_install(&env, &prior, None, || Err(recovery_refusal("unit gate"))).is_err()
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

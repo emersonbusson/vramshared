@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/cascade/cascade_io/predecessor_swap.rs
-//! Exact disjoint swap role partition (`M`, `L`, `F`) and strict v3 schema (`contract requirement`).
+//! Exact disjoint swap role partition (`M`, `L`, `F`) and strict v3 schema.
 //!
 //! Predecessor ZRAM swaps (`L`) and lower fallbacks (`F`) are observed and
 //! pinned by exact kernel/filesystem identity, never owned, reset, or credited
 //! into managed capacity.
 
-#![cfg_attr(not(test), allow(dead_code))]
+#![allow(clippy::too_many_lines)]
+
+pub(crate) mod observe;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,9 +28,11 @@ use super::{
     canonical_sha256,
 };
 
-/// Reserved draft schema version (always refused per `contract requirement`).
+/// Reserved draft schema version (always refused).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LIFECYCLE_BINDING_SCHEMA_RESERVED_DRAFT: u32 = 2;
-/// Strict schema v3 created only on a clean quiesced lifecycle (`contract requirement`).
+/// Strict schema v3 created only on a clean quiesced lifecycle.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LIFECYCLE_BINDING_SCHEMA_V3: u32 = 3;
 /// Managed ZRAM swap priority; predecessors must sit strictly below this.
 pub(crate) const MANAGED_ZRAM_PRIORITY: i32 = 200;
@@ -64,6 +67,7 @@ pub(crate) struct PinnedFallbackSwap {
 }
 
 /// Managed ZRAM/backing bounds captured at activation time for schema v3.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedBounds {
@@ -72,7 +76,8 @@ pub(crate) struct ManagedBounds {
     pub(crate) backing_size_bytes: u64,
 }
 
-/// Strict schema v3 lifecycle binding (`contract requirement`): zero defaulted fields, explicit absence only.
+/// Strict schema v3 lifecycle binding: zero defaulted fields, explicit absence only.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LifecycleBindingV3 {
@@ -125,11 +130,14 @@ pub(crate) struct PinnedBaseline {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Roles {
     pub(crate) managed: Vec<ObservedSwapIdentity>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) legacy_predecessors: Vec<ObservedSwapIdentity>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) preserved_fallbacks: Vec<ObservedSwapIdentity>,
 }
 
-/// Validates schema v3 invariants, bounded entry count, and canonical identities (`contract requirement`).
+/// Validates schema v3 invariants, bounded entry count, and canonical identities.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_lifecycle_binding_v3(
     binding: &LifecycleBindingV3,
 ) -> Result<(), CascadeError> {
@@ -189,7 +197,8 @@ pub(crate) fn validate_lifecycle_binding_v3(
 }
 
 /// Parses raw bytes as strict schema v3, refusing v1 live translation, v2 draft,
-/// duplicate JSON keys, trailing bytes, or size > 64 KiB (`contract requirement`).
+/// duplicate JSON keys, trailing bytes, or size > 64 KiB.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_lifecycle_binding_v3_bytes(
     raw: &[u8],
 ) -> Result<LifecycleBindingV3, CascadeError> {
@@ -230,6 +239,7 @@ pub(crate) fn parse_lifecycle_binding_v3_bytes(
     Ok(parsed)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn reject_duplicate_json_keys(raw: &[u8]) -> Result<(), CascadeError> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| CascadeError::Precondition("lifecycle binding is not UTF-8".into()))?;
@@ -343,7 +353,7 @@ fn validate_baseline_disjointness(proof: &PinnedBaseline) -> Result<(), CascadeE
     Ok(())
 }
 
-/// Computes the exact disjoint partition `M`, `L`, `F` against `proof` (`contract requirement`).
+/// Computes the exact disjoint partition `M`, `L`, `F` against `proof`.
 pub(crate) fn partition(
     live: &[ObservedSwapIdentity],
     proof: &PinnedBaseline,
@@ -472,6 +482,7 @@ pub(crate) fn partition(
 }
 
 /// Verifies exact post-teardown residual baseline `L ∪ F` with zero active managed swaps.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn verify_residual_baseline(
     live: &[ObservedSwapIdentity],
     proof: &PinnedBaseline,
