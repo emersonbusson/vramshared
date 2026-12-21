@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/serve_pool.rs
-//! The bounded serve pool (SPEC `wsl2-nbd-serving-throughput`, ITEM-2, DT-1).
+//! The bounded serve pool.
 //!
 //! The daemon's serving loop is the *dispatcher*: it keeps the `jobs`
 //! receiver and today's control handling verbatim (connection lifecycle,
@@ -12,16 +12,16 @@
 //! a bounded queue consumed by N serve workers, each running the same inner
 //! body the serialized loop ran — receive one job, `serve()`, send one
 //! `Reply`. Replies stay handle-addressed and the per-connection writer
-//! threads keep socket writes serialized (DT-2).
+//! threads keep socket writes serialized.
 //!
 //! Decisions this module owns:
 //!
-//! - **DT-4** — N = 1 is today's behavior, byte for byte: one worker, one
+//! - **contract requirement** — N = 1 is today's behavior, byte for byte: one worker, one
 //!   FIFO queue, the same order.
-//! - **DT-5** — a panicked worker marks the pool degraded. `submit` then
+//! - **contract requirement** — a panicked worker marks the pool degraded. `submit` then
 //!   refuses every new job ([`SubmitError::Degraded`]) and the caller answers
 //!   with [`refusal_reply`]; the pool never shrinks silently.
-//! - **DT-6** — the worker count is the caller's (`--serve-threads`,
+//! - **contract requirement** — the worker count is the caller's (`--serve-threads`,
 //!   1..=16, default 4).
 //!
 //! A full queue ([`SubmitError::Full`]) is backpressure, not failure: the
@@ -39,12 +39,12 @@ use ramshared_block::{NBD_EIO, SharedBlockBackend, encode_simple_reply, serve};
 
 use ramshared_wsl2d::{Job, Reply};
 
-/// DT-6: the default worker count when `--serve-threads` is not given. Four
+/// contract requirement: the default worker count when `--serve-threads` is not given. Four
 /// exceeds the fallback's ~7.6 k IOPS ceiling while staying inside the
 /// kernel's 128-deep NBD queue.
 pub const DEFAULT_SERVE_THREADS: usize = 4;
 
-/// DT-6: the bound `--serve-threads` validates against. More threads than the
+/// contract requirement: the bound `--serve-threads` validates against. More threads than the
 /// kernel's 128-deep NBD queue cannot help.
 pub const MAX_SERVE_THREADS: usize = 16;
 
@@ -52,7 +52,7 @@ pub const MAX_SERVE_THREADS: usize = 16;
 pub enum SubmitError {
     /// The queue is at capacity: the caller serves this job inline.
     Full(Job),
-    /// A worker died: the pool never shrinks silently (DT-5). The caller
+    /// A worker died: the pool never shrinks silently. The caller
     /// answers the job with [`refusal_reply`] and closes the connection.
     Degraded(Job),
 }
@@ -82,21 +82,21 @@ pub struct ServePool {
 }
 
 impl ServePool {
-    /// The configured worker count (DT-6). Published by the cache-status
-    /// face (ITEM-3) and asserted by the pool tests.
+    /// The configured worker count. Published by the cache-status
+    /// face and asserted by the pool tests.
     #[allow(dead_code)]
     pub fn threads(&self) -> usize {
         self.threads.len()
     }
 
     /// Whether a worker has died. Once true it never goes back: the pool
-    /// refuses new jobs for the rest of the runtime (DT-5).
+    /// refuses new jobs for the rest of the runtime.
     pub fn is_degraded(&self) -> bool {
         self.degraded.load(Ordering::Acquire)
     }
 
     /// Jobs the pool served so far, plus the inline backpressure fallbacks
-    /// the dispatcher recorded. Published by the cache-status face (ITEM-3)
+    /// the dispatcher recorded. Published by the cache-status face
     /// and asserted by the pool tests.
     #[allow(dead_code)]
     pub fn served(&self) -> u64 {
@@ -135,7 +135,7 @@ impl ServePool {
 }
 
 /// Spawn `workers` serve workers over a shared backend. The queue is the
-/// bound (DT-1: `CHAN_CAP`); the workers share it through a mutex held only
+/// bound; the workers share it through a mutex held only
 /// across the blocking receive, never across `serve()`.
 pub fn spawn_serve_pool<B: SharedBlockBackend + 'static>(
     backend: Arc<B>,
@@ -171,7 +171,7 @@ fn run_worker<B: SharedBlockBackend + 'static>(
     degraded: Arc<AtomicBool>,
     served: Arc<AtomicU64>,
 ) {
-    // A panicked worker is the degradation signal (DT-5): the flag is set
+    // A panicked worker is the degradation signal: the flag is set
     // from the unwind so `submit` refuses every later job. The panic message
     // still reaches the process's hook: the failure stays loud.
     let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -407,7 +407,7 @@ mod tests {
         pool.join();
     }
 
-    /// DT-6: with N = 4 the pool serves every queued job and really runs
+    /// contract requirement: with N = 4 the pool serves every queued job and really runs
     /// more than one `serve()` at a time.
     #[test]
     fn serve_pool_serves_all_queued_jobs_within_the_budget() {

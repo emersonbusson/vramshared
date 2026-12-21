@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/product_online.rs
-//! Windows product Online composition (SPEC DT-3/DT-4/DT-7):
+//! Windows product Online composition:
 //! broker lease → CUDA DeviceMem → CREATE/REGISTER → I/O loop on one thread.
 //!
 //! Cover: N/A for unsafe Windows bits; pure sequencing tested via RuntimeOps.
@@ -26,7 +26,9 @@ use ramshared_cuda::Cuda;
 use crate::broker_tenant::BrokerTenant;
 use crate::config::WinDriveConfig;
 use crate::driver_link::DriverLink;
-use crate::evidence::{EvidenceWriter, RuntimeEvidence, new_process_run_id, utc_ms};
+use crate::evidence::{
+    EvidenceWriter, LifecycleReceiptCustody, RuntimeEvidence, new_process_run_id, utc_ms,
+};
 use crate::ipc::NamedPipeBrokerStream as BrokStream;
 use crate::proto::DiskParams;
 use crate::runtime::{
@@ -46,7 +48,7 @@ use teardown::{
 const STARTUP_LUN_PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
 const STARTUP_LUN_PUMP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Serial: 16 uppercase hex digits derived from run id hash (DT-11).
+/// Serial: 16 uppercase hex digits derived from run id hash.
 pub fn serial_from_run_id(run_id: &str) -> [u8; 16] {
     let mut out = [b'0'; 16];
     let h = simple_hash(run_id.as_bytes());
@@ -79,9 +81,11 @@ pub fn run_product_online(
     let serial = serial_from_run_id(&run_id);
     let serial_str = String::from_utf8_lossy(&serial).into_owned();
 
-    // Evidence (diagnostic only).
-    let mut evidence = EvidenceWriter::open(cfg.evidence_path().join(format!("{run_id}.jsonl")))
+    // Mandatory durable lifecycle receipt custody (`A08`): surface failures and
+    // block subsequent unsafe transitions without abandoning a live owner.
+    let evidence_writer = EvidenceWriter::open(cfg.evidence_path().join(format!("{run_id}.jsonl")))
         .map_err(|e| RuntimeError::new(RuntimeErrorClass::Internal, 1, e.to_string()))?;
+    let mut receipt_custody = LifecycleReceiptCustody::new(evidence_writer, false);
     let mut row = RuntimeEvidence::base(&run_id, "Stopped");
     row.lun_serial = serial_str.clone();
     row.lun_size_bytes = cfg.size_bytes;
@@ -90,7 +94,13 @@ pub fn run_product_online(
     row.max_io_bytes = cfg.max_io_bytes;
     row.cuda_ordinal = cfg.cuda_device;
     sync_runtime_evidence(&mut row, &state);
-    let _ = evidence.append(&row);
+    if let Err(err) = receipt_custody.record_mandatory_transition(&row) {
+        return Err(RuntimeError::new(
+            RuntimeErrorClass::Internal,
+            1,
+            err.to_string(),
+        ));
+    }
 
     // --- Broker lease ---
     let mut stream = BrokStream::connect_product_pipe(
@@ -131,7 +141,15 @@ pub fn run_product_online(
     state.phase = RuntimePhase::Leased;
     row.begin_event("Leased", utc_ms());
     sync_runtime_evidence(&mut row, &state);
-    let _ = evidence.append(&row);
+    if let Err(err) = receipt_custody.record_mandatory_transition(&row) {
+        return Err(error_after_release(
+            &mut tenant,
+            &mut stream,
+            RuntimeErrorClass::Internal,
+            1,
+            err.to_string(),
+        ));
+    }
 
     // --- CUDA on this thread (affinity) ---
     let cuda = lease_try!(Cuda::load(), RuntimeErrorClass::Cuda, 4);
@@ -198,7 +216,9 @@ pub fn run_product_online(
     row.free_bytes = free as u64;
     row.reserve_bytes = reserve as u64;
     row.cuda_name = dev.name().to_string();
-    let _ = evidence.append(&row);
+    if let Err(err) = receipt_custody.record_mandatory_transition(&row) {
+        eprintln!("[ramshared-winsvc] mandatory CudaReady receipt degraded: {err}");
+    }
 
     let mut backend = VramBackend::new(mem, cfg.block_size);
 
@@ -239,9 +259,14 @@ pub fn run_product_online(
         ));
     }
     state.phase = RuntimePhase::DiskCreated;
+    receipt_custody.set_live_owner_retained(true);
     row.begin_event("DiskCreated", utc_ms());
     sync_runtime_evidence(&mut row, &state);
-    let _ = evidence.append(&row);
+    if let Err(err) = receipt_custody.record_mandatory_transition(&row) {
+        eprintln!(
+            "[ramshared-winsvc] mandatory DiskCreated receipt degraded (owner retained): {err}"
+        );
+    }
 
     let q = match WindowsMappedQueue::try_new(cfg.queue_depth, cfg.max_io_bytes, cfg.block_size) {
         Ok(queue) => queue,
@@ -337,7 +362,9 @@ pub fn run_product_online(
     row.begin_event("Online", utc_ms());
     sync_runtime_evidence(&mut row, &state);
     row.backend = "cuda".into();
-    let _ = evidence.append(&row);
+    if let Err(err) = receipt_custody.record_mandatory_transition(&row) {
+        eprintln!("[ramshared-winsvc] mandatory Online receipt degraded (owner retained): {err}");
+    }
 
     eprintln!(
         "product Online: run_id={run_id} lease={} size={} serial={} cuda={}",
@@ -365,7 +392,9 @@ pub fn run_product_online(
                         state.healthy = false;
                         state.phase = RuntimePhase::FailedSafe;
                         sync_runtime_evidence(&mut row, &state);
-                        let _ = evidence.append(&row);
+                        if let Err(err) = receipt_custody.sink_mut().append_durable(&row) {
+                            eprintln!("[ramshared-winsvc] watchdog failure receipt error: {err}");
+                        }
                         preserve_failed_safe("CUDA operation exceeded 5,000 ms");
                     }
                     match served {
@@ -376,7 +405,9 @@ pub fn run_product_online(
                             state.healthy = false;
                             state.phase = RuntimePhase::FailedSafe;
                             sync_runtime_evidence(&mut row, &state);
-                            let _ = evidence.append(&row);
+                            if let Err(err) = receipt_custody.sink_mut().append_durable(&row) {
+                                eprintln!("[ramshared-winsvc] serve failure receipt error: {err}");
+                            }
                             preserve_failed_safe("I/O service failure");
                         }
                     }
@@ -388,7 +419,9 @@ pub fn run_product_online(
                         state.healthy = false;
                         state.phase = RuntimePhase::FailedSafe;
                         sync_runtime_evidence(&mut row, &state);
-                        let _ = evidence.append(&row);
+                        if let Err(err) = receipt_custody.sink_mut().append_durable(&row) {
+                            eprintln!("[ramshared-winsvc] commit watchdog receipt error: {err}");
+                        }
                         preserve_failed_safe("COMMIT watchdog expired");
                     }
                 }
@@ -406,7 +439,9 @@ pub fn run_product_online(
                 row.error_class = Some("broker".into());
                 row.error_code = Some("3".into());
                 sync_runtime_evidence(&mut row, &state);
-                let _ = evidence.append(&row);
+                if let Err(err) = receipt_custody.sink_mut().append_durable(&row) {
+                    eprintln!("[ramshared-winsvc] broker_lost_online receipt error: {err}");
+                }
                 stop.store(true, Ordering::Release);
                 break;
             }
@@ -417,7 +452,11 @@ pub fn run_product_online(
         let teardown_started = Instant::now();
         row.begin_event("Stopping", utc_ms());
         sync_runtime_evidence(&mut row, &state);
-        let _ = evidence.append(&row);
+        if let Err(err) = receipt_custody.record_mandatory_transition(&row) {
+            eprintln!(
+                "[ramshared-winsvc] Stopping receipt degraded (retaining live owner until safe stop): {err}"
+            );
+        }
         teardown_diag(&format!(
             "Stopping: letter={} serial={} size={}",
             cfg.volume_letter.to_ascii_uppercase(),
@@ -438,7 +477,7 @@ pub fn run_product_online(
             let mut stop_ctx = StopContext {
                 state: &mut state,
                 row: &mut row,
-                evidence: &mut evidence,
+                evidence: receipt_custody.sink_mut(),
                 stop: &stop,
                 resume_notifier: resume_notifier.as_deref(),
             };
@@ -463,7 +502,7 @@ pub fn run_product_online(
             let mut stop_ctx = StopContext {
                 state: &mut state,
                 row: &mut row,
-                evidence: &mut evidence,
+                evidence: receipt_custody.sink_mut(),
                 stop: &stop,
                 resume_notifier: resume_notifier.as_deref(),
             };
@@ -494,7 +533,7 @@ pub fn run_product_online(
             let mut stop_ctx = StopContext {
                 state: &mut state,
                 row: &mut row,
-                evidence: &mut evidence,
+                evidence: receipt_custody.sink_mut(),
                 stop: &stop,
                 resume_notifier: resume_notifier.as_deref(),
             };
@@ -514,7 +553,7 @@ pub fn run_product_online(
         let mut stop_ctx = StopContext {
             state: &mut state,
             row: &mut row,
-            evidence: &mut evidence,
+            evidence: receipt_custody.sink_mut(),
             stop: &stop,
             resume_notifier: resume_notifier.as_deref(),
         };

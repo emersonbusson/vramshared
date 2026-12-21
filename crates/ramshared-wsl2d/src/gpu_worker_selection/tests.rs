@@ -317,3 +317,153 @@ fn wsl_host_catalog_opens_cuda_by_interface_and_rejects_unmatched_vulkan_or_revo
         .is_err()
     );
 }
+
+#[test]
+fn worker_d3d12_selection_correspondence_and_cache_status_contract() {
+    use crate::gpu_worker_request::{WorkerSpawnParams, parse_isolated_gpu_worker_args};
+    use crate::origin_plan::WorkerPlan;
+    use ramshared_vram::{
+        CarveoutReservePolicy, HostPlacementAuthority, ReserveFloorPolicy, ReserveMode,
+        VerifiedSample,
+    };
+    use ramshared_wsl2d::gpu_budget::{safe_cache_target_for_mode, select_gpu_candidate};
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let now = Instant::now();
+
+    let d3d12_id = GpuAdapterIdentity {
+        backend: "d3d12".into(),
+        key: "luid:00000000:00242adb".into(),
+        luid: Some("00000000:00242adb".into()),
+        node_mask: Some(1),
+    };
+    assert!(d3d12_id.is_stable_driver_identity());
+
+    // 1. WorkerPlan refuses implicit d3d12 UMA admission without authenticated host authority.
+    let plan = WorkerPlan {
+        chunk_bytes: 2 * MIB,
+        members: vec![WorkerSpawnParams {
+            target_bytes: 256 * MIB,
+            chunk_bytes: 2 * MIB,
+            reserve_floor: 2 * GIB,
+            expected_adapter: Some(d3d12_id.clone()),
+            generation: None,
+            host_catalog: None,
+        }],
+    };
+    assert!(plan.prepare(4 * GIB, 2 * GIB).is_err());
+
+    // 2. Serialized spawn arguments -> parse_isolated_gpu_worker_args roundtrip + refusal of
+    // unapproved --reserve-mode carveout-igpu / unknown / duplicate options.
+    let cuda_id = GpuAdapterIdentity {
+        backend: "cuda".into(),
+        key: format!("{:032x}", 7u8),
+        luid: Some("00000001:00000002".into()),
+        node_mask: Some(1),
+    };
+    let params = WorkerSpawnParams {
+        target_bytes: 512 * MIB,
+        chunk_bytes: 2 * MIB,
+        reserve_floor: 2 * GIB,
+        expected_adapter: Some(cuda_id.clone()),
+        generation: None,
+        host_catalog: None,
+    };
+    let mut args = params.arguments(4).unwrap();
+    let parsed = parse_isolated_gpu_worker_args(&args).unwrap();
+    assert_eq!(parsed.expected_adapter.as_ref(), Some(&cuda_id));
+    args.push("--reserve-mode".into());
+    args.push("discrete".into());
+    assert!(parse_isolated_gpu_worker_args(&args).is_ok());
+
+    let mut uma_args = params.arguments(4).unwrap();
+    uma_args.push("--reserve-mode".into());
+    uma_args.push("carveout-igpu".into());
+    assert!(
+        parse_isolated_gpu_worker_args(&uma_args).is_err(),
+        "unapproved carveout-igpu worker mode must fail closed"
+    );
+    let mut bad_mode_args = params.arguments(4).unwrap();
+    bad_mode_args.push("--reserve-mode".into());
+    bad_mode_args.push("shared-uma".into());
+    assert!(parse_isolated_gpu_worker_args(&bad_mode_args).is_err());
+
+    // 3. safe_cache_target_for_mode preserves discrete and fails closed (None/0) for UMA
+    // without authenticated host placement proof.
+    let budget = GpuBudgetSnapshot {
+        adapter: Some(cuda_id.clone()),
+        total_bytes: Some(8 * GIB),
+        budget_bytes: 8 * GIB,
+        used_bytes: GIB,
+        source: GpuBudgetSource::DriverReported,
+        sampled_at: now,
+    };
+    let discrete_mode = ReserveMode::Discrete(ReserveFloorPolicy::sealed());
+    assert!(
+        safe_cache_target_for_mode(&discrete_mode, &budget, 512 * MIB, None, now)
+            .is_some_and(|v| v == 512 * MIB)
+    );
+    let uma_mode = ReserveMode::CarveoutIgpu(CarveoutReservePolicy::default());
+    let absent_sample = VerifiedSample {
+        dedicated_bytes: 2_130_460_672,
+        process_budget_bytes: 16_516 * MIB,
+        host_segment_used_bytes: 100 * MIB,
+        process_used_bytes: 0,
+        overhead_bytes: 4 * MIB,
+        cap_bytes: 512 * MIB,
+        pending_commitment_bytes: 0,
+        current_slab_bytes: 0,
+        pending_slab_bytes: 0,
+        fresh_and_consistent: true,
+        authority: HostPlacementAuthority::absent(),
+    };
+    assert_eq!(
+        safe_cache_target_for_mode(&uma_mode, &budget, 512 * MIB, Some(&absent_sample), now),
+        None
+    );
+    assert_eq!(
+        safe_cache_target_for_mode(&uma_mode, &budget, 512 * MIB, None, now),
+        None
+    );
+
+    // 4. Backend tie precedence: Cuda > Vulkan > D3d12 when safe_target_bytes tie.
+    let cand_d3d12 = GpuAdapterCandidate {
+        backend: GpuBackendKind::D3d12,
+        ordinal: 0,
+        identity: d3d12_id,
+        safe_target_bytes: 512 * MIB,
+        wddm_binding: None,
+    };
+    let cand_vk = GpuAdapterCandidate {
+        backend: GpuBackendKind::Vulkan,
+        ordinal: 0,
+        identity: GpuAdapterIdentity {
+            backend: "vulkan".into(),
+            key: format!("{:032x}", 2u8),
+            luid: None,
+            node_mask: None,
+        },
+        safe_target_bytes: 512 * MIB,
+        wddm_binding: None,
+    };
+    let cand_cuda = GpuAdapterCandidate {
+        backend: GpuBackendKind::Cuda,
+        ordinal: 0,
+        identity: cuda_id,
+        safe_target_bytes: 512 * MIB,
+        wddm_binding: None,
+    };
+    assert_eq!(
+        select_gpu_candidate(&[cand_d3d12.clone(), cand_vk.clone()], None)
+            .unwrap()
+            .backend,
+        GpuBackendKind::Vulkan
+    );
+    assert_eq!(
+        select_gpu_candidate(&[cand_d3d12, cand_vk, cand_cuda], None)
+            .unwrap()
+            .backend,
+        GpuBackendKind::Cuda
+    );
+}

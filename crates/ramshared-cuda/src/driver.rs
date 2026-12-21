@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cuda/src/driver.rs
-//! Safe wrappers (RAII) over the CUDA Driver API. SPEC §4, §8.
+//! Safe wrappers (RAII) over the CUDA Driver API. Contract: 4, §8.
 //!
 //! Ownership Model:
 //! - [`Cuda`] owns the dynamic library handle + the resolved symbol table (longest-lived).
@@ -411,7 +411,7 @@ impl<'a> Context<'a> {
     /// Registers an existing host allocation for zero-copy device access (`cuMemHostRegister`).
     ///
     /// Validates that `host_ptr` is non-null, `len > 0`, `len` is a multiple of 4096, and
-    /// `host_ptr` is 4096-byte page aligned (SPEC §RF-1, §DT-2, invariant check).
+    /// `host_ptr` is 4096-byte page aligned.
     ///
     /// # Safety
     ///
@@ -545,7 +545,7 @@ impl DeviceMem<'_, '_> {
         self.len == 0
     }
 
-    /// Fills the entire region with zeroes (`cuMemsetD8` + synchronize). SPEC §6.2/§11.
+    /// Fills the entire region with zeroes (`cuMemsetD8` + synchronize). Contract: 6.2/§11.
     pub fn zero(&mut self) -> Result<(), CudaError> {
         let syms = &self.ctx.cuda.syms;
         // SAFETY: ptr and len accurately describe the region allocated for this memory object.

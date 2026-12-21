@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -97,14 +98,14 @@ fn caller_cannot_extend_the_clients_local_read_timeout() {
     assert!(started.elapsed() < Duration::from_millis(90));
 }
 
-/// SPEC telemetry-and-lifecycle-ux DT-1 (legitimate): under continuous write
-/// mirrors, once `HEARTBEAT_FRESHNESS_URGENT` (3 s) has elapsed since the last
-/// heartbeat, `update()` pauses write mirrors into invalidations and
-/// `refresh_until()` issues a real `MSG_HEARTBEAT_REQ` instead of starving past
-/// the 5 s `GPU_BUDGET_MAX_AGE_MS` gate.
+/// Under continuous write mirrors, once `HEARTBEAT_FRESHNESS_URGENT` (1.5 s)
+/// has elapsed since the last heartbeat, `update()` pauses write mirrors into
+/// invalidations and `refresh_until()` issues a real `MSG_HEARTBEAT_REQ`
+/// instead of starving past the 5 s `GPU_BUDGET_MAX_AGE_MS` gate.
 #[test]
 fn urgent_heartbeat_pauses_write_mirrors_and_refreshes_under_continuous_updates() {
     use std::io::{Read, Write};
+    assert_eq!(HEARTBEAT_FRESHNESS_URGENT, Duration::from_millis(1_500));
     let (client_sock, mut peer) = UnixStream::pair().unwrap();
     let mut client = IpcCacheClient::new(client_sock, Duration::from_millis(200), 4096);
     client.last_heartbeat_at =
@@ -146,9 +147,9 @@ fn urgent_heartbeat_pauses_write_mirrors_and_refreshes_under_continuous_updates(
     worker.join().unwrap();
 }
 
-/// SPEC telemetry-and-lifecycle-ux DT-1 (refusal): DT-10 framing integrity wins
-/// over urgency — a mid-frame unwritten `pending_frame` that cannot drain must
-/// never allow `MSG_HEARTBEAT_REQ` to interleave on the wire.
+/// Mid-frame stream integrity wins over urgency: an unwritten `pending_frame`
+/// that cannot drain must never allow `MSG_HEARTBEAT_REQ` to interleave on the
+/// wire.
 #[test]
 fn urgent_heartbeat_never_interleaves_mid_frame_pending_buffer() {
     use std::io::Read;
@@ -164,7 +165,7 @@ fn urgent_heartbeat_never_interleaves_mid_frame_pending_buffer() {
     client.cached_bytes_known = true;
     client.last_heartbeat_at =
         Some(Instant::now() - HEARTBEAT_FRESHNESS_URGENT - Duration::from_millis(50));
-    client.pending_frame = vec![0x55u8; 32];
+    client.pending_frame.extend_from_slice(&[0x55u8; 32]);
 
     // Returns last observed bytes without pushing a heartbeat frame mid-stream.
     let observed = client

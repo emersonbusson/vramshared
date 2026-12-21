@@ -19,6 +19,8 @@ $source = Get-Content -Raw -LiteralPath $target
 foreach ($required in @(
     'ValidateSet("plan", "install", "configure", "status", "uninstall", "attach", "test")',
     'Get-WslDistroStorageRoot',
+    'Get-PowerShellPathRoot -Path $base',
+    'Get-PowerShellPathRoot -Path $Path',
     'Do not infer distro storage from the independent WSL swap VHDX path.',
     'Source = "c_default"',
     '$volumes.Count -ne 1',
@@ -179,6 +181,7 @@ foreach ($required in @(
     'PASS malformed_or_foreign_origin_identity_is_refused'
     'PASS origin_uninstall_failure_restores_vhdx_and_manifest_authority'
     'PASS origin_attach_decision_is_idempotent_and_fail_closed',
+    'PASS origin_storage_roots_normalize_extended_windows_paths',
     'PASS origin_volume_prefers_distro_volume_with_reserve',
     'PASS origin_volume_falls_back_to_c_when_preferred_lacks_reserve',
     'PASS origin_single_volume_c_satisfies_default',

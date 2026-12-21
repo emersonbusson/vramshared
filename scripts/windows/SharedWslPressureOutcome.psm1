@@ -146,6 +146,13 @@ function Test-SharedWslClosedAdmissionProof {
                 $supervisor.daemon_instance_id -cnotmatch ('^' + $Health.daemon.pid + '-[1-9][0-9]*$')) { continue }
             if ($supervisor.action_results -isnot [array]) { continue }
             $actions = @($supervisor.action_results)
+            $actionOrder = $actions.action -join ','
+            if ($actionOrder -cin @('close_admission', 'close_admission,thaw_discardable')) {
+                if ($null -eq $proof.frozen_scope -and $null -eq $proof.frozen_scope_live -and
+                    @($actions | Where-Object { $_.status -cne 'succeeded' -or $null -ne $_.error }).Count -eq 0) { return $true }
+                continue
+            }
+            # Older receipts recorded pressure-driven cache and scope actions.
             $ordinaryActions = @($actions)
             if ($Health.control_state -ceq 'CRITICAL') {
                 if (-not (Test-PressureCriticalFreezeEvidence -Proof $proof -Actions $actions)) { continue }

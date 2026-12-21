@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/evidence.rs
-//! Append-only schema-1 runtime evidence (SPEC DT-10 / DT-13).
+//! Append-only schema-1 runtime evidence.
 //!
 //! Diagnostic only — never a recovery cursor. No pointers, payloads, or secrets.
 
@@ -200,6 +200,124 @@ impl EvidenceWriter {
         self.file.write_all(&line)?;
         self.file.write_all(b"\n")?;
         self.file.flush()?;
+        Ok(())
+    }
+
+    /// Append one mandatory lifecycle receipt and sync its data to durable storage.
+    pub fn append_durable(&mut self, row: &RuntimeEvidence) -> std::io::Result<()> {
+        self.append(row)?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+}
+
+/// Sink abstraction for durable lifecycle transition receipts (`A08`).
+pub trait ReceiptSink {
+    fn append_durable_receipt(&mut self, row: &RuntimeEvidence) -> std::io::Result<()>;
+}
+
+impl ReceiptSink for EvidenceWriter {
+    fn append_durable_receipt(&mut self, row: &RuntimeEvidence) -> std::io::Result<()> {
+        self.append_durable(row)
+    }
+}
+
+/// Typed failure emitted when durable lifecycle receipt custody is impaired.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReceiptFailure {
+    /// A prior mandatory receipt failed; no further unsafe transitions may start.
+    BlockedByPriorReceiptLoss { prior_reason: String },
+    /// The same transition intent event was replayed more than once.
+    DuplicateIntent { event_id: String },
+    /// Durable write or sync of the mandatory receipt failed; live owner stays retained.
+    WriteFailed { phase: String, detail: String },
+}
+
+impl std::fmt::Display for ReceiptFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BlockedByPriorReceiptLoss { prior_reason } => {
+                write!(f, "transition blocked after lost receipt: {prior_reason}")
+            }
+            Self::DuplicateIntent { event_id } => {
+                write!(f, "duplicate durable transition intent: {event_id}")
+            }
+            Self::WriteFailed { phase, detail } => {
+                write!(f, "mandatory receipt failed for phase {phase}: {detail}")
+            }
+        }
+    }
+}
+
+/// Guards mandatory lifecycle transitions so a lost audit receipt never silently
+/// drops a live owner while blocking subsequent unsafe transitions (`A08`).
+pub struct LifecycleReceiptCustody<S> {
+    sink: S,
+    live_owner_retained: bool,
+    degraded_reason: Option<String>,
+    committed_event_ids: std::collections::HashSet<String>,
+    committed_transitions: u64,
+}
+
+impl<S: ReceiptSink> LifecycleReceiptCustody<S> {
+    pub fn new(sink: S, live_owner_retained: bool) -> Self {
+        Self {
+            sink,
+            live_owner_retained,
+            degraded_reason: None,
+            committed_event_ids: std::collections::HashSet::new(),
+            committed_transitions: 0,
+        }
+    }
+
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
+    pub fn live_owner_retained(&self) -> bool {
+        self.live_owner_retained
+    }
+
+    pub fn set_live_owner_retained(&mut self, retained: bool) {
+        self.live_owner_retained = retained;
+    }
+
+    pub fn degraded_reason(&self) -> Option<&str> {
+        self.degraded_reason.as_deref()
+    }
+
+    pub fn committed_transitions(&self) -> u64 {
+        self.committed_transitions
+    }
+
+    /// Commits one mandatory durable transition intent.
+    ///
+    /// Rejects duplicate intents, blocks new transitions once degraded, and on
+    /// write/sync failure marks degraded while keeping the live owner intact.
+    pub fn record_mandatory_transition(
+        &mut self,
+        row: &RuntimeEvidence,
+    ) -> Result<(), ReceiptFailure> {
+        if let Some(prior_reason) = &self.degraded_reason {
+            return Err(ReceiptFailure::BlockedByPriorReceiptLoss {
+                prior_reason: prior_reason.clone(),
+            });
+        }
+        if row.event_id.is_empty() || self.committed_event_ids.contains(&row.event_id) {
+            return Err(ReceiptFailure::DuplicateIntent {
+                event_id: row.event_id.clone(),
+            });
+        }
+        if let Err(err) = self.sink.append_durable_receipt(row) {
+            let detail = err.to_string();
+            self.degraded_reason = Some(format!("phase={}: {detail}", row.phase));
+            return Err(ReceiptFailure::WriteFailed {
+                phase: row.phase.clone(),
+                detail,
+            });
+        }
+        self.committed_event_ids.insert(row.event_id.clone());
+        self.committed_transitions = self.committed_transitions.saturating_add(1);
         Ok(())
     }
 }
@@ -558,5 +676,95 @@ mod tests {
             serde_json::from_str(&json).expect("deserialize should succeed");
 
         assert_eq!(row, parsed);
+    }
+
+    #[test]
+    fn lost_receipt_retains_live_owner() {
+        struct FailingSink {
+            fail_on_call: usize,
+            calls: usize,
+        }
+        impl ReceiptSink for FailingSink {
+            fn append_durable_receipt(&mut self, _row: &RuntimeEvidence) -> std::io::Result<()> {
+                self.calls += 1;
+                if self.calls == self.fail_on_call {
+                    return Err(std::io::Error::other(
+                        "simulated disk full on evidence sync",
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let mut custody = LifecycleReceiptCustody::new(
+            FailingSink {
+                fail_on_call: 2,
+                calls: 0,
+            },
+            true,
+        );
+        let online = RuntimeEvidence::base("run-a08", "Online");
+        custody
+            .record_mandatory_transition(&online)
+            .expect("first transition succeeds");
+        assert!(custody.live_owner_retained());
+        assert_eq!(custody.committed_transitions(), 1);
+
+        let stopping = RuntimeEvidence::base("run-a08", "Stopping");
+        let err = custody
+            .record_mandatory_transition(&stopping)
+            .expect_err("lost receipt must surface typed failure");
+        assert!(matches!(err, ReceiptFailure::WriteFailed { .. }));
+        // Critical invariant: live owner stays retained after lost receipt,
+        // and any subsequent unsafe transition is refused until recovery.
+        assert!(custody.live_owner_retained());
+        assert!(custody.degraded_reason().is_some());
+
+        let teardown = RuntimeEvidence::base("run-a08", "Stopped");
+        let blocked = custody
+            .record_mandatory_transition(&teardown)
+            .expect_err("subsequent unsafe transition must be blocked");
+        assert!(matches!(
+            blocked,
+            ReceiptFailure::BlockedByPriorReceiptLoss { .. }
+        ));
+        assert!(custody.live_owner_retained());
+        assert_eq!(custody.committed_transitions(), 1);
+    }
+
+    #[test]
+    fn durable_intent_allows_one_transition() {
+        let dir = std::env::temp_dir().join(format!(
+            "ramshared-a08-durable-{}-{}",
+            std::process::id(),
+            utc_ms()
+        ));
+        let path = dir.join("durable.jsonl");
+        let writer = EvidenceWriter::open(&path).unwrap();
+        let mut custody = LifecycleReceiptCustody::new(writer, true);
+
+        let intent = RuntimeEvidence::base("run-a08-ok", "Online");
+        custody
+            .record_mandatory_transition(&intent)
+            .expect("durable intent commits once");
+        assert_eq!(custody.committed_transitions(), 1);
+        assert!(custody.degraded_reason().is_none());
+
+        // Replaying the exact same intent event must be refused so only one transition executes.
+        let replay = custody
+            .record_mandatory_transition(&intent)
+            .expect_err("duplicate intent must be rejected");
+        assert!(matches!(replay, ReceiptFailure::DuplicateIntent { .. }));
+        assert_eq!(custody.committed_transitions(), 1);
+
+        let content = fs::read_to_string(&path).expect("read committed durable evidence");
+        let rows: Vec<RuntimeEvidence> = content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("parse durable evidence row"))
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_id, intent.event_id);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

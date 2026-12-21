@@ -12,6 +12,7 @@
 mod allocation_budget;
 mod compressed_codec;
 pub mod host_budget;
+pub mod reserve_mode;
 mod slab_ipc;
 mod slab_pages;
 mod telemetry;
@@ -51,7 +52,7 @@ pub const MSG_HEARTBEAT_REQ: u8 = 7;
 pub const MSG_HEARTBEAT_RESP: u8 = 8;
 pub const MSG_HANDSHAKE_REQ: u8 = 9;
 pub const MSG_HANDSHAKE_RESP: u8 = 10;
-/// DT-11: parent → worker, no payload. `offset` is the range start and `aux`
+/// contract requirement: parent → worker, no payload. `offset` is the range start and `aux`
 /// its length. The worker drops every cached entry overlapping that range.
 pub const MSG_INVALIDATE_REQ: u8 = 11;
 
@@ -179,18 +180,18 @@ pub struct GpuWorkerConfig {
     /// Configured reserve floor, supplied by the sealed policy via
     /// `--reserve-floor` (`ReserveFloorPolicy::min_floor_bytes`).
     ///
-    /// `0` means "no configured floor" (DT-9 case 3) and is safe: the shared
+    /// `0` means "no configured floor" and is safe: the shared
     /// helpers still apply the non-negotiable `capacity.div_ceil(5)` share
     /// before any allocation. Production always passes the sealed
     /// `gpu_reserve_min_mib` and the CLI parser requires the flag, so this
-    /// field can never silently undercut the seal (RF-1, RF-5).
+    /// field can never silently undercut the seal.
     pub reserve_floor_bytes: u64,
-    /// DT-9: compression is **off by default**. The raw cache is the product;
+    /// contract requirement: compression is **off by default**. The raw cache is the product;
     /// the codec is an opt-in accelerator on top of a working raw cache.
     ///
     /// Even when enabled, nothing compresses unless the selected provider
     /// reports a codec capability and the encoded form is strictly smaller
-    /// than the raw payload (DT-10 usefulness gate).
+    /// than the raw payload.
     pub compression_enabled: bool,
 }
 
@@ -199,10 +200,10 @@ impl Default for GpuWorkerConfig {
         Self {
             target_bytes: 4 * 1024 * 1024 * 1024,
             chunk_bytes: 2 * 1024 * 1024,
-            // DT-9 case 3, not a silent floor: `0` keeps only the shared
+            // contract requirement case 3, not a silent floor: `0` keeps only the shared
             // `capacity.div_ceil(5)` share. A `1536 MiB` default here was the
             // superseded PRD mitigation figure and a competing constant the
-            // seal cannot detect (RF-1). Production supplies the sealed
+            // seal cannot detect. Production supplies the sealed
             // `min_floor_bytes` through the required `--reserve-floor` flag.
             reserve_floor_bytes: 0,
             compression_enabled: false,
@@ -239,7 +240,7 @@ impl<P: VramProvider> CacheChunk<'_, P> {
         self.valid_ranges = merged;
     }
 
-    /// Drops every valid sub-range overlapping `[start, end)` (DT-11).
+    /// Drops every valid sub-range overlapping `[start, end)`.
     ///
     /// Remnants outside the hole stay valid, so a partial invalidate keeps the
     /// bytes it did not cover readable and a later read never sees the punched
@@ -276,7 +277,7 @@ pub struct GpuCacheWorker<'p, P: VramProvider + 'p> {
     /// Provider-owned slab backing for the compressed store, one per allocator
     /// slab, in creation order. `slab_index` addresses into this list.
     compressed_slabs: Vec<P::Mem<'p>>,
-    /// Provider-owned scratch for one codec call (DT-4 workspace).
+    /// Provider-owned scratch for one codec call.
     codec_workspace: Option<P::Mem<'p>>,
     /// Compressed page-slab admission. `None` unless compression is enabled
     /// and the budget can hold the staging arena plus one frame.
@@ -315,7 +316,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         if self.disabled || self.config.chunk_bytes == 0 || len == 0 {
             return None;
         }
-        // Read ceiling: refuse **before** any response allocation (DT-4).
+        // Read ceiling: refuse **before** any response allocation.
         // `MAX_READ_LEN` is the private-response bound; a larger request would
         // allocate first and only then discover it cannot be served.
         if len > MAX_READ_LEN {
@@ -370,7 +371,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         if self.disabled || self.config.chunk_bytes == 0 || data.is_empty() {
             return;
         }
-        // DT-6: invalidate overlapping extents **before** the new bytes are
+        // contract requirement: invalidate overlapping extents **before** the new bytes are
         // published, so a reader can never observe a stale extent alongside
         // the replacement.
         if self.config.compression_enabled {
@@ -434,7 +435,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         self.allocate_and_write(chunk_base, chunk_off, data);
     }
 
-    /// Drops every cached entry overlapping `[offset, offset+len)` (DT-11).
+    /// Drops every cached entry overlapping `[offset, offset+len)`.
     ///
     /// The parent emits `MSG_INVALIDATE` when a write-mirror could not be
     /// delivered: the bytes still held for that range are pre-write, so a
@@ -446,7 +447,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         }
         let end = offset.saturating_add(len);
         self.invalidate_device_pages(offset, end);
-        // DT-6/DT-11: drop the compressed index first so no extent can cover
+        // contract requirement/contract requirement: drop the compressed index first so no extent can cover
         // the hole, then punch the raw chunks' valid ranges.
         self.invalidate_compressed_range(offset, end);
         let chunk_bytes = self.config.chunk_bytes as u64;
@@ -492,46 +493,9 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
 
     /// Give clean cache chunks back when other GPU users consume the free buffer.
     /// The durable origin remains authoritative for every evicted range.
+    /// Returns only physically released backing bytes (retained slabs count as 0).
     pub fn reclaim_under_host_pressure(&mut self) -> Result<u64, VramError> {
-        let mut released = 0u64;
-        loop {
-            let budget = self.provider.budget_snapshot()?;
-            let free = if budget.can_admit(0) {
-                budget.available_bytes()
-            } else {
-                0
-            };
-            let required_free = budget
-                .required_free_bytes(self.config.reserve_floor_bytes, RUNTIME_FREE_BUFFER_BYTES);
-            let recovery_free = required_free.max(RUNTIME_RECOVERY_BUFFER_BYTES);
-            if free >= recovery_free {
-                self.pressure_constrained = false;
-            }
-            if free >= required_free {
-                break;
-            }
-            self.pressure_constrained = true;
-            if !self.chunks.is_empty() && self.evict_coldest_chunk() {
-                released = released.saturating_add(self.config.chunk_bytes as u64);
-                continue;
-            }
-            // Device codec buffers are process-scoped. Separate admission
-            // (`required_free`) from hard abort (`hard_abort_floor`, invariant check):
-            // only breaching the hard sealed reserve returns `Busy`.
-            if self.device_codec_reservation != 0 && self.slab_bridge.is_some() {
-                let hard_abort_floor =
-                    budget.required_free_bytes(self.config.reserve_floor_bytes, 0);
-                if free < hard_abort_floor {
-                    return Err(VramError::Busy);
-                }
-                break;
-            }
-            if !self.evict_coldest_chunk() {
-                break;
-            }
-            released = released.saturating_add(self.config.chunk_bytes as u64);
-        }
-        Ok(released)
+        self.reclaim_under_host_pressure_accounting()
     }
 }
 
@@ -706,7 +670,7 @@ pub(super) fn run_gpu_worker_loop_with_worker<'p, P: VramProvider + 'p>(
             MSG_PROMOTE => {
                 worker.handle_promote(hdr.offset, &payload);
             }
-            // DT-11: one-way, no response. Drop every cached entry
+            // contract requirement: one-way, no response. Drop every cached entry
             // overlapping `[offset, offset+aux)`.
             MSG_INVALIDATE_REQ => {
                 worker.handle_invalidate(hdr.offset, u64::from(hdr.aux));
@@ -729,7 +693,7 @@ pub(super) fn run_gpu_worker_loop_with_worker<'p, P: VramProvider + 'p>(
                     eprintln!("[ramsharedd] GPU cache pressure reclamation refused: {error:?}");
                     worker.handle_disable();
                 }
-                // DT-8: one versioned envelope carries the existing GPU budget
+                // contract requirement: one versioned envelope carries the existing GPU budget
                 // telemetry nested beside the cache occupancy sample. Physical
                 // `target_bytes`/`cached_bytes` stay in the frame header and are
                 // never re-derived from the envelope. A sample that does not fit

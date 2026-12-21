@@ -114,7 +114,7 @@ fn small_update_and_promote_complete_within_the_deadline() {
 }
 
 /// A saturated socket must not consume the origin thread and must not
-/// revoke the cache: backpressure queues frames (DT-10), it is not a
+/// revoke the cache: backpressure queues frames, it is not a
 /// broken peer.
 #[test]
 fn saturated_mutation_socket_does_not_block_origin_thread() {
@@ -145,7 +145,7 @@ fn saturated_mutation_socket_does_not_block_origin_thread() {
 
 /// A short write is not a fatal error. The unwritten tail waits in the
 /// pending queue and is completed by a later drain, so the byte stream
-/// stays framed and the cache stays alive (DT-10).
+/// stays framed and the cache stays alive.
 #[test]
 fn partial_mutation_write_completes_the_frame_and_keeps_the_cache_active() {
     let (client_sock, mut worker_sock) = UnixStream::pair().expect("socketpair failed");
@@ -212,7 +212,7 @@ fn partial_mutation_write_completes_the_frame_and_keeps_the_cache_active() {
 
 /// A write-mirror that cannot reach the worker must never be silently
 /// dropped: the worker would keep pre-write bytes and a later Hit would
-/// serve them. While the queue has room the update is queued (DT-10).
+/// serve them. While the queue has room the update is queued.
 #[test]
 fn backpressured_update_is_queued_never_dropped() {
     let (client_sock, _worker_sock) = UnixStream::pair().expect("socketpair failed");
@@ -238,7 +238,7 @@ fn backpressured_update_is_queued_never_dropped() {
 }
 
 /// A dropped `Promote` is not stale data: the range is simply not cached
-/// and a later read is a miss. It must not revoke the cache (DT-10).
+/// and a later read is a miss. It must not revoke the cache.
 #[test]
 fn backpressured_promote_degrades_to_not_cached() {
     let (client_sock, _worker_sock) = UnixStream::pair().expect("socketpair failed");
@@ -261,7 +261,7 @@ fn backpressured_promote_degrades_to_not_cached() {
 
 /// A request written while a mutation frame is mid-stream would corrupt
 /// both frames. The read degrades to a miss — origin is authoritative, so
-/// a miss is the correct answer — and the cache stays alive (DT-10).
+/// a miss is the correct answer — and the cache stays alive.
 #[test]
 fn cache_read_is_a_miss_while_a_mutation_frame_drains() {
     let (client_sock, _worker_sock) = UnixStream::pair().expect("socketpair failed");
@@ -289,7 +289,7 @@ fn cache_read_is_a_miss_while_a_mutation_frame_drains() {
 }
 
 /// The pending backlog is bounded. An `Update` that cannot enter it is
-/// converted to `MSG_INVALIDATE` (DT-11) and the queue never exceeds the
+/// converted to `MSG_INVALIDATE` and the queue never exceeds the
 /// cap — the conversion is not a licence to grow past it.
 #[test]
 fn pending_mutation_backlog_is_bounded() {
@@ -313,12 +313,12 @@ fn pending_mutation_backlog_is_bounded() {
     assert_eq!(
         client.state(),
         CacheState::Active,
-        "the converted invalidate keeps the session alive (DT-11)"
+        "the converted invalidate keeps the session alive"
     );
 }
 
 /// A backpressured `Update` is converted into `MSG_INVALIDATE` for exactly
-/// its range and the cache session stays `Active` (DT-11). The worker
+/// its range and the cache session stays `Active`. The worker
 /// therefore drops pre-write coverage there and a later read is a miss,
 /// without throwing away every unrelated hot range.
 #[test]
@@ -340,7 +340,7 @@ fn backpressured_update_invalidates_its_range_and_stays_active() {
     assert_eq!(
         client.state(),
         CacheState::Active,
-        "the invalidate keeps the cache session alive (DT-11)"
+        "the invalidate keeps the cache session alive"
     );
     assert_eq!(
         client.pending_frame.len(),
@@ -569,7 +569,7 @@ fn codec_timeout_falls_back_to_origin() {
     }
 
     // A worker that accepts the read request and never answers: the decoder
-    // is stuck in a driver call that DT-3 explicitly cannot preempt.
+    // is stuck in a driver call that contract requirement explicitly cannot preempt.
     let (client_sock, mut worker_sock) = UnixStream::pair().expect("socketpair failed");
     let stalled = std::thread::spawn(move || {
         let mut request = [0u8; FRAME_HEADER_LEN];
@@ -635,4 +635,105 @@ fn default_read_timeout_covers_codec_latency_and_caps_promotes() {
     assert_eq!(&out, b"pong");
     assert_eq!(client.state(), CacheState::Active);
     worker.join().unwrap();
+}
+
+#[test]
+fn cancel_full_queue_without_stale_update() {
+    let (client_sock, _worker_sock) = UnixStream::pair().unwrap();
+    let mut client = IpcCacheClient::new(client_sock, Duration::from_millis(20), 1024 * 1024);
+    saturate_with_updates(&mut client);
+    fill_pending_to(&mut client, MAX_PENDING_MUTATION_BYTES);
+    assert_eq!(client.pending_frame.len(), MAX_PENDING_MUTATION_BYTES);
+
+    // Offering an update when the queue is full must never accept a stale partial
+    // write: it defers invalidation and forces reads to miss.
+    assert_eq!(client.update(0x4000, &[0x77; 4096]), CacheMutation::Skipped);
+    assert_eq!(client.read(0x4000, &mut [0u8; 16]), CacheRead::Miss);
+
+    // Cancelling / failing the client clears pending bytes, shrinks oversized
+    // retained buffer capacity, and blocks any stale read from succeeding.
+    client.fail("explicit cancel on full queue");
+    assert!(client.pending_frame.is_empty());
+    assert!(
+        client.pending_frame.capacity() <= pending_queue::MAX_RETAINED_PENDING_CAPACITY,
+        "retained capacity {} exceeded ceiling",
+        client.pending_frame.capacity()
+    );
+    assert_eq!(client.state(), CacheState::Unavailable);
+    assert_eq!(client.read(0x4000, &mut [0u8; 16]), CacheRead::Miss);
+}
+
+#[test]
+fn short_writes_preserve_exact_frame_order() {
+    struct ShortWriter {
+        step: usize,
+        out: Vec<u8>,
+        calls: usize,
+    }
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls.is_multiple_of(5) {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "simulated pushback"));
+            }
+            let take = buf.len().min(self.step);
+            self.out.extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut queue = PendingFrameQueue::new();
+    let mut expected = Vec::new();
+    for seq in 1..=64u64 {
+        let payload = vec![(seq & 0xff) as u8; 4096];
+        let hdr = FrameHeader {
+            msg_type: MSG_UPDATE,
+            status: STATUS_OK,
+            correlation_id: seq,
+            offset: seq * 4096,
+            payload_len: payload.len() as u32,
+            aux: 0,
+        };
+        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&hdr.encode());
+        frame.extend_from_slice(&payload);
+        queue.extend_from_slice(&frame);
+        expected.extend_from_slice(&frame);
+    }
+
+    let mut writer = ShortWriter {
+        step: 137,
+        out: Vec::with_capacity(expected.len()),
+        calls: 0,
+    };
+    let mut saw_pending = false;
+    loop {
+        match drain_pending_writer(&mut writer, &mut queue).expect("short write drain") {
+            DrainOutcome::Pending => {
+                saw_pending = true;
+                assert!(!queue.is_empty());
+            }
+            DrainOutcome::Empty => {
+                assert!(queue.is_empty());
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_pending,
+        "must distinguish WouldBlock Pending from Empty"
+    );
+    assert_eq!(
+        writer.out, expected,
+        "every frame byte must arrive in exact FIFO order"
+    );
+    assert!(
+        queue.compactions() <= 8,
+        "head-cursor queue must avoid quadratic compaction shifts, saw {}",
+        queue.compactions()
+    );
+    assert!(queue.capacity() <= pending_queue::MAX_RETAINED_PENDING_CAPACITY);
 }

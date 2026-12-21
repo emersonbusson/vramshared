@@ -8,7 +8,8 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::super::classify::observation_sample_is_stale;
 use super::super::i18n::{
-    Language, pressure_class, pressure_label, reason_label, status_label, text,
+    DashboardPhrase, Language, dashboard_phrase, pressure_class, pressure_label, reason_label,
+    status_label, text,
 };
 use super::super::model::{MemoryScope, Observation};
 use super::super::render::{DashboardMetadata, format_uptime_seconds};
@@ -118,7 +119,11 @@ pub(super) fn draw_header(
             "{}: {overall_label}{cause}   {}: {swap}   {}: {cache_label}",
             text.overall,
             pick(language, "RamShared swap", "Swap RamShared"),
-            text.cache_gpu
+            if cache.pooled.is_some() {
+                dashboard_phrase(language, DashboardPhrase::IndependentGpuCacheLabel)
+            } else {
+                text.cache_gpu
+            }
         )),
         Line::from(format!(
             "{}: {origin}   {}: {pressure} [p]",

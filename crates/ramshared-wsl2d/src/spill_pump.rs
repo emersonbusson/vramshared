@@ -6,7 +6,7 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/spill_pump.rs
 /*
- * RamShared - the zram spill pump (SPEC zram-writeback-vram-tier, DT-8).
+ * RamShared - the zram spill pump.
  *
  * The writeback topology: zram holds the tier's swap pages and spills the
  * compressed cold ones to the tier device. This kernel writes to the
@@ -181,27 +181,27 @@ fn canonical_device_name(device: &str) -> &str {
     device.trim().rsplit('/').next().unwrap_or(device.trim())
 }
 
-/// DT-9: the floor applies only to a cycle that wrote at least 90% of its
+/// contract requirement: the floor applies only to a cycle that wrote at least 90% of its
 /// budget. A smaller cycle is `underfilled`, not a throughput failure.
 pub const FULL_BUDGET_PERCENT: u64 = 90;
 
-/// DT-9: the measured floor for a full-budget cycle (the measured band is
+/// contract requirement: the measured floor for a full-budget cycle (the measured band is
 /// 29–33 MiB/s at a 32 MiB cycle).
 pub const DEFAULT_RATE_FLOOR_KIB_PER_S: u64 = 5 * 1024;
 
-/// DT-9: one cycle over this ceiling stops the pump.
+/// contract requirement: one cycle over this ceiling stops the pump.
 pub const DEFAULT_HARD_CEILING: Duration = Duration::from_secs(30);
 
-/// DT-9: consecutive slow full-budget cycles before the pump stops.
+/// contract requirement: consecutive slow full-budget cycles before the pump stops.
 pub const DEFAULT_SLOW_CYCLES_BEFORE_STOP: u8 = 3;
 
-/// DT-10: the only pump-status surface.
+/// contract requirement: the only pump-status surface.
 pub const PUMP_HEALTH_PATH: &str = "/run/ramshared/pump-health.json";
 
-/// DT-10: the document is bounded so a reader can refuse a runaway writer.
+/// contract requirement: the document is bounded so a reader can refuse a runaway writer.
 pub const PUMP_HEALTH_MAX_BYTES: usize = 4096;
 
-/// DT-10: schema 1 (additive fields would bump it).
+/// contract requirement: schema 1 (additive fields would bump it).
 pub const PUMP_HEALTH_SCHEMA_VERSION: u32 = 1;
 
 /// How many cycle durations feed the p99. Bounded memory: the health
@@ -223,7 +223,7 @@ pub enum PumpState {
     Degraded,
 }
 
-/// DT-10: absent means not measured, never zero. Every rate/count is
+/// contract requirement: absent means not measured, never zero. Every rate/count is
 /// nullable so a reader can tell "wrote nothing" from "did not measure".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PumpHealth {
@@ -256,7 +256,7 @@ impl PumpHealth {
 }
 
 /// One measured cycle: the `bd_stat` write delta and the duration of the
-/// `writeback` sysfs write (DT-9). `wrote_kib` is `None` when the kernel
+/// `writeback` sysfs write. `wrote_kib` is `None` when the kernel
 /// does not expose `bd_stat`; that is not the same fact as zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PumpCycleSample {
@@ -268,7 +268,7 @@ pub struct PumpCycleSample {
     pub over_ceiling: bool,
 }
 
-/// The stop policy (DT-9). Pure data so a drill can tighten the floor or
+/// The stop policy. Pure data so a drill can tighten the floor or
 /// the ceiling without a kernel. The slow-cycle count is the pinned three
 /// (`stop_after_three_slow_cycles`) and is not tunable per host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,7 +286,7 @@ impl Default for PumpPolicy {
     }
 }
 
-/// DT-9: three consecutive slow cycles stop the pump. Pure so the threshold
+/// contract requirement: three consecutive slow cycles stop the pump. Pure so the threshold
 /// is provable without time or a tier.
 pub fn stop_after_three_slow_cycles(consecutive_slow_cycles: u8) -> bool {
     consecutive_slow_cycles >= DEFAULT_SLOW_CYCLES_BEFORE_STOP
@@ -368,7 +368,7 @@ where
     .0
 }
 
-/// Run one tick and measure its cycle (DT-9): the `bd_stat` write delta
+/// Run one tick and measure its cycle: the `bd_stat` write delta
 /// across the `writeback` write and the write's duration. The clock is a
 /// closure so the measurement is deterministic in tests; production passes
 /// `Instant::now().elapsed()`.
@@ -458,7 +458,7 @@ where
     )
 }
 
-/// DT-9: classify one cycle. The floor is applied only when the delta is at
+/// contract requirement: classify one cycle. The floor is applied only when the delta is at
 /// least 90% of the budget; an absent counter yields no throughput fact.
 fn measure_cycle(
     before: Option<u64>,
@@ -518,7 +518,7 @@ fn p99_cycle_ms(cycles: &VecDeque<u64>) -> Option<u64> {
 }
 
 /// The runner and its health, without a thread. Each `step` is one cycle;
-/// a stop is sticky and never retried (DT-8).
+/// a stop is sticky and never retried.
 pub struct PumpRunner {
     config: PumpConfig,
     policy: PumpPolicy,
@@ -561,7 +561,7 @@ impl PumpRunner {
 
     /// Idempotent explicit stop. It never joins the thread and never
     /// touches the tier. The daemon's shutdown path drops the thread
-    /// instead of waiting for it (DT-8); this is the in-process contract.
+    /// instead of waiting for it; this is the in-process contract.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn stop(&mut self) {
         if !self.stopped {
@@ -570,7 +570,6 @@ impl PumpRunner {
         }
     }
 
-    /// Run at most one cycle at the base schedule; returns whether the pump must stop.
     #[cfg(test)]
     pub fn step<W, R, N>(&mut self, write: W, read_counter: R, now: N) -> bool
     where
@@ -578,14 +577,36 @@ impl PumpRunner {
         R: Fn(&Path) -> Option<u64>,
         N: FnMut() -> Duration,
     {
-        self.step_with_utilization(None, write, read_counter, now)
+        self.step_with_utilization_and_psi(
+            None,
+            psi_gate::PsiObservation::fresh(0.0),
+            write,
+            read_counter,
+            now,
+        )
     }
 
-    /// Run at most one cycle using the pressure-adaptive schedule for the
-    /// observed zram utilization percentage.
+    /// Run at most one cycle sampling memory PSI once per tick (`contract requirement`).
     pub fn step_with_utilization<W, R, N>(
         &mut self,
         zram_util_pct: Option<u8>,
+        write: W,
+        read_counter: R,
+        now: N,
+    ) -> bool
+    where
+        W: FnMut(&Path, &str) -> io::Result<String>,
+        R: Fn(&Path) -> Option<u64>,
+        N: FnMut() -> Duration,
+    {
+        let psi = psi_gate::sample_memory_psi();
+        self.step_with_utilization_and_psi(zram_util_pct, psi, write, read_counter, now)
+    }
+
+    pub fn step_with_utilization_and_psi<W, R, N>(
+        &mut self,
+        zram_util_pct: Option<u8>,
+        psi: psi_gate::PsiObservation,
         mut write: W,
         read_counter: R,
         mut now: N,
@@ -598,59 +619,21 @@ impl PumpRunner {
         if self.stopped {
             return true;
         }
-        let schedule = adaptive::EffectiveSchedule::for_utilization(&self.config, zram_util_pct);
+        let (cfg, rate) = (&self.config, self.health.effective_mib_per_s);
+        let schedule =
+            adaptive::EffectiveSchedule::for_utilization_and_rate(cfg, zram_util_pct, rate);
         self.next_interval = schedule.interval;
         let effective = schedule.apply_to(&self.config);
-        let (outcome, sample) = if self.two_phase.is_active() {
-            self.two_phase.step(
-                &effective,
-                &self.policy,
-                &mut write,
-                &read_counter,
-                &mut now,
-            )
-        } else {
-            // On real Linux sysfs, enforce the per-cycle budget before any
-            // writeback trigger when `writeback_limit_enable` is present.
-            if let Some(zdev) = effective.target() {
-                let name = zdev.rsplit('/').next().unwrap_or(&zdev);
-                if effective
-                    .sys_block_root
-                    .join(name)
-                    .join("writeback_limit_enable")
-                    .exists()
-                    && let Err(error) = two_phase::enable_writeback_limit(&zdev, &mut write)
-                {
-                    let fail = TickOutcome {
-                        writeback: WritebackOutcome::Failed(error),
-                        written: 0,
-                        idle_fallback: false,
-                    };
-                    report(&fail, &mut self.warned_fallback);
-                    self.apply(&fail.writeback, None);
-                    return self.stopped;
-                }
-            }
-            let (direct_outcome, direct_sample) = two_phase::tick_direct_huge_and_idle(
-                &effective,
-                &self.policy,
-                &mut write,
-                &read_counter,
-                &mut now,
-            );
-            if direct_outcome.writeback == WritebackOutcome::ProactiveUnavailable {
-                self.two_phase.activate();
-                self.two_phase.step(
-                    &effective,
-                    &self.policy,
-                    &mut write,
-                    &read_counter,
-                    &mut now,
-                )
-            } else {
-                (direct_outcome, direct_sample)
-            }
-        };
+        let pages_per_sec = rate.map(|mib| u64::from(mib).saturating_mul(256));
+        let allowance = psi_gate::decide_timed(psi, effective.budget_pages, pages_per_sec);
+        let (outcome, sample) = self.two_phase.run_tick_gated(
+            &effective,
+            &self.policy,
+            allowance,
+            &mut write,
+            &read_counter,
+            &mut now,
+        );
         report(&outcome, &mut self.warned_fallback);
         self.apply(&outcome.writeback, sample.as_ref());
         self.stopped
@@ -660,7 +643,7 @@ impl PumpRunner {
         match outcome {
             WritebackOutcome::NoTarget | WritebackOutcome::ProactiveUnavailable => {}
             WritebackOutcome::Failed(_) => {
-                // DT-8: one non-budget failure is enough. Never retry into a
+                // contract requirement: one non-budget failure is enough. Never retry into a
                 // dead tier and never unbind the backing device.
                 self.health.state = PumpState::TierLost;
                 self.stopped = true;
@@ -683,7 +666,7 @@ impl PumpRunner {
             .effective_kib_per_s
             .map(|kib| u32::try_from(kib / 1024).unwrap_or(u32::MAX));
         if sample.over_ceiling {
-            // DT-9: one cycle over the ceiling stops the pump. The tier may
+            // contract requirement: one cycle over the ceiling stops the pump. The tier may
             // still be alive; this is a degraded pump, not a teardown.
             self.health.state = PumpState::Degraded;
             self.stopped = true;
@@ -716,7 +699,7 @@ pub fn render_health_json(health: &PumpHealth) -> io::Result<String> {
     Ok(body)
 }
 
-/// DT-10: atomic replace at 0644. A symlink at either the target or the
+/// contract requirement: atomic replace at 0644. A symlink at either the target or the
 /// temporary path is refused rather than followed.
 pub fn write_health(path: &Path, health: &PumpHealth) -> io::Result<()> {
     let body = render_health_json(health)?;
@@ -768,7 +751,7 @@ pub fn report(outcome: &TickOutcome, warned_fallback: &mut bool) {
     }
 }
 
-/// DT-8/DT-10: spawn the pump thread. The sink receives the health after
+/// contract requirement/contract requirement: spawn the pump thread. The sink receives the health after
 /// every cycle (the first sample is after the first tick) and is called
 /// once after a stop. The thread is detached: the caller drops the handle
 /// and shutdown never joins it.
@@ -793,6 +776,7 @@ where
 }
 
 pub mod adaptive;
+pub mod psi_gate;
 mod two_phase;
 
 #[cfg(test)]

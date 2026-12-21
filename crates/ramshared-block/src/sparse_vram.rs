@@ -31,7 +31,7 @@ pub struct SparseVramConfig<'p> {
     pub capacity: u64,
     pub chunk_bytes: u64,
     pub block_size: u32,
-    /// The one configured-reserve authority (DT-1). Resolved once at startup
+    /// The one configured-reserve authority. Resolved once at startup
     /// and passed by value to every admission surface.
     pub reserve_policy: ReserveFloorPolicy,
     pub commit_cap_bytes: Option<u64>,
@@ -52,7 +52,7 @@ pub struct SparseVramBackend<'p, P: VramProvider + 'p> {
     chunk_bytes: u64,
     block_size: u32,
     /// Never allocate if `mem_info.free < reserve_floor + chunk` (keep GPU headroom).
-    /// The one configured-reserve authority (DT-1).
+    /// The one configured-reserve authority.
     reserve_policy: ReserveFloorPolicy,
     /// Hard cap on sum of Live chunks (≤ capacity). Protects 6 GiB cards from full fill.
     commit_cap_bytes: u64,
@@ -225,7 +225,7 @@ impl<'p, P: VramProvider + 'p> SparseVramBackend<'p, P> {
     ///
     /// `free_floor_bytes` must be the shared three-term floor from
     /// `enforced_free_floor_from_configured` — the same value admission uses
-    /// (DT-5). Callers must not pass the configured reserve alone.
+    ///. Callers must not pass the configured reserve alone.
     ///
     /// Returns bytes freed. Never frees when `nbd_used_kb > 0` (corruption class).
     pub fn try_reclaim(
@@ -289,7 +289,7 @@ impl<'p, P: VramProvider + 'p> SparseVramBackend<'p, P> {
         }
         // Free-floor: never take the last reserve of GPU (desktop/game headroom).
         //
-        // DT-5 of `gpu-reserve-floor-authority`: the threshold is the shared
+        // contract requirement of `gpu-reserve-floor-authority`: the threshold is the shared
         // three-term floor `required_free_bytes(configured, RUNTIME_FREE_BUFFER_BYTES)`,
         // not the configured reserve alone. Before this, the sparse tier dropped
         // both the 20% capacity share and the 640 MiB runtime buffer — the most
@@ -483,7 +483,7 @@ pub fn idle_free_secs_from_env() -> u64 {
         .clamp(1, 3600)
 }
 
-/// Sealed manifest literals for the configured reserve (DT-3).
+/// Sealed manifest literals for the configured reserve.
 ///
 /// Re-exported from `ramshared_vram::reserve_policy` — the single authority.
 /// A path that has no manifest yet still enforces the sealed values instead of
@@ -501,7 +501,7 @@ pub fn sealed_reserve_policy() -> ReserveFloorPolicy {
     ReserveFloorPolicy::sealed()
 }
 
-/// Sealed authority raised only by an environment override (DT-8).
+/// Sealed authority raised only by an environment override.
 ///
 /// Errors when the override is below the seal or the two documented names
 /// disagree. Callers must fail closed — never clamp, never pick one.
@@ -514,7 +514,7 @@ pub fn sealed_reserve_policy_from_env()
 
 /// Raise-only override input in MiB, or `None` when neither name is set.
 ///
-/// No default and no clamp (DT-8): an operator may be more conservative than
+/// No default and no clamp: an operator may be more conservative than
 /// the seal, never less, and the resolver is what enforces that.
 pub fn reserve_floor_override_mib() -> Option<u64> {
     std::env::var("RAMSHARED_MIN_VRAM_FREE_MIB")

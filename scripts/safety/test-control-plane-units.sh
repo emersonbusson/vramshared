@@ -65,9 +65,12 @@ awk '
 if grep -Fqx 'ManagedOOMMemoryPressure=kill' "$control"; then
   printf 'control slice must not be an oomd kill candidate\n' >&2; exit 1
 fi
-for text in '[Slice]' 'CPUWeight=50' 'IOWeight=50' 'TasksMax=8192' 'ManagedOOMMemoryPressure=kill' 'ManagedOOMMemoryPressureLimit=10%'; do
+for text in '[Slice]' 'CPUWeight=50' 'IOWeight=50' 'TasksMax=8192' 'ManagedOOMMemoryPressure=auto'; do
   require_text "$workloads" "$text"
 done
+if grep -Eq '^ManagedOOM(MemoryPressure|Swap)=kill$' "$workloads"; then
+  printf 'managed workload slice must not trigger systemd-oomd kills\n' >&2; exit 1
+fi
 grep -Fq 'MemTotal-bound drop-in' "$workloads" || {
   printf 'workload slice lacks the guest-size-aware staging contract\n' >&2; exit 1;
 }
@@ -88,7 +91,7 @@ for text in \
   'TimeoutStopSec=infinity'; do
   require_text "$cascade" "$text"
 done
-# DT-9: `boot` exits 0 after arming. Under Type=simple that exit is a stop,
+# contract requirement: `boot` exits 0 after arming. Under Type=simple that exit is a stop,
 # which runs ExecStop and disarms the cascade it just armed.
 if grep -Eq '^Type=simple$' "$cascade"; then
   printf 'cascade unit must not be Type=simple: boot is a one-shot armer\n' >&2; exit 1
@@ -198,7 +201,7 @@ done
 require_text "$host_gate_unit" 'Slice=ramshared-control.slice'
 require_text "$host_gate_unit" 'Wants=ramshared-cascade-health.service'
 require_text "$host_gate_unit" 'After=local-fs.target ramshared-cascade-health.service'
-# DT-4/DT-14: the main process must return the classifier's refusal before
+# contract requirement/contract requirement: the main process must return the classifier's refusal before
 # any best-effort preparation. The gate still runs after a failed preparation.
 start_prefix="ExecStart=/bin/sh -ec '"
 host_gate_start=$(grep -F "$start_prefix" "$host_gate_unit")
@@ -211,7 +214,7 @@ printf '%s\n' 'PASS host_gate_unit_attaches_the_sealed_origin_before_verifying_i
 printf '%s\n' 'PASS host_gate_prepares_the_guardian_producer_without_ranking_above_the_gate'
 printf '%s\n' 'PASS host_gate_prepare_lines_never_outrank_verification'
 printf '%s\n' 'PASS hardware_check_precedes_host_preparation'
-# DT-14: `StartLimitIntervalSec`/`StartLimitBurst` are [Unit] settings. In
+# contract requirement: `StartLimitIntervalSec`/`StartLimitBurst` are [Unit] settings. In
 # [Service] systemd ignores both, which makes the restart loop unbounded. A
 # hardware refusal (exit 78) is deterministic and must not be retried.
 unit_section=$(awk '/^\[Unit\]/{inside=1;next}/^\[/{inside=0}inside' "$host_gate_unit")
@@ -318,7 +321,7 @@ printf '%s\n' 'PASS host_gate_main_process_preserves_hardware_and_transient_exit
 mkdir -p "$guardian_fixture/windows/safe-mode" "$guardian_fixture/windows/guardian-state" \
   "$guardian_fixture/run/ramshared"
 
-# DT-4/DT-5: the gate consumes the classifier's document instead of minting
+# contract requirement/contract requirement: the gate consumes the classifier's document instead of minting
 # `clean` itself. The fixture is the same shape the classifier writes.
 write_hardware_health_fixture() {
   local verdict=$1

@@ -34,8 +34,8 @@ use crate::installed_image::valid_sha256;
 mod active_slice;
 pub(super) mod update;
 
-pub(super) use active_slice::check_slice_before_drain;
 use active_slice::preserves_active_workloads_slice;
+pub(super) use active_slice::{check_install_units, check_slice_before_drain};
 
 pub(super) const WORKLOADS_SLICE_UNIT: &str = "ramshared-workloads.slice";
 pub(super) const MANAGED_UNITS: [&str; 5] = [
@@ -247,7 +247,7 @@ pub(crate) fn parse_legacy_unit_approval(raw: &str) -> Result<LegacyUnitApproval
     })
 }
 
-fn check_units_inactive_and_disabled(
+pub(super) fn check_units_inactive_and_disabled(
     host: &dyn UnitHost,
     allow_active_slice: bool,
 ) -> Result<(), CustomerError> {
@@ -318,24 +318,6 @@ enum PriorUnitSpec {
     Absent,
     OwnedPrior(Vec<u8>),
     Legacy { bytes: Vec<u8>, hash: String },
-}
-
-pub(super) fn check_install_units(
-    host: &dyn UnitHost,
-    release_root: &Path,
-    prior_release_root: Option<&Path>,
-    product_root: &Path,
-    systemd_dir: &Path,
-    approvals: &[LegacyUnitApproval],
-) -> Result<(), CustomerError> {
-    let plans = plan_units(
-        release_root,
-        prior_release_root,
-        product_root,
-        systemd_dir,
-        approvals,
-    )?;
-    check_units_inactive_and_disabled(host, preserves_active_workloads_slice(&plans))
 }
 
 pub(super) fn validate_unit_plan(

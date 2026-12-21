@@ -60,25 +60,42 @@ resolve_checkpatch() {
 
 provision_checkpatch() {
   mkdir -p "$CACHE_DIR"
-  local dest="$CACHE_DIR/checkpatch.pl"
+  local stage_dir
+  stage_dir=$(mktemp -d "$CACHE_DIR/.checkpatch-provision.XXXXXX")
+  local staged_checkpatch="$stage_dir/checkpatch.pl"
+  local staged_spelling="$stage_dir/spelling.txt"
+  local staged_const_structs="$stage_dir/const_structs.checkpatch"
+  local -a download=(curl -sSfL --connect-timeout 10 --max-time 15)
   echo "  Downloading checkpatch.pl from $CHECKPATCH_URL ..."
-  if ! curl -sSfL "$CHECKPATCH_URL" -o "$dest"; then
-    rm -f "$dest"
+  if ! "${download[@]}" "$CHECKPATCH_URL" -o "$staged_checkpatch" ||
+      [[ ! -s "$staged_checkpatch" ]] || ! grep -q 'use strict' "$staged_checkpatch"; then
+    rm -rf -- "$stage_dir"
     echo "FAIL: could not obtain checkpatch.pl from $CHECKPATCH_URL." >&2
     echo "      The gate will not run without it, and will not pretend it did." >&2
     exit 1
   fi
-  if [[ ! -s "$dest" ]] || ! grep -q 'use strict' "$dest"; then
-    rm -f "$dest"
-    echo "FAIL: the fetched checkpatch.pl is not a usable script." >&2
+  if ! "${download[@]}" "$SPELLING_URL" -o "$staged_spelling" ||
+      [[ ! -s "$staged_spelling" ]]; then
+    rm -rf -- "$stage_dir"
+    echo "FAIL: could not obtain a non-empty spelling list from $SPELLING_URL." >&2
     exit 1
   fi
-  chmod +x "$dest"
-  curl -sSfL "$SPELLING_URL" -o "$CACHE_DIR/spelling.txt" 2>/dev/null \
-    || touch "$CACHE_DIR/spelling.txt"
-  curl -sSfL "$CONST_STRUCTS_URL" -o "$CACHE_DIR/const_structs.checkpatch" 2>/dev/null \
-    || touch "$CACHE_DIR/const_structs.checkpatch"
-  echo "  Provisioned $dest"
+  if ! "${download[@]}" "$CONST_STRUCTS_URL" -o "$staged_const_structs" ||
+      [[ ! -s "$staged_const_structs" ]]; then
+    rm -rf -- "$stage_dir"
+    echo "FAIL: could not obtain a non-empty const-struct list from $CONST_STRUCTS_URL." >&2
+    exit 1
+  fi
+  if ! chmod +x "$staged_checkpatch" ||
+      ! mv -- "$staged_checkpatch" "$CACHE_DIR/checkpatch.pl" ||
+      ! mv -- "$staged_spelling" "$CACHE_DIR/spelling.txt" ||
+      ! mv -- "$staged_const_structs" "$CACHE_DIR/const_structs.checkpatch"; then
+    rm -rf -- "$stage_dir"
+    echo "FAIL: could not install the complete checkpatch tool set in $CACHE_DIR." >&2
+    exit 1
+  fi
+  rmdir -- "$stage_dir"
+  echo "  Provisioned checkpatch.pl and its required support files in $CACHE_DIR"
 }
 
 if [[ "${1:-}" == "--provision" ]]; then
@@ -190,7 +207,12 @@ UNACCEPTED=0
 
 for f in "${TARGET_FILES[@]}"; do
   echo "  Checking $f ..."
-  OUTPUT=$(perl "$CHECKPATCH_PATH" --no-tree --strict --show-types -f "$f" 2>&1) || true
+  FINDINGS_BEFORE=$((ERRORS + ACCEPTED + UNACCEPTED))
+  if OUTPUT=$(perl "$CHECKPATCH_PATH" --no-tree --strict --show-types -f "$f" 2>&1); then
+    CHECKPATCH_STATUS=0
+  else
+    CHECKPATCH_STATUS=$?
+  fi
   while IFS=$'\t' read -r type src; do
     [[ -n "$type" ]] || continue
     echo "  $type"
@@ -209,6 +231,13 @@ for f in "${TARGET_FILES[@]}"; do
         ;;
     esac
   done < <(printf '%s\n' "$OUTPUT" | findings_from)
+  FINDINGS_AFTER=$((ERRORS + ACCEPTED + UNACCEPTED))
+  if (( CHECKPATCH_STATUS > 1 ||
+        (CHECKPATCH_STATUS == 1 && FINDINGS_AFTER == FINDINGS_BEFORE) )); then
+    echo "FAIL: checkpatch.pl exited unexpectedly with status $CHECKPATCH_STATUS for $f." >&2
+    echo "$OUTPUT" >&2
+    exit 1
+  fi
 done
 
 echo "  Summary: $ERRORS error(s), $ACCEPTED accepted warning(s), $UNACCEPTED unaccepted warning(s) across ${#TARGET_FILES[@]} files."

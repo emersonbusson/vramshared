@@ -6,15 +6,15 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/customer/service.rs
-//! Boot-policy consent and the decision it authorises (ITEM-6).
+//! Boot-policy consent and the decision it authorises.
 //!
-//! PRD RF-6: boot policy is **optional and separate**. Installing a package or
+//! PRD contract requirement: boot policy is **optional and separate**. Installing a package or
 //! saving a setup never enables boot. A boot opt-in retains fresh readiness —
 //! it records a policy, not a capability snapshot — and it never keeps WSL
 //! alive by assertion. PRD line: "User enables boot separately: policy is
 //! recorded; later startup still checks current capabilities and safety."
 //!
-//! DT-5 / DT-9: this module owns the **decision** only. The canonical sealed
+//! contract requirement / contract requirement: this module owns the **decision** only. The canonical sealed
 //! unit and its lifecycle stay with [`crate::cascade::boot`] and the existing
 //! activation owner; there is no second activation surface here and no
 //! `systemctl` call. Enable changes what a future boot may do. Disable changes
@@ -131,7 +131,7 @@ pub(crate) enum BootPolicy {
     /// A future boot must not activate the cascade.
     Off,
     /// A future boot may activate the cascade. Startup still re-checks current
-    /// capabilities and safety (RF-6); this is not a pinned readiness.
+    /// capabilities and safety; this is not a pinned readiness.
     On,
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn plan_boot_policy(
                 });
             }
 
-            // RF-6 keeps readiness fresh rather than pinned, but an opt-in
+            // contract requirement keeps readiness fresh rather than pinned, but an opt-in
             // recorded while the surface is already known blocked would be a
             // boot that every startup refuses. Refuse now instead of
             // installing a known-bad policy.
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(off, off_with_stray_grant);
     }
 
-    /// RF-6 keeps readiness fresh. An opt-in recorded while the surface is
+    /// contract requirement keeps readiness fresh. An opt-in recorded while the surface is
     /// already blocked would be a boot every startup refuses, so enable is
     /// refused rather than installing a known-bad policy. Disable is still
     /// available and still touches nothing.

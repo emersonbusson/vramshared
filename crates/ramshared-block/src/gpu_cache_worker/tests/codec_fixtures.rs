@@ -9,13 +9,14 @@ use super::super::*;
 use super::raw_fixtures::*;
 use super::*;
 
-/// A provider that reports the deterministic fake codec (DT-2).
+/// A provider that reports the deterministic fake codec.
 ///
 /// `free` is shared so a test can publish under headroom and then drop the
 /// live free level to model an external GPU workload.
 pub(super) struct CodecProvider {
     pub(super) total: u64,
     pub(super) free: Arc<AtomicU64>,
+    pub(super) stale_budget: std::sync::atomic::AtomicBool,
     pub(super) live_allocations: Arc<AtomicUsize>,
     pub(super) codec: FakeCodec,
 }
@@ -25,6 +26,7 @@ impl CodecProvider {
         Self {
             total,
             free: Arc::new(AtomicU64::new(free)),
+            stale_budget: std::sync::atomic::AtomicBool::new(false),
             live_allocations: Arc::new(AtomicUsize::new(0)),
             codec: FakeCodec::new(),
         }
@@ -55,10 +57,11 @@ impl VramProvider for CodecProvider {
     }
 
     fn budget_snapshot(&self) -> Result<GpuBudgetSnapshot, VramError> {
-        Ok(trusted_test_budget(
-            self.free.load(Ordering::SeqCst),
-            self.total,
-        ))
+        let mut budget = trusted_test_budget(self.free.load(Ordering::SeqCst), self.total);
+        if self.stale_budget.load(Ordering::SeqCst) {
+            budget.sampled_at -= Duration::from_secs(60);
+        }
+        Ok(budget)
     }
 
     fn cache_codec(&self) -> Option<&dyn GpuCacheCodec<Self::Mem<'_>>> {
@@ -66,7 +69,7 @@ impl VramProvider for CodecProvider {
     }
 }
 
-/// A provider whose budget snapshot is stale (DT-4 admission refusal).
+/// A provider whose budget snapshot is stale.
 pub(super) struct StaleBudgetProvider {
     pub(super) total: u64,
     pub(super) free: u64,
@@ -141,7 +144,7 @@ impl VramProvider for NoBudgetProvider {
     }
 }
 
-/// A provider whose codec fails every operation (DT-11 fault injection).
+/// A provider whose codec fails every operation.
 pub(super) struct FaultyCodec;
 
 impl GpuCacheCodec<FakeMem> for FaultyCodec {

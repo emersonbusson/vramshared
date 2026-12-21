@@ -18,21 +18,16 @@ use ramshared_vram::{
 
 use crate::compressed_cache::{
     CacheEntry, CacheRepresentation, MAX_EXTENT_LEN, ReadCoverage, SlabSpan, VramSpanAllocator,
-    invalidate_overlaps, read_coverage, split_extent,
+    insert_sorted_entry, invalidate_overlaps, read_coverage_sorted, split_extent,
 };
 use crate::gpu_worker_slab_bridge::GpuWorkerSlabBridge;
 
 use super::{GpuCacheWorker, GpuWorkerConfig, RUNTIME_FREE_BUFFER_BYTES};
 
-/// Codec-operation sub-deadline inside the 180 ms cache-read budget (DT-3).
-///
-/// Bounds **admission and inter-step continuation only**. It cannot preempt a
-/// blocked driver call: a provider call that never returns is already outside
-/// what this worker can bound, and claiming otherwise would be a false
-/// guarantee. A codec step that exceeds its slice reports `TimedOut` and the
-/// raw path or a miss serves instead (DT-11).
+/// Codec sub-deadline inside the 180 ms cache-read budget (`contract requirement`): bounds admission and
+/// inter-step continuation only (cannot preempt a blocked driver call); falls back to raw/miss (`contract requirement`).
 pub const CODEC_SUBDEADLINE: Duration = ramshared_vram::device_codec::CODEC_SUBDEADLINE;
-/// Overall cache-read budget the codec sub-deadline sits inside (DT-3).
+/// Overall cache-read budget the codec sub-deadline sits inside.
 pub const CACHE_READ_BUDGET: Duration = Duration::from_millis(180);
 
 fn codec_error_text(error: &CodecError) -> String {
@@ -42,27 +37,17 @@ fn codec_error_text(error: &CodecError) -> String {
     }
 }
 
-/// Extent index for the optional compressed representation (DT-4..DT-7).
-///
-/// Lives alongside the raw chunk map: when compression is disabled or
-/// unsupported this store stays empty and the raw path is the whole product
-/// (DT-9). Codec faults drop compressed entries only and never touch the raw
-/// chunks (DT-11).
+/// Optional compressed extent index (`contract requirement..contract requirement`): empty when disabled (`contract requirement`); faults never touch raw (`contract requirement`).
 pub(super) struct CompressedStore {
     pub(super) entries: Vec<CacheEntry>,
     pub(super) allocator: VramSpanAllocator,
+    max_entry_len: u64,
     generation: u64,
-    /// Codec faults observed. Reported for triage; never a disable signal.
     codec_faults: u64,
-    /// Checksum refusals before decode (DT-7).
     codec_integrity_errors: u64,
-    /// Decoder failures: bad status, wrong length, or output checksum mismatch.
     codec_decode_errors: u64,
-    /// Codec sub-deadline exceedances (DT-3).
     codec_timeouts: u64,
-    /// Completed codec operations. A non-zero count with an in-flight
-    /// operation is what `worker_teardown_waits_for_codec_completion` asserts
-    /// against before the store is dropped.
+    /// Non-zero count asserted by `worker_teardown_waits_for_codec_completion` before drop.
     completed_ops: u64,
     /// Set while one codec operation is in flight.
     in_flight: bool,
@@ -73,6 +58,7 @@ impl CompressedStore {
         Self {
             entries: Vec::new(),
             allocator: VramSpanAllocator::new(physical_target_bytes),
+            max_entry_len: MAX_EXTENT_LEN as u64,
             generation: 0,
             codec_faults: 0,
             codec_integrity_errors: 0,
@@ -88,28 +74,28 @@ impl CompressedStore {
         self.generation
     }
 
-    /// DT-11: record a codec-only fault. The raw cache keeps serving.
+    /// contract requirement: record a codec-only fault. The raw cache keeps serving.
     ///
-    /// The typed counters feed the telemetry envelope (DT-8); `codec_faults`
+    /// The typed counters feed the telemetry envelope; `codec_faults`
     /// stays the aggregate so existing triage callers keep working.
     fn note_codec_fault(&mut self) {
         self.codec_faults = self.codec_faults.saturating_add(1);
         self.in_flight = false;
     }
 
-    /// DT-7: a checksum refused an entry before decode.
+    /// contract requirement: a checksum refused an entry before decode.
     fn note_integrity_error(&mut self) {
         self.codec_integrity_errors = self.codec_integrity_errors.saturating_add(1);
         self.note_codec_fault();
     }
 
     /// A decode/encode step failed without being a checksum or timeout.
-    fn note_decode_error(&mut self) {
+    pub(super) fn note_decode_error(&mut self) {
         self.codec_decode_errors = self.codec_decode_errors.saturating_add(1);
         self.note_codec_fault();
     }
 
-    /// DT-3: the codec sub-deadline fired.
+    /// contract requirement: the codec sub-deadline fired.
     pub(super) fn note_codec_timeout(&mut self) {
         self.codec_timeouts = self.codec_timeouts.saturating_add(1);
         self.note_codec_fault();
@@ -259,7 +245,8 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 error,
                 ramshared_vram::device_codec::CodecError::DeadlineExceeded
             ) {
-                self.disable_after_codec_deadline("compression");
+                self.compressed.note_codec_timeout();
+                self.disabled = true;
             }
             return Err(codec_error_text(&error));
         }
@@ -303,17 +290,18 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             result,
             Err(ramshared_vram::device_codec::CodecError::DeadlineExceeded)
         ) {
-            self.disable_after_codec_deadline("decompression");
+            self.compressed.note_codec_timeout();
+            self.disabled = true;
         }
         result.map_err(|error| codec_error_text(&error))
     }
 
-    /// Codec faults seen on this worker (DT-11 triage counter).
+    /// Codec faults seen on this worker.
     pub fn codec_faults(&self) -> u64 {
         self.compressed.codec_faults
     }
 
-    /// Checksum refusals before decode (DT-7).
+    /// Checksum refusals before decode.
     pub fn codec_integrity_errors(&self) -> u64 {
         self.compressed.codec_integrity_errors
     }
@@ -323,7 +311,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         self.compressed.codec_decode_errors
     }
 
-    /// Codec sub-deadline exceedances (DT-3).
+    /// Codec sub-deadline exceedances.
     pub fn codec_timeouts(&self) -> u64 {
         self.compressed.codec_timeouts
     }
@@ -348,7 +336,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         self.compressed_slabs.len()
     }
 
-    /// Codec/slab admission free floor (DT-4 / NFR-2).
+    /// Codec/slab admission free floor.
     ///
     /// The **full** parent free floor: `required_free_bytes(configured_reserve,
     /// runtime_headroom)`. Using the configured `reserve_floor_bytes` alone is
@@ -359,7 +347,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
     }
 
     /// `true` when one more codec/slab allocation of `needed` bytes is admissible
-    /// under the full free floor and a fresh, driver-reported budget (DT-4).
+    /// under the full free floor and a fresh, driver-reported budget.
     pub(super) fn codec_admission_allows(&self, needed: u64) -> bool {
         self.provider.budget_snapshot().is_ok_and(|budget| {
             budget.can_admit(0)
@@ -374,50 +362,75 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         for entry in removed {
             self.release_entry_storage(entry);
         }
+        let _ = self.release_empty_tail_slabs();
     }
 
     /// Clears in-flight and resident compressed entries when disabling the worker.
     pub(super) fn disable_compressed(&mut self) {
-        // DT-11 / teardown: every codec operation is either complete or has
-        // already reported its fault; the store is dropped after that point.
         self.compressed.in_flight = false;
-        self.compressed.entries.clear();
+        let drained = std::mem::take(&mut self.compressed.entries);
+        for entry in drained {
+            self.release_entry_storage(entry);
+        }
+        self.compressed.allocator.clear_index_metadata();
+        let _ = self.release_empty_tail_slabs();
+        self.compressed_slabs.clear();
+        drop(self.codec_workspace.take());
     }
 
-    /// Serves one read from the compressed extent index, or `None` (DT-7).
+    /// Serves one read from the compressed extent index, or `None`.
     ///
-    /// Every covering extent is checksum-verified **before** the decoder is
-    /// invoked. A stored-checksum mismatch refuses the entry without decoding
-    /// and returns `None` so the raw path or a miss serves (DT-11). The
-    /// response is assembled into a private buffer only after all extents
-    /// decode successfully (DT-6: never a partial assembly).
+    /// Coverage lookup runs inside the codec sub-deadline using binary search
+    /// over sorted non-overlapping extents. Any overlap, gap, checksum mismatch,
+    /// decode failure, or deadline expiry returns `None` without partial output.
     pub(super) fn read_compressed(&mut self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let deadline = Instant::now().checked_add(CODEC_SUBDEADLINE)?;
+        self.read_compressed_with_deadline(offset, len, deadline)
+    }
+
+    pub(super) fn read_compressed_with_deadline(
+        &mut self,
+        offset: u64,
+        len: usize,
+        deadline: Instant,
+    ) -> Option<Vec<u8>> {
+        if Instant::now() >= deadline {
+            self.compressed.note_codec_timeout();
+            return None;
+        }
         let end = offset.checked_add(len as u64)?;
-        let coverage = read_coverage(&self.compressed.entries, offset, end);
+        let (coverage, range) = read_coverage_sorted(
+            &self.compressed.entries,
+            offset,
+            end,
+            self.compressed.max_entry_len,
+        );
         if !matches!(coverage, ReadCoverage::Exact | ReadCoverage::Contiguous) {
             return None;
         }
-        let deadline = Instant::now().checked_add(CODEC_SUBDEADLINE)?;
+        if Instant::now() >= deadline {
+            self.compressed.note_codec_timeout();
+            return None;
+        }
         let mut assembled = vec![0u8; len];
         let mut filled = 0usize;
         let mut cursor = offset;
-        while cursor < end {
+        for index in range {
+            if cursor >= end {
+                break;
+            }
             if Instant::now() >= deadline {
                 self.compressed.note_codec_timeout();
                 return None;
             }
-            let index =
-                self.compressed.entries.iter().position(|entry| {
-                    entry.logical_start <= cursor && cursor < entry.logical_end()
-                })?;
-            let entry = self.compressed.entries[index].clone();
+            let entry = self.compressed.entries.get(index)?.clone();
+            if entry.logical_start > cursor || cursor >= entry.logical_end() {
+                return None;
+            }
             self.compressed.entries[index].last_accessed = Instant::now();
             let within = (cursor - entry.logical_start) as usize;
             let take = ((entry.logical_end() - cursor) as usize).min(len - filled);
-            // `decode_entry` records its own typed refusal; do not double-count.
             let chunk = self.decode_entry(&entry)?;
-            // A provider call cannot be preempted here, but a result that
-            // returns after the sub-deadline must not be reported as timely.
             if Instant::now() >= deadline {
                 self.compressed.note_codec_timeout();
                 return None;
@@ -430,11 +443,10 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             filled += take;
             cursor = cursor.saturating_add(take as u64);
         }
-        if filled != len {
-            return None;
-        }
-        if Instant::now() >= deadline {
-            self.compressed.note_codec_timeout();
+        if filled != len || Instant::now() >= deadline {
+            if Instant::now() >= deadline {
+                self.compressed.note_codec_timeout();
+            }
             return None;
         }
         self.compressed.note_codec_completion();
@@ -467,9 +479,9 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
 
     /// Decodes one entry into a private buffer after the stored checksum passes.
     ///
-    /// Every refusal is typed here so the telemetry envelope (DT-8) can tell
+    /// Every refusal is typed here so the telemetry envelope can tell
     /// a checksum rejection from a decoder failure or a sub-deadline hit. The
-    /// raw cache keeps serving either way (DT-11).
+    /// raw cache keeps serving either way.
     fn decode_entry(&mut self, entry: &CacheEntry) -> Option<Vec<u8>> {
         match &entry.representation {
             CacheRepresentation::Raw { address } => {
@@ -521,7 +533,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 };
                 // The provider-side checksum runs while the bytes are still in
                 // VRAM. A mismatch refuses the entry **without** invoking the
-                // decoder (DT-7).
+                // decoder.
                 let computed = {
                     let workspace = Self::ensure_codec_workspace(
                         provider,
@@ -591,19 +603,19 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         }
     }
 
-    /// Attempts to publish `data` as compressed extents (DT-9, DT-10).
+    /// Attempts to publish `data` as compressed extents.
     ///
     /// Returns `true` when every extent was published compressed. Returns
     /// `false` when compression is unsupported, inadmissible, or not strictly
     /// smaller — the caller then takes the raw path. A codec fault here never
-    /// disables the worker (DT-11).
+    /// disables the worker.
     pub(super) fn try_compressed_update(&mut self, offset: u64, data: &[u8]) -> bool {
         let Some(codec) = self.provider.cache_codec() else {
             return false;
         };
         if data.len() > MAX_EXTENT_LEN {
             // Split oversized updates into per-extent publications so no
-            // extent exceeds the DT-4 cap.
+            // extent exceeds the contract requirement cap.
             let mut published_any = false;
             for (rel, len) in split_extent(0, data.len() as u64) {
                 let slice = &data[rel as usize..(rel + len) as usize];
@@ -636,18 +648,28 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         // Reserve at the worst case so a growing encode cannot overrun.
         let reservation_len = max_encoded.max(1);
         // Admission uses the **full** parent free floor, never the configured
-        // reserve alone (DT-4 / NFR-2).
+        // reserve alone.
         if !self.codec_admission_allows(reservation_len as u64) {
+            return false;
+        }
+        if self
+            .compressed
+            .allocator
+            .try_reserve_entry_metadata()
+            .is_err()
+        {
             return false;
         }
         let address = match self.compressed.allocator.alloc(reservation_len) {
             Ok(address) => address,
-            Err(_) => return false,
+            Err(_) => {
+                self.compressed.allocator.release_entry_metadata();
+                return false;
+            }
         };
-        // Back a freshly created slab with provider memory.
         while self.compressed_slabs.len() <= address.slab_index {
             if !self.grow_slab_backing() {
-                let _ = self.compressed.allocator.free(address);
+                self.rollback_extent_publish(address);
                 return false;
             }
         }
@@ -656,12 +678,11 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             {
                 Ok(reservation) => reservation,
                 Err(_) => {
-                    let _ = self.compressed.allocator.free(address);
+                    self.rollback_extent_publish(address);
                     return false;
                 }
             };
         self.compressed.in_flight = true;
-        // Disjoint field borrows: the slab is shared, the workspace is unique.
         let results = {
             let workspace = Self::ensure_codec_workspace(
                 self.provider,
@@ -673,7 +694,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 (workspace, self.compressed_slabs.get_mut(address.slab_index))
             else {
                 self.compressed.note_decode_error();
-                let _ = self.compressed.allocator.free(address);
+                self.rollback_extent_publish(address);
                 return false;
             };
             codec.compress_batch_into(&[data], slab, &[reservation], workspace)
@@ -682,16 +703,14 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             Ok(results) if results.len() == 1 => results[0],
             _ => {
                 self.compressed.note_decode_error();
-                let _ = self.compressed.allocator.free(address);
+                self.rollback_extent_publish(address);
                 return false;
             }
         };
         if !encoded.status.is_ok() || encoded.encoded_len == 0 || encoded.encoded_len >= data.len()
         {
-            // DT-10 usefulness gate: keep raw unless the encoded form is
-            // strictly smaller. `Incompressible` is not a fault.
             self.compressed.note_codec_completion();
-            let _ = self.compressed.allocator.free(address);
+            self.rollback_extent_publish(address);
             return false;
         }
         let stored_span =
@@ -699,11 +718,18 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 Ok(span) => span,
                 Err(_) => {
                     self.compressed.note_decode_error();
-                    let _ = self.compressed.allocator.free(address);
+                    self.rollback_extent_publish(address);
                     return false;
                 }
             };
-        // Provider-side checksum of the **stored** payload (DT-7).
+        let stored_address = match address.with_stored_span(stored_span) {
+            Ok(addr) => addr,
+            Err(_) => {
+                self.compressed.note_decode_error();
+                self.rollback_extent_publish(address);
+                return false;
+            }
+        };
         let stored_crc = {
             let workspace = Self::ensure_codec_workspace(
                 self.provider,
@@ -715,71 +741,51 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 (workspace, self.compressed_slabs.get(address.slab_index))
             else {
                 self.compressed.note_decode_error();
-                let _ = self.compressed.allocator.free(address);
+                self.rollback_extent_publish(address);
                 return false;
             };
             match codec.checksum_batch(slab, &[stored_span], workspace) {
                 Ok(sums) if sums.len() == 1 => sums[0],
                 _ => {
                     self.compressed.note_integrity_error();
-                    let _ = self.compressed.allocator.free(address);
+                    self.rollback_extent_publish(address);
                     return false;
                 }
             }
         };
         let generation = self.compressed.next_generation();
-        self.compressed.entries.push(CacheEntry {
-            logical_start,
-            logical_len,
+        self.compressed.max_entry_len = self.compressed.max_entry_len.max(logical_len);
+        let codec_id = match codec.codec_id() {
+            CodecId::Raw => 0,
+            CodecId::Fake => 1,
+            CodecId::NvcompLz4 => 2,
+        };
+        let representation = CacheRepresentation::Compressed {
+            address: stored_address,
             original_crc32: original_crc,
-            generation,
-            last_accessed: Instant::now(),
-            representation: CacheRepresentation::Compressed {
-                address: SlabSpan {
-                    slab_index: address.slab_index,
-                    span: stored_span,
-                },
+            stored_crc32: stored_crc,
+            codec_id,
+        };
+        insert_sorted_entry(
+            &mut self.compressed.entries,
+            CacheEntry {
+                logical_start,
+                logical_len,
                 original_crc32: original_crc,
-                stored_crc32: stored_crc,
-                codec_id: match codec.codec_id() {
-                    CodecId::Raw => 0,
-                    CodecId::Fake => 1,
-                    CodecId::NvcompLz4 => 2,
-                },
+                generation,
+                last_accessed: Instant::now(),
+                representation,
             },
-        });
+        );
         self.compressed.note_codec_completion();
         true
     }
 
-    /// Returns one entry's backing storage to the allocator.
-    fn release_entry_storage(&mut self, entry: CacheEntry) {
-        let address = match &entry.representation {
-            CacheRepresentation::Raw { address } => *address,
-            CacheRepresentation::Compressed { address, .. } => *address,
-        };
-        let _ = self.compressed.allocator.free(address);
-    }
-
-    /// Releases the coldest compressed extent (DT-5 / DT-6).
-    ///
-    /// Compressed extents hold VRAM too: under host pressure they must be
-    /// reclaimable exactly like raw chunks. The released range becomes a Gap,
-    /// so a later read misses and the durable origin serves — never a stale
-    /// extent.
-    pub(super) fn evict_coldest_compressed_extent(&mut self) -> bool {
-        let Some(index) = self
-            .compressed
-            .entries
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, entry)| entry.last_accessed)
-            .map(|(i, _)| i)
-        else {
-            return false;
-        };
-        let entry = self.compressed.entries.remove(index);
-        self.release_entry_storage(entry);
-        true
+    fn rollback_extent_publish(&mut self, address: SlabSpan) {
+        if self.compressed.allocator.free(address).is_err() {
+            self.compressed.note_decode_error();
+        }
+        let _ = self.release_empty_tail_slabs();
+        self.compressed.allocator.release_entry_metadata();
     }
 }

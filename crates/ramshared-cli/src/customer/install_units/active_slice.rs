@@ -41,6 +41,24 @@ pub(super) fn preserves_active_workloads_slice(plans: &[PlannedUnit]) -> bool {
             .is_some_and(|old| Some(old) == unit_body_after_header(&plan.new_bytes))
 }
 
+pub(in crate::customer) fn check_install_units(
+    host: &dyn UnitHost,
+    release_root: &Path,
+    prior_release_root: Option<&Path>,
+    product_root: &Path,
+    systemd_dir: &Path,
+    approvals: &[LegacyUnitApproval],
+) -> Result<(), CustomerError> {
+    let plans = plan_units(
+        release_root,
+        prior_release_root,
+        product_root,
+        systemd_dir,
+        approvals,
+    )?;
+    super::check_units_inactive_and_disabled(host, preserves_active_workloads_slice(&plans))
+}
+
 pub(in crate::customer) fn check_slice_before_drain(
     host: &dyn UnitHost,
     release_root: &Path,

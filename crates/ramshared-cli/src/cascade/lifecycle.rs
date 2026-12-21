@@ -1,11 +1,10 @@
-// SPDX-License-Identifier: MIT
 // Author: Emerson Busson
 // Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/cascade/lifecycle.rs
-//! Cascade lifecycle phase derivation (SPEC cascade-lifecycle-observability).
+//! Cascade lifecycle phase derivation.
 //!
 //! Pure: no swapoff, no probe, no CUDA. Inputs are snapshots; outputs are phase + reasons.
 
@@ -20,10 +19,12 @@ use crate::monitor::ZramTierState;
 use crate::release_coherence::ReleaseCoherence;
 use crate::zram_compression::ZramCompression;
 
+pub(crate) mod role_projection;
+
 /// Default active-use threshold (KiB). Residual nbd under this still counts as Armed.
 pub const DEFAULT_ACTIVE_KIB: u64 = 1024;
 
-/// Stable phase tags (JSON + logs). SPEC DT-1.
+/// Stable phase tags (JSON + logs). SPEC contract requirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CascadePhase {
     Off,
@@ -104,20 +105,10 @@ pub enum CacheState {
     Stuck,
 }
 
-/// The role a managed device plays in the cascade's data path.
-///
-/// The role is a **fact of the running system**, not a policy: the zram's
-/// `backing_dev` names the device the zram writes its pages back to, and a
-/// device that names itself there is a writeback target — it never enters the
-/// kernel's swap table and the swap-tier rules do not apply to it. Reading
-/// the role is what keeps a serving writeback topology from being judged by
-/// rules written for a swap topology.
+/// Role a managed device plays in the cascade data path (swap vs zram writeback target).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TierRole {
-    /// The device is a swap device in the kernel's swap table.
     SwapDevice,
-    /// The device is the zram's writeback target: the zram's pages are
-    /// written back to it and it is not a swap device.
     WritebackTarget,
 }
 
@@ -130,29 +121,15 @@ impl TierRole {
     }
 }
 
-/// The topology facts the health rules and the face read.
-///
-/// Every field is a measurement of the running system: the zram's bound
-/// backing device and the managed tier device come from the kernel's own
-/// attributes and the product's own runtime record. Nothing here is inferred
-/// from the shape of the swap table alone.
+/// Measured topology facts from kernel attributes and runtime records.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TopologyFacts {
-    /// The zram's bound backing device (`backing_dev`), when it is bound.
-    /// `None` means the attribute never answered or named no device.
     pub zram_backing_dev: Option<String>,
-    /// The managed tier device the product attached (the NBD export).
     pub tier_device: Option<String>,
-    /// The zram's backing device **is** the managed tier: the tier is the
-    /// zram's writeback target and never a swap device.
     pub writeback_target_is_tier: bool,
 }
 
 impl TopologyFacts {
-    /// The role the managed tier plays.
-    ///
-    /// A tier that is the zram's writeback target is a writeback target; any
-    /// other tier the product manages is a swap device.
     pub fn tier_role(&self) -> TierRole {
         if self.writeback_target_is_tier {
             TierRole::WritebackTarget
@@ -283,7 +260,7 @@ pub struct CascadeSnapshot {
     /// meter with `vram_cached_kib` or `gpu_headroom_kib`.
     pub gpu_utilization: Option<GpuUtilizationTelemetry>,
     pub host_gpu_activity: Option<ramshared_vram::host_gpu_activity::HostGpuActivityTelemetry>,
-    /// Cache occupancy and codec health (DT-8). Logical cache bytes are cache
+    /// Cache occupancy and codec health. Logical cache bytes are cache
     /// occupancy in the worker's address space, never guest or host RAM.
     /// `None` is "no cache telemetry", never a measured empty cache.
     pub gpu_cache: Option<WorkerCacheTelemetry>,
@@ -330,7 +307,7 @@ pub struct CascadeSnapshot {
     /// never be published as a zero measurement.
     pub zram_compression: Option<ZramCompression>,
     /// Tier 1's state, derived once in `monitor::observations` from the
-    /// zram sysfs `backing_dev` attribute plus the swap table (SPEC DT-3).
+    /// zram sysfs `backing_dev` attribute plus the swap table.
     /// Both the dashboard row and the published document read this field;
     /// neither re-derives it.
     pub zram_tier_state: ZramTierState,
@@ -341,7 +318,7 @@ pub struct CascadeSnapshot {
     /// swap table; `None` when it is not. A measured empty fallback is
     /// `Some(0)` and is a different fact from an unlisted tier.
     pub fallback_swap_used_kib: Option<u64>,
-    /// Are the product processes running the selected release? DT-6 refuses
+    /// Are the product processes running the selected release? contract requirement refuses
     /// `HEALTHY` while this is not `Coherent`.
     pub release_coherence: ReleaseCoherence,
     pub measurement_errors: Vec<String>,
@@ -353,6 +330,7 @@ pub struct CascadeSnapshot {
     /// cause. A published reason makes an unexplained cache absence a
     /// declared capability gap instead of a protection failure.
     pub cache_unavailable_reason: Option<String>,
+    pub(super) pooled_cache: Option<super::pooled_status::PooledCacheObservation>,
     /// The control-plane authority's own state, as the daemon published it.
     ///
     /// The cache's state says whether the cache serves; this says why the
@@ -380,10 +358,10 @@ pub struct LifecycleView {
 
 pub fn overall_state(view: &LifecycleView, snap: &CascadeSnapshot) -> OverallState {
     let product_active = snap.daemon_alive || snap.vram.present;
-    let mut states = vec![match (view.ok, protection_state(view, snap)) {
-        (false, _) => OverallState::Blocked,
-        (true, ProtectionState::AtRisk) => OverallState::Guarded,
-        (true, _) => OverallState::Healthy,
+    let mut states = vec![if view.ok {
+        OverallState::Healthy
+    } else {
+        OverallState::Blocked
     }];
     states.push(match snap.control_state {
         ControlState::Healthy => OverallState::Healthy,
@@ -419,7 +397,7 @@ pub fn overall_state(view: &LifecycleView, snap: &CascadeSnapshot) -> OverallSta
     if !snap.measurement_errors.is_empty() {
         states.push(OverallState::Blocked);
     }
-    // DT-6: a stale supervisor is enforcing a different contract than the
+    // contract requirement: a stale supervisor is enforcing a different contract than the
     // installed one, so `HEALTHY` next to it is the defect. `Stale` is proven
     // wrong bytes and is `Critical`; `Unknown` is an observation that could not
     // be made and is still not `HEALTHY`, but it is not the same news.
@@ -453,14 +431,14 @@ pub fn active_threshold_kib_from_env() -> u64 {
     }
 }
 
-/// SPEC DT-2: first match wins.
+/// SPEC contract requirement: first match wins.
 /// Whether the product's VRAM tier is in place, in either role.
 ///
 /// The tier is in place when it is a swap device in the kernel's swap table
-/// **or** when it is the zram's writeback target (SPEC DT-1): the writeback
+/// **or** when it is the zram's writeback target: the writeback
 /// topology never puts it in the swap table, and a cascade that is serving
 /// through it is armed.
-fn cascade_tier_present(s: &CascadeSnapshot) -> bool {
+pub(super) fn cascade_tier_present(s: &CascadeSnapshot) -> bool {
     s.vram.present || s.topology.writeback_target_is_tier
 }
 
@@ -582,7 +560,7 @@ pub fn derive_lifecycle(s: &CascadeSnapshot) -> LifecycleView {
             reasons,
         };
     }
-    // SPEC DT-1: "armed" is the product's tiers being in place with the
+    // SPEC contract requirement: "armed" is the product's tiers being in place with the
     // daemon serving them. In the writeback topology the VRAM tier is not a
     // swap device — it is the zram's writeback target — so demanding it in
     // the swap table would report a live, serving cascade as **off**.
@@ -715,7 +693,7 @@ pub fn protection_state(view: &LifecycleView, snap: &CascadeSnapshot) -> Protect
         CascadePhase::UsingOrigin => ProtectionState::Active,
         CascadePhase::UsingTier => ProtectionState::Active,
         CascadePhase::UsingDisk | CascadePhase::Demoting => ProtectionState::AtRisk,
-        // DT-1: the "zram is ≥80% full" arm is a **swap-tier** rule — it asks
+        // contract requirement: the "zram is ≥80% full" arm is a **swap-tier** rule — it asks
         // whether the VRAM swap tier is being left idle while the zram fills.
         // In the writeback topology the tier is not a swap device at all: it
         // is the zram's writeback target, so "no VRAM use" is a statement
@@ -775,7 +753,7 @@ pub fn protection_reason(view: &LifecycleView, snap: &CascadeSnapshot) -> &'stat
         CascadePhase::UsingTier => "tier_swap_backing_unverified",
         CascadePhase::UsingDisk => "disk_tier_in_use",
         CascadePhase::Demoting => "vram_demotion_in_progress",
-        // DT-1: the writeback topology has its own reason, and it names what
+        // contract requirement: the writeback topology has its own reason, and it names what
         // is true: the tier is the zram's writeback target, so the swap-tier
         // rule never applied to it.
         CascadePhase::UsingZram if snap.topology.writeback_target_is_tier => {

@@ -262,6 +262,48 @@ fn owned_stop_records_the_control_process_before_accepting_quiescence() {
     require_no_drain(&fixture.paths).unwrap();
 }
 
+#[test]
+fn an_unowned_stop_or_corrupt_receipt_cannot_start_a_second_stop() {
+    let fixture = Fixture::new();
+    let lock = InstallerLock::acquire(&fixture.paths).unwrap();
+    let inputs = signed_pair();
+    let foreign = unit("deactivating", "stop", "success", "99", 30, 77);
+    let observer = FakeStop::new([foreign], 1);
+    assert!(matches!(
+        lock.prepare(Some(&inputs), &occupied(), &NoopLifecycleHost, &observer).unwrap(),
+        DrainOutcome::Deferred(reason) if reason == "CASCADE_NOT_SETTLED_FOR_STOP"
+    ));
+    assert_eq!(observer.submit_count.get(), 0);
+    assert!(lock.read().unwrap().is_none());
+    assert!(
+        lock.prepare(None, &occupied(), &NoopLifecycleHost, &observer)
+            .is_err()
+    );
+
+    let mut old_record = intent();
+    old_record.schema_version = 99;
+    lock.publish_intent(&old_record).unwrap();
+    assert!(lock.read().is_err());
+    assert!(
+        lock.prepare(Some(&inputs), &occupied(), &NoopLifecycleHost, &observer)
+            .is_err()
+    );
+    assert_eq!(observer.submit_count.get(), 0);
+
+    let mut wrong_release = intent();
+    wrong_release.inputs.candidate_manifest = "d".repeat(64);
+    lock.publish(&wrong_release).unwrap();
+    assert!(
+        lock.prepare(Some(&inputs), &occupied(), &NoopLifecycleHost, &observer)
+            .is_err()
+    );
+    assert_eq!(observer.submit_count.get(), 0);
+    assert_eq!(
+        lock.read().unwrap().unwrap().inputs.candidate_manifest,
+        "d".repeat(64)
+    );
+}
+
 mod receipt_refusals;
 
 #[test]

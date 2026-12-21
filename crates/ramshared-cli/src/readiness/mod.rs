@@ -8,11 +8,11 @@
 // File: crates/ramshared-cli/src/readiness/mod.rs
 //! Typed readiness report shared by `check`, `doctor`, setup and the dashboard.
 //!
-//! DT-2: one report, existing command exit contracts preserved.
-//! DT-3/DT-7 (readiness-admission-budget-authority): the report binds the
+//! contract requirement: one report, existing command exit contracts preserved.
+//! contract requirement/contract requirement (readiness-admission-budget-authority): the report binds the
 //! published budget sample when there is one, capacity is source+age+headroom,
 //! and a software adapter is never physical VRAM.
-//! DT-12: this module owns readiness policy; entry points only compose.
+//! contract requirement: this module owns readiness policy; entry points only compose.
 //!
 //! AUD-39: platform, selected transport and selected GPU backend are separate
 //! observations. Requirements are evaluated against the **selected** surface
@@ -21,6 +21,7 @@
 //! adapter may not back a physical-VRAM claim.
 
 pub(crate) mod capacity;
+pub(crate) mod d3d12_probe;
 pub(crate) mod model;
 mod platform;
 pub(crate) mod probes;
@@ -88,7 +89,7 @@ pub(crate) fn select_surface(obs: &Observations) -> SurfaceSelection {
 /// (AUD-39).
 ///
 /// Test seam only: production goes through [`run_check`], which binds the
-/// published sample (DT-1). There is deliberately no production path that
+/// published sample. There is deliberately no production path that
 /// builds a report without looking at the publisher.
 #[cfg(test)]
 pub(crate) fn report_from_observations(obs: Observations) -> CheckReport {
@@ -157,7 +158,7 @@ pub(crate) fn report_with_capacity(
 
     let capacity = effective_capacity(budget, now_unix_ms, gpu_provider_of(surface));
 
-    // DT-7: a surface that claims physical VRAM with no trusted figure is a
+    // contract requirement: a surface that claims physical VRAM with no trusted figure is a
     // warning, never a silent zero. An absent sample is expected before a
     // provider publishes one and does not warn.
     if surface.claims_physical_vram()
@@ -275,8 +276,14 @@ fn evaluate_gpu_backend(
                 );
             }
         }
+        Observation::Measured(GpuProviderKind::D3d12) => {
+            blockers.push(format!(
+                "selected GPU backend is D3D12 UMA/carve-out ({}); admitted_bytes=0 and claims_physical_vram=false without authenticated host placement authority",
+                gpu.detail
+            ));
+        }
         Observation::Measured(GpuProviderKind::SoftwareAdapter) => {
-            // DT-7. A software adapter is usable for compute probes and is
+            // contract requirement. A software adapter is usable for compute probes and is
             // never a physical-VRAM claim, so it cannot back the VRAM tier.
             blockers.push(
                 "selected GPU backend is a software adapter; it is not physical VRAM and cannot back the VRAM tier"
@@ -316,6 +323,13 @@ fn evaluate_sysctl(sysctl: &SysctlTuning, warnings: &mut Vec<String>) {
     {
         warnings.push(format!(
             "vm.min_free_kbytes is low ({mfk} KiB < 128 MiB); recommended >= 524288 KiB (512 MiB) to prevent Direct Reclaim stalls"
+        ));
+    }
+    if let Some(pc) = sysctl.page_cluster
+        && pc > 0
+    {
+        warnings.push(format!(
+            "vm.page-cluster is {pc} (> 0); recommended 0 for ZRAM primary swap to avoid multi-page swap-in readahead decompression overhead"
         ));
     }
 }
@@ -364,13 +378,13 @@ fn now_unix_ms() -> u64 {
 /// Full readiness run: observe, select, evaluate, report. Kept as one entry
 /// point so `check` and `doctor` cannot drift.
 ///
-/// Binds the daemon's published budget sample when there is one (DT-1). The
+/// Binds the daemon's published budget sample when there is one. The
 /// sample is passed **parsed, not trusted**, so `effective_capacity` can tell a
 /// never-bound budget (`absent`) from a bound-but-untrusted one (`stale` /
-/// `unbound` / `provider-local-estimate`) — DT-3. During a twice-observed Off
+/// `unbound` / `provider-local-estimate`) — contract requirement. During a twice-observed Off
 /// lifecycle on native Linux, the installed supervisor's bounded observation
 /// producer can supply planning metadata. Adapter inventory is never mapped
-/// into an admission figure (DT-6).
+/// into an admission figure.
 ///
 /// The document itself is gated before any field is reduced: only a document
 /// that is the live daemon's current one is admitted (see

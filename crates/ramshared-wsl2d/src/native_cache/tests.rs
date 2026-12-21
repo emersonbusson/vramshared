@@ -11,7 +11,6 @@ use crate::native_fixture::Fixture;
 use ramshared_block::CacheAdmission;
 use ramshared_config::cache_configuration::CacheMemberConfiguration;
 use ramshared_vram::{GpuAdapterIdentity, RUNTIME_FREE_BUFFER_BYTES, ReserveFloorPolicy};
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicUsize;
 
 pub(crate) fn policy(origin: &NativeOriginManifest) -> CacheConfiguration {
@@ -58,18 +57,25 @@ pub(crate) struct LeaseFixture(pub(crate) std::path::PathBuf);
 impl LeaseFixture {
     pub(crate) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("local/tests/cache_generation")
-            .join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::SeqCst)
-            ));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        // A 9p checkout can have writable ancestors. Keep real lease checks
+        // intact by preferring the per-user runtime directory for fixtures.
+        let uid = rustix::process::geteuid().as_raw();
+        let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+        let base = if runtime.is_dir() {
+            runtime
+        } else {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        };
+        let root = base.join(format!(
+            "ramshared-generation-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         Self(root)
     }
     pub(crate) fn path(&self) -> std::path::PathBuf {

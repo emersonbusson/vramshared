@@ -69,20 +69,6 @@ pub(super) fn publish_at(
     fs::rename(temporary, path).map_err(|error| error.to_string())
 }
 
-#[derive(Debug)]
-pub(super) struct DecisionApplyError {
-    pub(super) detail: String,
-    pub(super) action_results: Vec<SupervisorActionResult>,
-}
-
-impl fmt::Display for DecisionApplyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.detail)
-    }
-}
-
-impl std::error::Error for DecisionApplyError {}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_decision_with(
     state_path: &Path,
@@ -92,7 +78,7 @@ pub(super) fn apply_decision_with(
     runner: &dyn UnitActionRunner,
     supervisor_identity: &OwnerIdentity,
     written_at_unix_ms: u64,
-) -> Result<Vec<SupervisorActionResult>, DecisionApplyError> {
+) -> Result<Vec<SupervisorActionResult>, String> {
     if decision.state == SupervisorState::Healthy {
         let action_results = execute_actions_with(decision, action_paths, runner, || {
             Err("CloseAdmission is invalid in a healthy decision".into())
@@ -104,11 +90,7 @@ pub(super) fn apply_decision_with(
             action_paths.daemon_instance_id,
             supervisor_identity,
             written_at_unix_ms,
-        )
-        .map_err(|detail| DecisionApplyError {
-            detail,
-            action_results: action_results.clone(),
-        })?;
+        )?;
         match workload::publish_admission_state_at_with_transient_retry(
             ledger_root,
             supervisor_identity,
@@ -117,10 +99,7 @@ pub(super) fn apply_decision_with(
         ) {
             Ok(()) => {}
             Err(detail) if ledger_failure_ends_control_plane(&detail) => {
-                return Err(DecisionApplyError {
-                    detail,
-                    action_results: action_results.clone(),
-                });
+                return Err(detail);
             }
             // Transient busy while reopening. The published control state is
             // already `HEALTHY` (gate 1), the previous admission record stays
@@ -134,7 +113,7 @@ pub(super) fn apply_decision_with(
     }
 
     // Close admission exactly when its action is executed. A refusal remains
-    // that action's definitive typed result; later pressure actions still run
+    // that action's definitive typed result; a legacy thaw can still run
     // and every outcome is published in execution order.
     //
     // A transient ledger lock contention is retried here rather than treated
@@ -152,22 +131,15 @@ pub(super) fn apply_decision_with(
             written_at_unix_ms,
         )
     });
-    let state_result = publish_at(
+    publish_at(
         state_path,
         decision,
         &action_results,
         action_paths.daemon_instance_id,
         supervisor_identity,
         written_at_unix_ms,
-    );
-    if let Err(state) = state_result {
-        return Err(DecisionApplyError {
-            detail: format!(
-                "pressure actions ran but their definitive state publication failed: {state}"
-            ),
-            action_results,
-        });
-    }
+    )
+    .map_err(|state| format!("definitive state publication failed after actions: {state}"))?;
     if let Some(close) = action_results.iter().find(|result| {
         result.action == SupervisorAction::CloseAdmission
             && result.status == SupervisorActionStatus::Failed
@@ -177,12 +149,9 @@ pub(super) fn apply_decision_with(
             .as_deref()
             .unwrap_or("canonical admission close failed without an error detail");
         if ledger_failure_ends_control_plane(detail) {
-            return Err(DecisionApplyError {
-                detail: format!(
-                    "admission close failed after pressure actions were recorded: {detail}"
-                ),
-                action_results,
-            });
+            return Err(format!(
+                "admission close failed after pressure actions were recorded: {detail}"
+            ));
         }
         // Transient busy past the intra-action budget. It is already
         // published above as this action's definitive `failed` result, so
@@ -197,7 +166,7 @@ pub(super) fn apply_decision_with(
     Ok(action_results)
 }
 
-pub(super) fn collect_sample(start: Instant, previous: Instant) -> Result<PressureSample, String> {
+pub(super) fn collect_sample(previous: Instant) -> Result<PressureSample, String> {
     let meminfo = fs::read_to_string("/proc/meminfo").map_err(|error| error.to_string())?;
     let pressure =
         fs::read_to_string("/proc/pressure/memory").map_err(|error| error.to_string())?;
@@ -207,7 +176,6 @@ pub(super) fn collect_sample(start: Instant, previous: Instant) -> Result<Pressu
         control_reserve_bytes: memory_policy::control_reserve_bytes(total),
         psi_full_avg10: parse_psi_full_avg10(&pressure).ok_or("invalid memory PSI")?,
         sample_delay_ms: previous.elapsed().as_millis().saturating_sub(1_000) as u64,
-        elapsed_ms: start.elapsed().as_millis() as u64,
     })
 }
 
@@ -224,35 +192,41 @@ where
     F: FnOnce() -> Result<(PressureSample, u64), String>,
 {
     let (sample, written_at_unix_ms) = sample()?;
-    supervisor.recover_action_state(runtime, written_at_unix_ms, sample.elapsed_ms)?;
-    let decision = supervisor.observe(sample);
-    let daemon_instance_id = request_daemon_instance_at(runtime, written_at_unix_ms).ok();
-    let application = apply_decision_with(
+    let mut decision = supervisor.observe(sample);
+    let daemon_instance_id = current_daemon_instance_at(runtime, written_at_unix_ms).ok();
+    let action_paths = ActionPaths::new(runtime, daemon_instance_id.as_deref());
+    if action_paths.needs_thaw() {
+        decision.actions.push(SupervisorAction::ThawDiscardable);
+    }
+    apply_decision_with(
         state_path,
         ledger_root,
         &decision,
-        &ActionPaths {
-            runtime,
-            ledger: &ledger_root.join("reservations.json"),
-            daemon_instance_id: daemon_instance_id.as_deref(),
-            issued_at_unix_ms: Some(written_at_unix_ms),
-        },
+        &action_paths,
         runner,
         supervisor_identity,
         written_at_unix_ms,
-    );
-    let (action_results, application_error) = match application {
-        Ok(action_results) => (action_results, None),
-        Err(error) => (error.action_results, Some(error.detail)),
-    };
-    supervisor.commit_action_results(&action_results, sample.elapsed_ms);
-    if let Some(error) = application_error {
-        return Err(error);
-    }
-    Ok(())
+    )
+    .map(|_| ())
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    run_at(
+        args,
+        Path::new("/run/ramshared"),
+        &SystemUnitActionRunner,
+        collect_sample,
+        crate::budget_observer::start,
+    )
+}
+
+pub(super) fn run_at<T>(
+    args: &[String],
+    runtime: &Path,
+    runner: &dyn UnitActionRunner,
+    mut sample_at: impl FnMut(Instant) -> Result<PressureSample, String>,
+    start_observer: impl FnOnce() -> Result<T, String>,
+) -> Result<(), String> {
     let once = match args {
         [] => false,
         [option] if option == "--once" => true,
@@ -261,7 +235,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let _budget_observer = if once {
         None
     } else {
-        match crate::budget_observer::start() {
+        match start_observer() {
             Ok(observer) => Some(observer),
             Err(error) => {
                 eprintln!("[ramshared] Off budget observer unavailable: {error}");
@@ -269,23 +243,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         }
     };
-    let start = Instant::now();
+    let state_path = runtime.join("supervisor-state.json");
+    let ledger_root = runtime.join("admission");
     let mut previous = Instant::now();
-    let mut supervisor = Supervisor::resuming_from_prior_state(
-        Path::new("/run/ramshared/supervisor-state.json"),
-        unix_time_ms()?,
-    );
+    let mut supervisor = Supervisor::resuming_from_prior_state(&state_path, unix_time_ms()?);
     let supervisor_identity = OwnerIdentity::current()?;
     loop {
         run_cycle_with(
-            Path::new("/run/ramshared"),
-            Path::new("/run/ramshared/admission"),
-            Path::new("/run/ramshared/supervisor-state.json"),
+            runtime,
+            &ledger_root,
+            &state_path,
             &mut supervisor,
             &supervisor_identity,
-            &SystemUnitActionRunner,
+            runner,
             || {
-                let sample = collect_sample(start, previous)?;
+                let sample = sample_at(previous)?;
                 previous = Instant::now();
                 let written_at_unix_ms = unix_time_ms()?;
                 Ok((sample, written_at_unix_ms))

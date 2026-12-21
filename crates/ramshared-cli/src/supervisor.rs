@@ -21,43 +21,19 @@ pub use runtime::run;
 use runtime::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::ops::Deref;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CONTROL_REQUEST_MAX_AGE_MS: u64 = 15_000;
+const CACHE_STATUS_MAX_AGE_MS: u64 = 15_000;
 const SYSTEMCTL_IDENTITY_TIMEOUT: Duration = Duration::from_secs(1);
-const EMERGENCY_TERM_GRACE_MS: u64 = 5_000;
 const ACTION_ERROR_MAX_BYTES: usize = 1_024;
 const ACTION_ERROR_TRUNCATION_MARKER: &str = " [truncated]";
-static RUNTIME_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(test)]
-type RuntimeWriteHook = Box<dyn Fn(&str, &serde_json::Value) -> Result<(), String>>;
-
-#[cfg(test)]
-thread_local! {
-    static RUNTIME_WRITE_HOOK: std::cell::RefCell<Option<RuntimeWriteHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn invoke_runtime_write_hook(name: &str, value: &serde_json::Value) -> Result<(), String> {
-    RUNTIME_WRITE_HOOK.with(|hook| match hook.borrow().as_ref() {
-        Some(hook) => hook(name, value),
-        None => Ok(()),
-    })
-}
-
-#[cfg(not(test))]
-fn invoke_runtime_write_hook(_name: &str, _value: &serde_json::Value) -> Result<(), String> {
-    Ok(())
-}
+const SAMPLE_DELAY_GUARDED_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -85,19 +61,13 @@ pub struct PressureSample {
     pub control_reserve_bytes: u64,
     pub psi_full_avg10: f64,
     pub sample_delay_ms: u64,
-    pub elapsed_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorAction {
     CloseAdmission,
-    ReduceVramCache,
-    FreezeDiscardable,
     ThawDiscardable,
-    RequestReclaim,
-    TerminateDiscardable,
-    KillDiscardable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -219,10 +189,6 @@ pub struct Supervisor {
     emergency_psi_samples: u32,
     healthy_samples: u32,
     cache_recovery_samples: u32,
-    emergency_kill_eligible_ms: Option<u64>,
-    emergency_kill_sent: bool,
-    discardable_frozen: bool,
-    discardable_freeze_pending: bool,
 }
 
 impl Default for Supervisor {
@@ -234,10 +200,6 @@ impl Default for Supervisor {
             emergency_psi_samples: 0,
             healthy_samples: 0,
             cache_recovery_samples: 0,
-            emergency_kill_eligible_ms: None,
-            emergency_kill_sent: false,
-            discardable_frozen: false,
-            discardable_freeze_pending: false,
         }
     }
 }
@@ -249,7 +211,7 @@ impl Default for Supervisor {
 /// another ledger actor holds the transition lock for a bounded critical
 /// section and releases it. Ending the process there only crash-loops
 /// `Restart=on-failure` under ordinary reservation churn and resets the
-/// escalation state the recovery window is accumulating. Every other ledger
+/// recovery window. Every other ledger
 /// error — identity, path, I/O — is deterministic and must fail fast so the
 /// fault surfaces instead of being retried forever.
 fn ledger_failure_ends_control_plane(error: &str) -> bool {
@@ -280,6 +242,12 @@ impl Supervisor {
     }
 
     pub fn observe(&mut self, sample: PressureSample) -> SupervisorDecision {
+        let delayed = sample.sample_delay_ms >= SAMPLE_DELAY_GUARDED_MS;
+        if delayed {
+            self.guarded_psi_samples = 0;
+            self.critical_psi_samples = 0;
+            self.emergency_psi_samples = 0;
+        }
         self.guarded_psi_samples = streak(
             self.guarded_psi_samples,
             sample.psi_full_avg10 >= memory_policy::GUARDED_PSI_FULL_AVG10_PERCENT,
@@ -290,8 +258,7 @@ impl Supervisor {
 
         let emergency = sample.memory_available_bytes
             < sample.control_reserve_bytes.saturating_div(2)
-            || self.emergency_psi_samples >= 5
-            || sample.sample_delay_ms >= 3_000;
+            || self.emergency_psi_samples >= 5;
         let critical = sample.memory_available_bytes
             < sample
                 .control_reserve_bytes
@@ -299,8 +266,9 @@ impl Supervisor {
                 .saturating_div(4)
             || self.critical_psi_samples >= 5;
         let guarded = sample.memory_available_bytes < sample.control_reserve_bytes
-            || self.guarded_psi_samples >= 3;
-        let calm = sample.psi_full_avg10 < 1.0 && sample.sample_delay_ms < 3_000;
+            || self.guarded_psi_samples >= 3
+            || delayed;
+        let calm = sample.psi_full_avg10 < 1.0 && !delayed;
         let fully_healthy = calm
             && sample.memory_available_bytes
                 >= sample
@@ -332,8 +300,7 @@ impl Supervisor {
             if previous_state == SupervisorState::Healthy || self.healthy_samples >= 60 {
                 self.state = SupervisorState::Healthy;
             } else {
-                // Keep admission closed while the 60-second recovery window is
-                // accumulating, but stop destructive actions immediately.
+                // Keep admission closed while the recovery window accumulates.
                 self.state = SupervisorState::Guarded;
             }
         } else {
@@ -341,132 +308,16 @@ impl Supervisor {
             self.state = requested;
         }
 
-        if requested != SupervisorState::Emergency {
-            self.emergency_kill_eligible_ms = None;
-            self.emergency_kill_sent = false;
-        }
-
-        let mut actions = Vec::new();
-        if (self.discardable_frozen || self.discardable_freeze_pending)
-            && self.state != SupervisorState::Critical
-        {
-            actions.push(SupervisorAction::ThawDiscardable);
-        }
-        match self.state {
-            SupervisorState::Healthy => {}
-            SupervisorState::Guarded => actions.push(SupervisorAction::CloseAdmission),
-            SupervisorState::Critical => {
-                // Keep the Tier 2 VRAM cache active while guest RAM is under
-                // CRITICAL pressure so all tiers absorb swap load together;
-                // GPU VRAM pressure is independently guarded by WDDM inside
-                // the worker, and guest RAM revocation is reserved for
-                // EMERGENCY control-plane starvation.
-                actions.push(SupervisorAction::CloseAdmission);
-                if !self.discardable_frozen {
-                    actions.push(SupervisorAction::FreezeDiscardable);
-                }
-                actions.push(SupervisorAction::RequestReclaim);
-            }
-            SupervisorState::Emergency => {
-                actions.extend([
-                    SupervisorAction::CloseAdmission,
-                    SupervisorAction::ReduceVramCache,
-                    SupervisorAction::RequestReclaim,
-                ]);
-                if self
-                    .emergency_kill_eligible_ms
-                    .is_some_and(|eligible| sample.elapsed_ms >= eligible)
-                {
-                    if !self.emergency_kill_sent {
-                        actions.push(SupervisorAction::KillDiscardable);
-                    }
-                } else if self.emergency_kill_eligible_ms.is_none() {
-                    actions.push(SupervisorAction::TerminateDiscardable);
-                }
-            }
-        }
-
         SupervisorDecision {
             state: self.state,
-            actions,
+            actions: if self.state == SupervisorState::Healthy {
+                Vec::new()
+            } else {
+                vec![SupervisorAction::CloseAdmission]
+            },
             healthy_samples: self.healthy_samples,
             cache_recovery_samples: self.cache_recovery_samples,
         }
-    }
-
-    fn commit_action_results(
-        &mut self,
-        action_results: &[SupervisorActionResult],
-        elapsed_ms: u64,
-    ) {
-        for result in action_results {
-            if result.status != SupervisorActionStatus::Succeeded {
-                continue;
-            }
-            match result.action {
-                SupervisorAction::FreezeDiscardable => {
-                    self.discardable_frozen = true;
-                    self.discardable_freeze_pending = false;
-                }
-                SupervisorAction::ThawDiscardable => {
-                    self.discardable_frozen = false;
-                    self.discardable_freeze_pending = false;
-                }
-                SupervisorAction::TerminateDiscardable => {
-                    self.emergency_kill_eligible_ms =
-                        Some(elapsed_ms.saturating_add(EMERGENCY_TERM_GRACE_MS));
-                }
-                SupervisorAction::KillDiscardable => self.emergency_kill_sent = true,
-                SupervisorAction::CloseAdmission
-                | SupervisorAction::ReduceVramCache
-                | SupervisorAction::RequestReclaim => {}
-            }
-        }
-    }
-
-    fn recover_action_state(
-        &mut self,
-        runtime: &Path,
-        now_unix_ms: u64,
-        elapsed_ms: u64,
-    ) -> Result<(), String> {
-        match read_frozen_target(runtime)? {
-            Some((FrozenPhase::Pending, _)) => {
-                self.discardable_frozen = false;
-                self.discardable_freeze_pending = true;
-            }
-            Some((FrozenPhase::Applied, _)) => {
-                self.discardable_frozen = true;
-                self.discardable_freeze_pending = false;
-            }
-            None => {
-                self.discardable_frozen = false;
-                self.discardable_freeze_pending = false;
-            }
-        }
-        match read_emergency_target(runtime)? {
-            Some(record) if record.phase == EmergencyPhase::Termed => {
-                let term_time = record
-                    .term_succeeded_at_unix_ms
-                    .ok_or("durable TERM record omitted its successful time")?;
-                if term_time > now_unix_ms {
-                    return Err("durable TERM record is from the future".into());
-                }
-                let age = now_unix_ms.saturating_sub(term_time);
-                self.emergency_kill_eligible_ms =
-                    Some(elapsed_ms.saturating_add(EMERGENCY_TERM_GRACE_MS.saturating_sub(age)));
-                self.emergency_kill_sent = false;
-            }
-            Some(record) if record.phase == EmergencyPhase::Killed => {
-                self.emergency_kill_eligible_ms = Some(elapsed_ms);
-                self.emergency_kill_sent = true;
-            }
-            Some(_) | None => {
-                self.emergency_kill_eligible_ms = None;
-                self.emergency_kill_sent = false;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -475,16 +326,6 @@ fn streak(current: u32, condition: bool) -> u32 {
         current.saturating_add(1)
     } else {
         0
-    }
-}
-
-pub fn discard_priority(class: &str) -> Option<u8> {
-    match class {
-        "batch" => Some(0),
-        "browser-test" => Some(1),
-        "build" => Some(2),
-        "interactive" => Some(3),
-        _ => None,
     }
 }
 

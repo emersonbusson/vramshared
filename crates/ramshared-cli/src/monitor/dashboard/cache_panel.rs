@@ -6,6 +6,8 @@
 // File: crates/ramshared-cli/src/monitor/dashboard/cache_panel.rs
 //! Cache snapshot extraction, codec line formatting, and cache panel rendering.
 
+use crate::cascade::CONTROL_STATUS_MAX_AGE_MS;
+use crate::cascade::pooled_status::{EffectiveMode, PooledCacheObservation};
 use ramshared_vram::{CodecState, WorkerCacheTelemetry};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -18,11 +20,12 @@ use super::super::i18n::{
 use super::super::model::Observation;
 use super::super::observations::cache_telemetry_record;
 use super::super::render::{DashHistory, make_tier_bar};
-use super::{KIB, fmt_bytes, sparkline, state_lane};
+use super::{KIB, fmt_bytes, observation_sample_is_stale, sparkline, state_lane};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CacheSnapshot {
     pub(super) state: String,
+    pub(super) pooled: Option<PooledCacheObservation>,
     pub(super) reason: Option<String>,
     pub(super) target_bytes: Option<u64>,
     /// The logical origin capacity the cache serves. This is the `capacity`
@@ -193,8 +196,14 @@ pub(super) fn cache_snapshot(observation: &Observation) -> CacheSnapshot {
     } else {
         None
     };
+    let pooled = (observation.sample_age_ms <= CONTROL_STATUS_MAX_AGE_MS
+        && !observation_sample_is_stale(observation))
+    .then_some(observation.value("pooled_cache"))
+    .flatten()
+    .and_then(PooledCacheObservation::from_record);
     CacheSnapshot {
         state,
+        pooled,
         reason,
         target_bytes,
         logical_capacity_bytes,
@@ -216,6 +225,35 @@ pub(super) fn cache_snapshot(observation: &Observation) -> CacheSnapshot {
     }
 }
 
+fn pooled_status_line(pooled: &PooledCacheObservation, language: Language) -> Line<'static> {
+    let text = text(language);
+    let mode = match pooled.effective_mode {
+        EffectiveMode::PooledActive => text.active,
+        EffectiveMode::PooledOriginOnly => {
+            dashboard_phrase(language, DashboardPhrase::PooledOriginOnly)
+        }
+    };
+    let hits = pooled
+        .hits
+        .map_or_else(|| text.not_measured.to_string(), |hits| hits.to_string());
+    Line::from(format!(
+        "{}: {mode} · {} {} · {} {hits}",
+        dashboard_phrase(language, DashboardPhrase::PooledCacheLabel),
+        dashboard_phrase(language, DashboardPhrase::PooledEpoch),
+        pooled.epoch,
+        text.hits,
+    ))
+}
+
+pub(super) fn has_vram_cache_surface(cache: &CacheSnapshot, history: &DashHistory) -> bool {
+    cache.active()
+        || cache.codec.is_some()
+        || cache.target_bytes.is_some()
+        || cache.held_bytes.is_some()
+        || !history.cache_hit_rate.is_empty()
+        || !history.cache_origin_reads.is_empty()
+}
+
 pub(super) fn draw_cache(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -225,6 +263,25 @@ pub(super) fn draw_cache(
 ) {
     let text = text(language);
     let cache = cache_snapshot(observation);
+    let area = if let Some(pooled) = cache.pooled.as_ref() {
+        let [summary, remaining] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        frame.render_widget(pooled_status_line(pooled, language), summary);
+        remaining
+    } else {
+        area
+    };
+    if !has_vram_cache_surface(&cache, history) {
+        super::zram_engine_panel::draw_zram_engine_panel(
+            frame,
+            area,
+            observation,
+            &cache,
+            history,
+            language,
+        );
+        return;
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .title(text.cache_origin);

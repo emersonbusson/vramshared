@@ -58,11 +58,11 @@ pub(super) fn tier_json(t: &TierSample) -> String {
     )
 }
 
-/// The Tier 1 object: `tier_json` plus the degraded face (SPEC DT-3).
+/// The Tier 1 object: `tier_json` plus the degraded face.
 ///
 /// The state is the derivation's own answer, published under its own key so
 /// the dashboard row and any reader of the document see the same fact. The
-/// other tiers carry no such key: their state is presence, and DT-3 is about
+/// other tiers carry no such key: their state is presence, and contract requirement is about
 /// the tier whose authoritative copy can be unreachable while the tier still
 /// serves.
 pub(super) fn zram_tier_json(t: &TierSample, state: ZramTierState) -> String {
@@ -182,6 +182,7 @@ pub fn render_status_json(view: &LifecycleView, snap: &CascadeSnapshot, ts: &str
 \"protection_state\":{protection},\"protection_reason\":{protection_reason},\
 \"control_state\":{control_state},\"cache_state\":{cache_state},\
 \"cache_unavailable_reason\":{cache_unavailable_reason},\
+\"pooled_cache\":{pooled_cache},\
 \"control_plane_state\":{control_plane_state},\
 \"control_plane_lease_deadline_ms\":{control_plane_lease_deadline_ms},\
 \"origin_state\":{origin_state},\"guardian_state\":{guardian_state},\
@@ -218,6 +219,8 @@ pub fn render_status_json(view: &LifecycleView, snap: &CascadeSnapshot, ts: &str
             .cache_unavailable_reason
             .as_deref()
             .map_or_else(|| "null".to_string(), json_escape),
+        pooled_cache =
+            serde_json::to_string(&snap.pooled_cache).unwrap_or_else(|_| "null".to_string()),
         control_plane_state = snap
             .control_plane_state
             .as_deref()

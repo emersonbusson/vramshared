@@ -40,7 +40,7 @@ fn cached_kib_aux_ceils_a_sub_kib_hold_instead_of_flooring_it_to_zero() {
     assert_eq!(cached_kib_aux(0), 0);
 }
 
-/// ITEM-4: every worker admission threshold is the shared helper's value
+/// verification item: every worker admission threshold is the shared helper's value
 /// over an identical snapshot, with the headroom from the one named
 /// constant. A second source of the 640 MiB buffer, or any caller that
 /// admits below the helper threshold, trips this.
@@ -87,7 +87,7 @@ fn worker_admission_uses_resolved_policy() {
     );
 }
 
-/// ITEM-4: a stale budget is refused, never admitted with a reduced
+/// verification item: a stale budget is refused, never admitted with a reduced
 /// target. `can_admit` is the freshness gate; a stale snapshot must fail
 /// it rather than reach `safe_target_bytes`.
 #[test]
@@ -343,7 +343,7 @@ fn worker_never_serves_unwritten_bytes_from_an_allocated_chunk() {
     assert_eq!(worker.handle_read(0, 8), Some(vec![1, 2, 3, 4, 5, 6, 7, 8]));
 }
 
-/// SPEC §12 · ITEM-1 · AUD-33 · invariant check.
+/// Contract: 12 · verification item · AUD-33 · invariant check.
 ///
 /// A mutation that crosses a chunk boundary must leave **neither** old raw
 /// entry readable as its pre-write bytes. The audit geometry: two 2 MiB
@@ -678,6 +678,15 @@ fn device_codec_reclaim_keeps_slab_inside_runtime_hysteresis_and_aborts_below_ha
     // Refusal: breaching the hard sealed reserve still fails
     // closed with Busy so the worker exits and yields VRAM back to the host.
     provider.set_free(reserve - MIB);
+    assert!(matches!(
+        worker.reclaim_under_host_pressure(),
+        Err(VramError::Busy)
+    ));
+
+    // An inadmissible observation refuses even when its reported free value
+    // would otherwise clear the reserve.
+    provider.set_free(total);
+    provider.stale_budget.store(true, Ordering::SeqCst);
     assert!(matches!(
         worker.reclaim_under_host_pressure(),
         Err(VramError::Busy)

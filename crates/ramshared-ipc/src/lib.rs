@@ -208,7 +208,7 @@ impl std::error::Error for FrameError {}
 ///
 /// `boot_id` and `distro_id` are claims/metadata only — they are not
 /// authenticated identity by themselves. Identity comes from the
-/// role-separated HMAC transcript (DT-3).
+/// role-separated HMAC transcript.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Handshake {
     pub min_version: u32,

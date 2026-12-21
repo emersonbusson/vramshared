@@ -80,7 +80,7 @@ emit_verdicts_and_exit() {
 
 # --- VMEM: VMBus map accounting ---------------------------------------------
 # Counts live vmbus_alloc_buffer maps and total vmalloc area attributed to them.
-# Never logs kernel virtual addresses (SPEC: no KASLR material in evidence).
+# Never logs kernel virtual addresses (Contract: no KASLR material in evidence).
 vmbus_maps() {
 	if [ ! -r /proc/vmallocinfo ]; then
 		echo "MAPS unreadable (need root / CONFIG_PROC_PAGE_MONITOR)" | tee -a "$LOG"

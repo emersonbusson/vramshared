@@ -135,7 +135,7 @@ fn worker_handshake_and_read_hit_cycle() {
     worker_thread.join().expect("join worker thread");
 }
 
-/// `invalidate_drops_overlapping_coverage` — DT-11.
+/// `invalidate_drops_overlapping_coverage` — contract requirement.
 ///
 /// An `MSG_INVALIDATE` for `[offset, offset+len)` must drop every cached
 /// entry overlapping that range — compressed extents and raw chunk ranges
@@ -379,7 +379,7 @@ fn worker_handles_promote_and_heartbeat_loop() {
 }
 
 /// invariant check— teardown must be idempotent and bounded.
-/// SPEC: `worker_teardown_is_idempotent_and_bounded`
+/// Contract: `worker_teardown_is_idempotent_and_bounded`
 #[test]
 fn worker_teardown_is_idempotent_and_bounded() {
     let provider = FakeProvider::new(4 * 1024 * 1024 * 1024, 3 * 1024 * 1024 * 1024);
@@ -415,7 +415,7 @@ fn worker_teardown_is_idempotent_and_bounded() {
     assert_eq!(worker.active_chunks_count(), 0);
 }
 
-/// `read_over_16_mib_refuses_before_allocation` — DT-4.
+/// `read_over_16_mib_refuses_before_allocation` — contract requirement.
 ///
 /// A cache read above the private-response ceiling must be refused
 /// **before** any response buffer is allocated. A request at exactly the
@@ -451,7 +451,7 @@ fn read_over_16_mib_refuses_before_allocation() {
     assert!(worker.handle_read(0, 4096).is_none());
 }
 
-/// `worker_compression_refuses_from_zero_or_stale_budget` — DT-4.
+/// `worker_compression_refuses_from_zero_or_stale_budget` — contract requirement.
 #[test]
 fn worker_compression_refuses_from_zero_or_stale_budget() {
     // Zero / unmeasured budget: target is 0 and nothing may be allocated.
@@ -527,5 +527,317 @@ fn compression_admits_the_slab_bridge_and_round_trips_a_page() {
         plain
             .compress_pages_into_slabs(&[page], &mut [None])
             .is_err()
+    );
+}
+
+#[test]
+fn copy_worker_reclaims_only_confirmed_bytes_and_rejects_replayed_free() {
+    use crate::compressed_cache::{SLAB_BYTES, VramSpanAllocator};
+    use crate::gpu_cache_worker::reserve_mode::{
+        Charges, GrowthRequest, confirmed_physical_release, plan_growth,
+    };
+    use ramshared_vram::{
+        CarveoutRefusal, CarveoutReservePolicy, HostPlacementAuthority, ReserveFloorPolicy,
+        ReserveMode, VerifiedSample,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    // 1. Real IPC worker message through wire decoder -> allocation -> overwrite -> invalidate.
+    let (client_sock, worker_sock) = UnixStream::pair().unwrap();
+    let provider = FakeProvider::new(8 * GIB, 6 * GIB);
+    let config = GpuWorkerConfig {
+        target_bytes: 32 * MIB,
+        chunk_bytes: 2 * MIB as usize,
+        reserve_floor_bytes: 2 * GIB,
+        compression_enabled: false,
+    };
+    let handle = std::thread::spawn(move || {
+        run_gpu_worker_loop(worker_sock, provider, config).unwrap();
+    });
+    let mut client = IpcCacheClient::with_pacing(
+        client_sock,
+        Duration::from_millis(100),
+        32 * MIB,
+        PacingPolicy::immediate(),
+    );
+    client.perform_handshake().unwrap();
+    let v1 = vec![0x33u8; 4096];
+    let v2 = vec![0x77u8; 4096];
+    assert_eq!(client.update(0, &v1), CacheMutation::Accepted);
+    std::thread::sleep(Duration::from_millis(10));
+    let mut out = vec![0u8; 4096];
+    assert_eq!(client.read(0, &mut out), CacheRead::Hit);
+    assert_eq!(out, v1);
+    // Overwrite and verify fresh bytes without stale hit.
+    assert_eq!(client.update(0, &v2), CacheMutation::Accepted);
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(client.read(0, &mut out), CacheRead::Hit);
+    assert_eq!(out, v2);
+    // Refresh telemetry confirms active physical occupancy matches provider balance.
+    assert_eq!(client.refresh_cached_bytes().unwrap(), 2 * MIB);
+    assert_eq!(client.disable(), CacheMutation::Accepted);
+    handle.join().unwrap();
+
+    // 2. Logical eviction retaining a live slot credits ZERO physical bytes;
+    // dropping the final slot credits exact SLAB_BYTES.
+    let provider = CodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker = GpuCacheWorker::new(
+        &provider,
+        GpuWorkerConfig {
+            target_bytes: 64 * MIB,
+            chunk_bytes: 2 * MIB as usize,
+            reserve_floor_bytes: 2 * GIB,
+            compression_enabled: true,
+        },
+    );
+    worker.handle_update(0, &vec![0x11u8; 4096]);
+    worker.handle_update(4096, &vec![0x22u8; 4096]);
+    assert_eq!(worker.compressed_slab_count(), 1);
+    let first_evict = worker.evict_coldest_compressed_extent_with_release();
+    assert!(first_evict.logical_evicted);
+    assert_eq!(
+        confirmed_physical_release(
+            first_evict.logical_evicted,
+            first_evict.physical_bytes_released
+        ),
+        0,
+        "retained slab must credit 0 physical bytes"
+    );
+    assert_eq!(worker.compressed_slab_count(), 1);
+    let second_evict = worker.evict_coldest_compressed_extent_with_release();
+    assert!(second_evict.logical_evicted);
+    assert_eq!(
+        confirmed_physical_release(
+            second_evict.logical_evicted,
+            second_evict.physical_bytes_released
+        ),
+        SLAB_BYTES as u64,
+        "last backing drop must credit exact SLAB_BYTES"
+    );
+    assert_eq!(worker.compressed_slab_count(), 0);
+    assert_eq!(confirmed_physical_release(false, 4096), 0);
+
+    // 3. Replayed free after slot reuse is rejected without corrupting the live owner.
+    let mut alloc = VramSpanAllocator::new(4 * MIB);
+    let first_addr = alloc.alloc(512).unwrap();
+    alloc.free(first_addr).unwrap();
+    let reused_addr = alloc.alloc(512).unwrap();
+    assert_eq!(first_addr.slab_index, reused_addr.slab_index);
+    assert_eq!(first_addr.span.offset, reused_addr.span.offset);
+    assert_ne!(first_addr.generation, reused_addr.generation);
+    assert!(alloc.free(first_addr).is_err(), "stale replay must fail");
+    assert!(alloc.free(reused_addr).is_ok(), "live owner remains valid");
+
+    // 4. ReserveMode::plan_growth preserves discrete floor and fails closed on absent UMA authority.
+    let discrete = ReserveMode::Discrete(ReserveFloorPolicy::sealed());
+    let fresh_budget = GpuBudgetSnapshot {
+        adapter: Some(GpuAdapterIdentity {
+            backend: "cuda".into(),
+            key: "a".repeat(32),
+            luid: None,
+            node_mask: None,
+        }),
+        total_bytes: Some(8 * GIB),
+        budget_bytes: 8 * GIB,
+        used_bytes: GIB,
+        source: GpuBudgetSource::DriverReported,
+        sampled_at: Instant::now(),
+    };
+    let charges = Charges {
+        raw_bytes: 16 * MIB,
+        compressed_slab_bytes: 4 * MIB,
+        workspace_bytes: 0,
+        device_codec_reservation: 0,
+        pending_bytes: 0,
+        host_staging_bytes: 4 * MIB,
+    };
+    assert_eq!(charges.total_device_bytes(), Ok(20 * MIB));
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 4 * MIB,
+                target_bytes: 64 * MIB,
+                budget: Some(fresh_budget.clone()),
+                carveout_sample: None,
+            },
+        ),
+        Ok(4 * MIB)
+    );
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 0,
+                target_bytes: 64 * MIB,
+                budget: Some(fresh_budget.clone()),
+                carveout_sample: None,
+            },
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 64 * MIB,
+                target_bytes: 32 * MIB,
+                budget: Some(fresh_budget.clone()),
+                carveout_sample: None,
+            },
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 4 * MIB,
+                target_bytes: 64 * MIB,
+                budget: None,
+                carveout_sample: None,
+            },
+        ),
+        Err(CarveoutRefusal::StaleOrInconsistentSample)
+    );
+    let mut low_budget = fresh_budget.clone();
+    low_budget.used_bytes = 7 * GIB;
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 4 * MIB,
+                target_bytes: 64 * MIB,
+                budget: Some(low_budget),
+                carveout_sample: None,
+            },
+        ),
+        Ok(0)
+    );
+    let mut est_budget = fresh_budget;
+    est_budget.source = GpuBudgetSource::ProviderLocalEstimate;
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 4 * MIB,
+                target_bytes: 64 * MIB,
+                budget: Some(est_budget),
+                carveout_sample: None,
+            },
+        ),
+        Ok(0)
+    );
+    let uma = ReserveMode::CarveoutIgpu(CarveoutReservePolicy::default());
+    assert_eq!(
+        plan_growth(
+            &uma,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 64 * MIB,
+                target_bytes: 512 * MIB,
+                budget: None,
+                carveout_sample: None,
+            },
+        ),
+        Err(CarveoutRefusal::StaleOrInconsistentSample)
+    );
+    let absent_sample = VerifiedSample {
+        dedicated_bytes: 2_130_460_672,
+        process_budget_bytes: 16_516 * MIB,
+        host_segment_used_bytes: 100 * MIB,
+        process_used_bytes: 0,
+        overhead_bytes: 4 * MIB,
+        cap_bytes: 512 * MIB,
+        pending_commitment_bytes: 0,
+        current_slab_bytes: 0,
+        pending_slab_bytes: 0,
+        fresh_and_consistent: true,
+        authority: HostPlacementAuthority::absent(),
+    };
+    assert_eq!(
+        plan_growth(
+            &uma,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 64 * MIB,
+                target_bytes: 512 * MIB,
+                budget: None,
+                carveout_sample: Some(absent_sample),
+            },
+        ),
+        Err(CarveoutRefusal::MissingHostAuthority)
+    );
+    // Synthetic policy evaluator verifies CarveoutIgpu ceiling clamp wiring without granting authority.
+    assert_eq!(
+        super::reserve_mode::plan_growth_with(
+            &uma,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 64 * MIB,
+                target_bytes: 512 * MIB,
+                budget: None,
+                carveout_sample: Some(absent_sample),
+            },
+            |_, _| Ok(64 * MIB),
+        ),
+        Ok(64 * MIB)
+    );
+    let ovf_charges = Charges {
+        raw_bytes: u64::MAX,
+        pending_bytes: 1,
+        ..Charges::default()
+    };
+    assert_eq!(
+        ovf_charges.total_device_bytes(),
+        Err(CarveoutRefusal::ArithmeticOverflow)
+    );
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 0,
+                target_bytes: 512 * MIB,
+                budget: None,
+                carveout_sample: None,
+            },
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        plan_growth(
+            &discrete,
+            &charges,
+            &GrowthRequest {
+                requested_bytes: 64 * MIB,
+                target_bytes: 512 * MIB,
+                budget: None,
+                carveout_sample: None,
+            },
+        ),
+        Err(CarveoutRefusal::StaleOrInconsistentSample)
+    );
+    assert_eq!(confirmed_physical_release(false, 4096), 0);
+    assert_eq!(confirmed_physical_release(true, 4096), 4096);
+    assert_eq!(
+        super::reserve_mode::clamp_admitted_growth(64 * MIB, 64 * MIB, 128 * MIB, 512 * MIB),
+        64 * MIB
+    );
+    assert_eq!(
+        super::reserve_mode::clamp_admitted_growth(32 * MIB, 64 * MIB, 128 * MIB, 512 * MIB),
+        0
+    );
+    assert_eq!(
+        super::reserve_mode::clamp_admitted_growth(64 * MIB, 64 * MIB, 600 * MIB, 512 * MIB),
+        0
     );
 }

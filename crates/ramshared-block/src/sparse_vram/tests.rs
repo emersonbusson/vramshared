@@ -11,8 +11,8 @@ use ramshared_vram::enforced_free_floor_from_configured;
 
 /// A policy with an explicit configured minimum and the sealed percent.
 ///
-/// `min_floor_bytes` is the resolved minimum term (DT-1), not a raw
-/// "reserve floor". `0` is the DT-9 degenerate case that never raises an
+/// `min_floor_bytes` is the resolved minimum term, not a raw
+/// "reserve floor". `0` is the contract requirement degenerate case that never raises an
 /// allocation because the 20% share still binds.
 fn policy(min_floor_bytes: u64) -> ReserveFloorPolicy {
     ReserveFloorPolicy {
@@ -419,7 +419,7 @@ fn env_helpers_have_sane_defaults() {
     if std::env::var("RAMSHARED_MIN_VRAM_FREE_MIB").is_err()
         && std::env::var("MIN_VRAM_HEADROOM_MIB").is_err()
     {
-        // DT-3: the sealed manifest authority, not an arbitrary default.
+        // contract requirement: the sealed manifest authority, not an arbitrary default.
         // The old reader returned 512 MiB and clamped overrides to
         // [128, 4096], silently accepting a 128 MiB floor on a shared host.
         let policy = sealed_reserve_policy();
@@ -432,7 +432,7 @@ fn env_helpers_have_sane_defaults() {
 }
 #[test]
 fn sealed_reserve_policy_rejects_override_below_sealed() {
-    // DT-8: raise-only. A 128 MiB override — the value the old clamp
+    // contract requirement: raise-only. A 128 MiB override — the value the old clamp
     // silently accepted — must be refused, not clamped up.
     let base = ReserveFloorPolicy::from_manifest(SEALED_RESERVE_MIN_MIB, SEALED_RESERVE_PERCENT)
         .expect("sealed literals are valid");
@@ -459,7 +459,7 @@ fn sealed_reserve_policy_rejects_override_below_sealed() {
 fn sparse_admission_uses_shared_reserve_floor() {
     // invariant check— refusal plus legitimate pass.
     //
-    // DT-5: the sparse tier must refuse below the **shared** three-term
+    // contract requirement: the sparse tier must refuse below the **shared** three-term
     // floor, not below the configured reserve alone. Before this rewire,
     // `reserve_floor_bytes = 0` admitted any allocation and the tier
     // dropped both the 20% capacity share and the 640 MiB runtime buffer.
@@ -494,7 +494,7 @@ fn sparse_admission_uses_shared_reserve_floor() {
 
 #[test]
 fn sparse_probe_floor_matches_shared_reserve() {
-    // DT-5: the demotion probe floor is the same value admission uses.
+    // contract requirement: the demotion probe floor is the same value admission uses.
     let total = 6 * 1024 * 1024 * 1024u64;
     let configured = 2048 * 1024 * 1024u64;
     let capacity = ramshared_vram::ReserveFloorPolicy::helper_capacity(Some(total), total);

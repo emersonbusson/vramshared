@@ -50,7 +50,10 @@ fn asynchronous_production_launcher_retains_failure_until_scope_is_quiescent() {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
-        assert!(error.contains("worker handshake failed"), "{error}");
+        assert!(
+            error.to_string().contains("worker handshake failed"),
+            "{error}"
+        );
         while !startup.is_quiescent() {
             assert!(
                 Instant::now() < deadline,
@@ -94,6 +97,7 @@ fn invalid_worker_request_releases_only_empty_launch_custody() {
             .result
             .err()
             .unwrap()
+            .to_string()
             .contains("invalid worker custody identity")
     );
     assert!(outcome.creator_child.is_none());

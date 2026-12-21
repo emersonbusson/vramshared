@@ -429,6 +429,16 @@ mod tests {
             systemctl: Path::new("/usr/bin/systemctl"),
             unit: &unit.name,
         };
+        if let Some(record) = host.progress() {
+            assert!(record.owner_pid > 0 && record.owner_start_ticks > 0);
+        }
+        let missing_name = format!("{}-missing.service", unit.name.trim_end_matches(".service"));
+        let missing = SystemStop {
+            scheduled: false,
+            systemctl: host.systemctl,
+            unit: &missing_name,
+        };
+        assert!(missing.submit().is_err());
         let deadline = Instant::now() + Duration::from_secs(8);
         let wait_until = |state: &dyn Fn(&ObservedUnit) -> bool| {
             loop {

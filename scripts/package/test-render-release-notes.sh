@@ -122,8 +122,6 @@ grep -Fq 'Standardize automated release notes' "$TMP/curated-offline.md"
 grep -Fq 'release attribution metadata unavailable' "$TMP/curated-offline.log"
 ! grep -Fq 'Changes by @' "$TMP/curated-offline.md"
 
-
-
 # 5. Refusal tests (#13): invalid tags, invalid repo, empty generated notes
 for bad_tag in "v1.0.6-dirty" "1.0.6" "v0.14.1" "../v1.0.6"; do
   if bash "$SCRIPT" --tag "$bad_tag" --repo emersonbusson/vramshared --generated-notes-file "$TMP/generated.json" --out "$TMP/bad.md" 2>/dev/null; then
@@ -145,3 +143,11 @@ if bash "$SCRIPT" --tag v1.0.8 --repo emersonbusson/vramshared --changelog "$TMP
   exit 1
 fi
 echo "PASS render-release-notes refuses empty release notes"
+
+for bad_commit in "HEAD" "1234" "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" "../bad"; do
+  if bash "$SCRIPT" --tag v1.0.6 --repo emersonbusson/vramshared --changelog "$TMP/CHANGELOG.md" --target-commit "$bad_commit" --out "$TMP/bad.md" 2>/dev/null; then
+    echo "FAIL expected refusal for bad target commit: $bad_commit" >&2
+    exit 1
+  fi
+done
+echo "PASS render-release-notes refuses invalid target commit"

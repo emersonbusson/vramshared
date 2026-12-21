@@ -112,7 +112,7 @@ impl<O: OriginStorage, C: BestEffortCache> AuthoritativeOriginBackend<O, C> {
         self.pooled.as_ref().map(Arc::clone)
     }
 
-    /// Whether the cache may be used right now (DT-9), revoking what is
+    /// Whether the cache may be used right now, revoking what is
     /// there when the authority refuses.
     ///
     /// An unleased cache must not serve or be populated, and leaving it
@@ -448,7 +448,7 @@ impl<O: OriginStorage, C: BestEffortCache> AuthoritativeOriginBackend<O, C> {
     /// committed, so a mid-write failure revokes the cache and leaves reads
     /// falling back to origin — correctness never depends on the mirror.
     fn update_cache(&self, offset: u64, data: &[u8]) {
-        // DT-9: no mirror into an unleased cache.
+        // contract requirement: no mirror into an unleased cache.
         if !self.cache_admitted() {
             return;
         }
@@ -492,7 +492,7 @@ impl<O: OriginStorage, C: BestEffortCache> AuthoritativeOriginBackend<O, C> {
         if destination.is_empty() {
             return Ok(());
         }
-        // DT-9: the cache is consulted only under an admitted authority; an
+        // contract requirement: the cache is consulted only under an admitted authority; an
         // unleased cache is revoked and the read falls through to origin.
         let cache_admitted = self.cache_admitted();
         let read = if cache_admitted {
@@ -592,7 +592,7 @@ impl<O: OriginStorage, C: BestEffortCache> AuthoritativeOriginBackend<O, C> {
             self.origin
                 .read_exact_at(offset, destination)
                 .inspect_err(|_| self.mark_origin_failed())?;
-            pooled.record_origin_fallback();
+            pooled.record_origin_fallback(destination.len() as u64);
             if let Ok(mut s) = self.state.lock() {
                 s.telemetry.fallback_reads = s.telemetry.fallback_reads.saturating_add(1);
             }

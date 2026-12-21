@@ -18,7 +18,7 @@ use ramshared_wsl2d::{
 };
 
 /// Per-request residency shared by NBD workers (single and broker): arms the latency
-/// canary (§9, baseline→Canary; serve-only, DT-16) and runs the §9.4 probe (content/free in
+/// canary (§9, baseline→Canary; serve-only, contract requirement) and runs the §9.4 probe (content/free in
 /// cadence, with hysteresis via streak). Returns `Some(reason)` if any signal requests DEMOTE;
 /// the caller decides the ACTION (local swapoff in single, `DemoteAll` via broker in multi-slice).
 pub(crate) struct ResidencyCheckState<'a, M: VramMemory> {
@@ -114,7 +114,7 @@ pub(crate) fn sparse_residency_config(reserve_floor_bytes: u64) -> ResidencyConf
 /// Sparse latency is **chunk-alloc latency**, not WDDM eviction, so it is not
 /// the §9 / ADR-0003 eviction signal and must not tear the tier down
 /// (`false DEMOTE` — `Documentation/architecture/three-tier-cascade.rst`
-/// ITEM-2). Only a real integrity failure (`Corruption`) forces the tier out.
+/// verification item). Only a real integrity failure (`Corruption`) forces the tier out.
 ///
 /// `FreeFloor` **does** swapoff (`e5ef5fcf`): the sparse cache holds live swap
 /// pages, so `sparse_vram::try_reclaim` cannot free anything while
@@ -141,7 +141,7 @@ pub(crate) fn demote_spawn_authorized(
 /// Build the DEMOTE status record the CLI `status --json` surface reads.
 ///
 /// `pending_age_secs` is `None` for every routine publish; it is set only when
-/// a drain has outlived the stuck-detection window (SPEC §9.2), which is the
+/// a drain has outlived the stuck-detection window, which is the
 /// one place the loop is allowed to describe a hang.
 pub(crate) fn demote_status(
     total: u64,
@@ -203,7 +203,7 @@ pub(crate) fn observe_global_free_floor(
     }
 }
 
-/// DT-7 check (b): bind the resolved policy to what the seal verified.
+/// contract requirement check (b): bind the resolved policy to what the seal verified.
 ///
 /// The verified literals come from the single authority in
 /// `ramshared_vram::reserve_policy` (`SEALED_RESERVE_MIN_MIB` /
@@ -230,7 +230,7 @@ pub(crate) fn enforce_reserve_policy_binding(
     Ok(())
 }
 
-/// Resolve and bind the configured reserve floor at NBD startup (DT-1/DT-7/DT-10).
+/// Resolve and bind the configured reserve floor at NBD startup.
 pub(crate) fn resolve_reserve_floor_policy(
     native_origin_mode: bool,
     total: u64,

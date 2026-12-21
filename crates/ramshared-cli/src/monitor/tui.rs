@@ -6,7 +6,9 @@
 // File: crates/ramshared-cli/src/monitor/tui.rs
 //! Interactive ratatui event loop and update re-exec handling.
 
+mod benchmark;
 mod handoff;
+mod input;
 mod update_wake;
 
 use super::*;
@@ -183,7 +185,7 @@ pub(super) fn tui_loop_with_handoff<B: Backend>(
         runtime.metadata(identity_cache, process_origin, allow_reexec, runtime_notice);
     // A pending self-refresh is taken **after** one frame is drawn, so the
     // operator sees which transition is happening before the process is
-    // replaced (SPEC DT-4 / NFR-5).
+    // replaced.
     let mut pending_restart = dashboard_metadata.restart_executable.clone();
     let mut next_identity_refresh = Instant::now() + identity_refresh_interval;
     let history_limit = ((options.history_seconds * MILLIS_PER_SECOND) / options.interval_ms)
@@ -197,6 +199,8 @@ pub(super) fn tui_loop_with_handoff<B: Backend>(
     let benchmark_evidence = options.benchmark_evidence_path();
     let mut next_sample = Instant::now();
     let mut observation = runtime.observe(&benchmark_evidence)?;
+    let mut benchmark = benchmark::Benchmark::default();
+    let mut exit_after_benchmark = false;
     let mut last_successful_sample = Instant::now();
     let mut last_io_sample = Some((
         observation.control_plane.swap_read_bytes,
@@ -445,17 +449,31 @@ pub(super) fn tui_loop_with_handoff<B: Backend>(
                 .map_err(|error| MonitorError::Io(error.to_string()))?;
             repaint = false;
         }
+        benchmark.poll();
+        if exit_after_benchmark && !benchmark.owns_work() {
+            return Ok(TuiExit::UserRequested);
+        }
         let _ = terminal.draw(|frame| {
-            dashboard::draw(
-                frame,
-                &observation,
-                &ui.history,
-                &dashboard_metadata,
-                ui.language,
-                ui.screen,
-            )
+            if benchmark.visible {
+                benchmark.draw(frame, ui.language);
+            } else {
+                let benchmark_status = benchmark.background_status(ui.language);
+                dashboard::draw(
+                    frame,
+                    &observation,
+                    &ui.history,
+                    &dashboard_metadata,
+                    ui.language,
+                    ui.screen,
+                );
+                if let Some(status) = benchmark_status.as_deref() {
+                    benchmark::draw_background_status(frame, status);
+                }
+            }
         });
-        if let Some(executable) = pending_restart.take() {
+        if benchmark.allows_restart()
+            && let Some(executable) = pending_restart.take()
+        {
             *handoff_state = Some(ui);
             return Ok(TuiExit::Restart(executable));
         }
@@ -467,44 +485,17 @@ pub(super) fn tui_loop_with_handoff<B: Backend>(
         if matches!(event, Some(Event::Resize(..))) {
             repaint = true;
         }
-        if let Some(Event::Key(key)) = event.as_ref()
+        if let Some(Event::Key(key)) = event
             && key.kind == KeyEventKind::Press
+            && !exit_after_benchmark
+            && input::requests_exit(key, &mut ui, &mut benchmark, &observation, options)
         {
-            match key.code {
-                KeyCode::Char('q') => return Ok(TuiExit::UserRequested),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(TuiExit::UserRequested);
-                }
-                KeyCode::Esc => {
-                    if ui.screen == Screen::Main {
-                        return Ok(TuiExit::UserRequested);
-                    }
-                    ui.screen = Screen::Main;
-                }
-                KeyCode::Char('l') => ui.language = ui.language.toggle(),
-                KeyCode::Char('p') => {
-                    ui.screen = if ui.screen == Screen::Pressure {
-                        Screen::Main
-                    } else {
-                        Screen::Pressure
-                    };
-                }
-                KeyCode::Char('d') => {
-                    ui.screen = if ui.screen == Screen::Details {
-                        Screen::Main
-                    } else {
-                        Screen::Details
-                    };
-                }
-                KeyCode::Char('?') => {
-                    ui.screen = if ui.screen == Screen::Help {
-                        Screen::Main
-                    } else {
-                        Screen::Help
-                    };
-                }
-                _ => {}
+            if !benchmark.owns_work() {
+                return Ok(TuiExit::UserRequested);
             }
+            benchmark.cancel();
+            benchmark.visible = true;
+            exit_after_benchmark = true;
         }
     }
 }

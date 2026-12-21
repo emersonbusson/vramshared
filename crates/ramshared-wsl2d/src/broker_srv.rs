@@ -8,10 +8,10 @@
 //!
 //! Same discipline as the arbiter: [`BrokerCore`] receives [`CoreEvent`]s and returns [`Outbound`]s
 //! that the IO layer ([`spawn_broker`]) executes — send `Msg` to the session, close session, request
-//! the worker to zero a slice (DT-17), or log (RF-B4).
+//! the worker to zero a slice, or log (RF-B4).
 //!
-//! (DT-18/20/22), reconciliation (DT-9/21), rebalancing with hygiene (DT-17), DemoteAll and **revocable
-//! lease (RF-B3/DT-19)**. The IO layer ([`spawn_broker`]) runs the core over TCP (DT-2/24);
+//!, reconciliation, rebalancing with hygiene, DemoteAll and **revocable
+//! lease (RF-B3/contract requirement)**. The IO layer ([`spawn_broker`]) runs the core over TCP;
 //! only the wiring in the daemon's `run_nbd` is missing (`--slices`/`--arbiter-listen`).
 
 use std::collections::{BTreeMap, HashMap};
@@ -33,7 +33,7 @@ mod transport;
 use transport::IoEvent;
 pub use transport::{BrokerConfig, IO_EVENT_CAP, MAX_SESSIONS, spawn_broker};
 
-/// NBD endpoints that agents receive in `SwapOn`, chosen by the transport (DT-25).
+/// NBD endpoints that agents receive in `SwapOn`, chosen by the transport.
 #[derive(Clone, Debug, Default)]
 pub struct EndpointCfg {
     pub nbd_unix: Option<String>,
@@ -61,7 +61,7 @@ pub enum Outbound {
         len: u64,
     },
     Log(String),
-    /// Reconciled telemetry sample (RF-5); the IO layer timestamps `t`/`branch`/`commit`.
+    /// Reconciled telemetry sample; the IO layer timestamps `t`/`branch`/`commit`.
     Telemetry(TelemetryCore),
 }
 
@@ -106,9 +106,9 @@ struct TenantState {
     /// The broker must not invent the figure a tenant never sent.
     psi: Option<PsiSample>,
     reconciled: bool,
-    /// Last memory telemetry of the tenant (RF-2); `None` if the agent does not report cgroup/diskstats.
+    /// Last memory telemetry of the tenant; `None` if the agent does not report cgroup/diskstats.
     mem: Option<TenantMem>,
-    /// Occupied swap (bytes) in the `Active` slices of this tenant, derived in `Psi` (DT-10/F-v2-2).
+    /// Occupied swap (bytes) in the `Active` slices of this tenant, derived in `Psi`.
     occupied_bytes: u64,
 }
 
@@ -136,21 +136,21 @@ pub struct BrokerCore {
     lease_ttl: Duration,
     tenants: BTreeMap<TenantId, TenantState>,
     sessions: HashMap<usize, TenantId>, // live connection → tenant
-    name_to_id: HashMap<String, TenantId>, // stable ID by name (DT-22)
+    name_to_id: HashMap<String, TenantId>, // stable ID by name
     next_tenant: TenantId,
     pending_dest: HashMap<SliceId, TenantId>, // destination of a MoveSlice in flight (post-zero)
     lease_book: LeaseBook,
     last_rebalance: Option<Instant>,
-    // Telemetria/reconciliação (SPEC broker-telemetry-reconciliation).
-    slice_io: Arc<Vec<SliceIoCounters>>, // counters per slice (data-plane writes, RF-1/DT-1)
-    vram: Arc<VramGauge>,                // VRAM gauge published by the worker (RF-3/DT-5)
-    demotes_total: u64,                  // accumulated canary DEMOTEs (RF-4)
+    // Telemetria/reconciliação.
+    slice_io: Arc<Vec<SliceIoCounters>>, // counters per slice (data-plane writes, contract requirement/contract requirement)
+    vram: Arc<VramGauge>,                // VRAM gauge published by the worker
+    demotes_total: u64,                  // accumulated canary DEMOTEs
     last_demote_reason: Option<String>,
     demotes_at_last_sample: u64, // baseline for the `demotes_delta` per tick
-    recon_flag: ReconcileFlag,   // candidate flag (hysteresis DT-12)
+    recon_flag: ReconcileFlag,   // candidate flag (hysteresis contract requirement)
     recon_count: u32,            // consecutive ticks with the same candidate flag
-    tol_frac: f64,               // reconciliation tolerance (DT-7)
-    recon_streak: u32,           // ticks to confirm the flag (DT-12)
+    tol_frac: f64,               // reconciliation tolerance
+    recon_streak: u32,           // ticks to confirm the flag
     // R4: slices post-`SwapOffDone` waiting for zero confirmation (`ZeroDone`), with number of ticks
     // without confirmation. If `try_send(ZeroExport)` failed (channel full), `ZeroDone` does not arrive → the tick
     // re-emits zero (retry) until confirmed; escalates to ERROR after N. Only slices HERE have already been
@@ -178,7 +178,7 @@ const MAX_TENANT_NAME_BYTES: usize = 64;
 /// able to grow `tenants`/`name_to_id` without limit.
 const MAX_TENANTS: usize = 64;
 
-/// Maps only an exact NBD block-device identity to its slice (DT-10/DT-21).
+/// Maps only an exact NBD block-device identity to its slice.
 fn dev_to_slice(dev: &str) -> Option<SliceId> {
     let dev = dev.trim();
     let base = if let Some(base) = dev.strip_prefix("/dev/") {
@@ -251,12 +251,12 @@ impl BrokerCore {
                 .nbd_tcp
                 .clone()
                 .map(|(host, port)| NbdEndpoint::Tcp { host, port }),
-            // WinDrive is lease-only (SPEC windows-swap-driver DT-7); no NBD endpoint.
+            // WinDrive is lease-only; no NBD endpoint.
             TransportKind::WinDrive | TransportKind::DccAgent => None,
         }
     }
 
-    /// Sends `msg` to the tenant's live session (or logs if absent — DT-20).
+    /// Sends `msg` to the tenant's live session (or logs if absent — contract requirement).
     fn to_tenant(&self, tenant: TenantId, msg: Msg, out: &mut Vec<Outbound>) {
         match self.tenants.get(&tenant).and_then(|t| t.sid) {
             Some(sid) => out.push(Outbound::ToSession(sid, msg)),
@@ -434,7 +434,7 @@ impl BrokerCore {
             )));
             return;
         }
-        // Hygiene (DT-17): zeroes before release. ZeroDone → release. The
+        // Hygiene: zeroes before release. ZeroDone → release. The
         // tenant already did swapoff → safe to zero; enters pending_zero for
         // the tick retry (R4).
         self.swap_ack.remove(&slice);
@@ -511,7 +511,7 @@ impl BrokerCore {
         if id == self.next_tenant {
             self.next_tenant += 1;
         }
-        // DT-22: tenant already has a different live session → duplicate.
+        // contract requirement: tenant already has a different live session → duplicate.
         if let Some(t) = self.tenants.get(&id)
             && t.present
             && t.sid.is_some()
@@ -570,7 +570,7 @@ impl BrokerCore {
         if let Some(t) = self.tenants.get_mut(&id) {
             t.psi = Some(sample);
             t.mem = mem;
-            // Reconciliation (DT-9/21): on the 1st Psi, re-adopts slices that the agent already has mounted.
+            // Reconciliation: on the 1st Psi, re-adopts slices that the agent already has mounted.
             if !t.reconciled {
                 t.reconciled = true;
                 for e in &swaps {
@@ -588,7 +588,7 @@ impl BrokerCore {
                 }
             }
         }
-        // occupied (DT-10/F-v2-2): Σ used_kb*1024 of swaps that match Active slices of this tenant.
+        // occupied: Σ used_kb*1024 of swaps that match Active slices of this tenant.
         let occupied: u64 = swaps
             .iter()
             .filter_map(|e| dev_to_slice(&e.dev).map(|sl| (sl, e.used_kb)))
@@ -603,7 +603,7 @@ impl BrokerCore {
             t.occupied_bytes = occupied;
         }
         self.lease_book.renew_active(id, now, self.lease_ttl);
-        out.push(Outbound::ToSession(sid, Msg::Ack)); // DT-18: heartbeat
+        out.push(Outbound::ToSession(sid, Msg::Ack)); // contract requirement: heartbeat
     }
 }
 

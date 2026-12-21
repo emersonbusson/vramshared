@@ -61,6 +61,7 @@ mod tui;
 #[cfg_attr(not(test), allow(unused_imports))]
 use compact::*;
 pub use i18n::Language;
+pub(crate) use i18n::pt_br;
 #[cfg_attr(not(test), allow(unused_imports))]
 use latency::*;
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -112,7 +113,7 @@ const DEFAULT_MAX_LOG_BYTES: u64 = 50 * 1024 * 1024;
 ///
 /// This is a display refresh, not a measurement cadence: the observation
 /// stream has its own interval. It only bounds how long a stale restart hint
-/// can stay on screen before the next probe (SPEC DT-4 / NFR-5).
+/// can stay on screen before the next probe.
 const IDENTITY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Budget sample freshness window, in milliseconds.
@@ -337,6 +338,9 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
     control_plane.unmanaged_memory_kib = unmanaged_kib;
     control_plane.unmanaged_processes = unmanaged_count;
 
+    let zram_cpu =
+        observations::collect_zram_cpu_observation(Path::new("/sys/block"), &tier_devices.zram);
+
     Ok(Observation {
         status: status_map.into_iter().collect(),
         epoch_ms: unix_epoch_ms(),
@@ -353,6 +357,7 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
         control_plane,
         gpu,
         tier_devices,
+        zram_cpu,
         operation_progress: crate::operation_progress::read_live_operation_progress(),
         top_processes,
         errors,

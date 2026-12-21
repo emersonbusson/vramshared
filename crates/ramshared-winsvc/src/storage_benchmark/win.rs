@@ -7,7 +7,7 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/storage_benchmark/win.rs
 //! Windows-specific fixed NTFS volume enumeration, Win32 GUID verification,
-//! and bounded benchmark orchestration (`DT-27`).
+//! and bounded benchmark orchestration (`contract requirement`).
 
 use super::*;
 use std::os::windows::ffi::OsStrExt;
@@ -226,44 +226,62 @@ pub(super) fn execute_windows_benchmark(
         });
     }
 
-    let mut samples_by_vol: Vec<Vec<WindowsSampleOutcome>> = vec![Vec::new(); eligible.len()];
-    let mut staging_dirs: Vec<PathBuf> = Vec::with_capacity(eligible.len());
-    for vol in &eligible {
-        staging_dirs.push(choose_verified_staging_dir(vol, tx_short)?);
-    }
-
-    let run_res = (|| -> Result<(), String> {
-        for round in 0..ROUNDS_PER_VOLUME {
-            for offset in 0..eligible.len() {
-                let vol_idx = (round + offset) % eligible.len();
-                let seed = now_ms
-                    ^ ((round as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                    ^ ((vol_idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-                let leaf = format!("bench-r{round}-v{vol_idx}.bin");
-                let sample = run_sample_in_dir(
-                    &staging_dirs[vol_idx],
-                    &leaf,
-                    seed,
-                    round,
-                    ProbeGeometry::PRODUCTION,
-                )?;
-                samples_by_vol[vol_idx].push(sample);
+    let staged = execute_staged_benchmark_rounds(
+        &eligible,
+        now_ms,
+        ProbeGeometry::PRODUCTION,
+        |vol| choose_verified_staging_dir(vol, tx_short),
+        |vol| {
+            let root_mount = format!("{}:\\", vol.drive_letter);
+            let current_guid = volume_guid_for_mount(&root_mount).ok_or_else(|| {
+                format!(
+                    "volume {}: GUID unavailable before sample",
+                    vol.drive_letter
+                )
+            })?;
+            if current_guid != vol.volume_id {
+                return Err(format!(
+                    "volume {}: GUID drifted before sample",
+                    vol.drive_letter
+                ));
             }
-        }
-        Ok(())
-    })();
-
-    for dir in &staging_dirs {
-        let _ = fs::remove_dir_all(dir);
-    }
-    run_res?;
+            let wide = wide_null(&root_mount);
+            let mut free_avail: u64 = 0;
+            let mut total: u64 = 0;
+            let mut total_free: u64 = 0;
+            #[allow(unsafe_code)]
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+            };
+            if ok == 0 || free_avail < BENCHMARK_REQUIRED_FREE_BYTES {
+                return Err(format!(
+                    "volume {}: free space dropped below benchmark floor before sample",
+                    vol.drive_letter
+                ));
+            }
+            Ok(())
+        },
+        |dir| fs::remove_dir_all(dir).map_err(|err| err.to_string()),
+    )?;
 
     let mut results = Vec::with_capacity(eligible.len());
-    for (vol, samples) in eligible.iter().zip(samples_by_vol) {
+    for (vol, samples) in eligible.iter().zip(staged.samples_by_volume) {
         results.push(summarize_windows_results(vol, samples)?);
     }
-    let (status, recommended_drive, recommended_volume_id, rationale) =
-        recommend_windows_winner(use_case, &results);
+    let cleanup_verified = staged.cleanup_verified && results.iter().all(|r| r.cleanup_verified);
+    let (status, recommended_drive, recommended_volume_id, rationale) = if !cleanup_verified {
+        (
+            "cleanup_unverified".into(),
+            None,
+            None,
+            format!(
+                "recommendation withheld: staging cleanup unverified ({})",
+                staged.cleanup_errors.join("; ")
+            ),
+        )
+    } else {
+        recommend_windows_winner(use_case, &results)
+    };
 
     Ok(WindowsBenchmarkReport {
         schema_version: 1,
@@ -275,7 +293,7 @@ pub(super) fn execute_windows_benchmark(
         per_volume_write_cap_bytes: PER_VOLUME_WRITE_CAP_BYTES,
         required_free_bytes_per_volume: BENCHMARK_REQUIRED_FREE_BYTES,
         writes_performed: true,
-        cleanup_verified: results.iter().all(|r| r.cleanup_verified),
+        cleanup_verified,
         status,
         recommended_drive,
         recommended_volume_id,

@@ -180,7 +180,7 @@ pub(super) fn session(
 
             match (psi_res, swaps_res) {
                 (Ok(sample), Ok(swaps)) => {
-                    // RF-2: memory telemetry (cgroup swap + diskstats of mounted nbds, DT-10/11).
+                    // contract requirement: memory telemetry (cgroup swap + diskstats of mounted nbds, contract requirement/11).
                     let mem = Some(TenantMem {
                         swap_current: psi::read_memcg_swap(),
                         diskstats_io: active
@@ -348,7 +348,7 @@ pub(super) fn handle_msg(
         } => {
             let dev = format!("{}{}", cfg.nbd_base, slice);
             active.insert(slice, SliceRecord::Active { dev: dev.clone() });
-            let prio = swap_prio.or(cfg.swap_prio); // DT-7: broker is authoritative; CLI is fallback
+            let prio = swap_prio.or(cfg.swap_prio); // contract requirement: broker is authoritative; CLI is fallback
             cmd_tx
                 .send(ExecCmd::On {
                     slice,
@@ -416,7 +416,7 @@ pub(super) fn handle_msg(
 
 /// Maps one [`ExecCmd`] onto one [`ExecResult`] through the supplied attach/detach
 /// runners. Pure with respect to the host: the runners own every mutation, so the
-/// mapping and its failure text are unit-testable without touching swap (DT-27).
+/// mapping and its failure text are unit-testable without touching swap.
 pub(super) fn execute_command<Attach, Detach>(
     cmd: ExecCmd,
     attach: &mut Attach,

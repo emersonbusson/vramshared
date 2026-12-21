@@ -167,7 +167,7 @@ impl NbdServeBackend for OriginServeBackend<'_> {
             Ok(()) => None,
             Err(SubmitError::Full(job)) => Some(job),
             Err(SubmitError::Degraded(job)) => {
-                // DT-5: a dead worker is refused loudly, never a silent shrink.
+                // contract requirement: a dead worker is refused loudly, never a silent shrink.
                 eprintln!(
                     "[ramsharedd] serve pool degraded: refusing job handle={}",
                     job.req.handle
@@ -205,7 +205,7 @@ impl NbdServeBackend for OriginServeBackend<'_> {
     ) {
         if self.recovery_cadence.due_at(Instant::now()) {
             let critical_reclaim = critical_cache_reclaim_pending(self.daemon_instance_id);
-            let lease_live = self
+            let host_authorized = self
                 .runtime
                 .admission
                 .as_ref()
@@ -235,7 +235,10 @@ impl NbdServeBackend for OriginServeBackend<'_> {
             self.runtime.workers.recover_with_authority(
                 starter,
                 &self.runtime.backend,
-                lease_live && pressure_allowed,
+                super::worker_recovery::RecoveryAdmission {
+                    host_authorized,
+                    pressure_allows_launch: pressure_allowed,
+                },
                 authority,
             );
             self.runtime
@@ -328,7 +331,11 @@ fn drive_nbd_loop(
             }
         };
 
-        if msg.is_none() && state.recovery_activation.is_pending() && !backend.publication_due() {
+        if state.should_fast_continue_pending_activation(
+            msg.is_none(),
+            backend.publication_due(),
+            Instant::now(),
+        ) {
             continue;
         }
 
@@ -348,7 +355,14 @@ fn drive_nbd_loop(
                     state.request_shutdown();
                     continue 'serve;
                 }
-                WMsg::Job(job) => backend.submit_job(job),
+                WMsg::Job(job) => {
+                    // Flush any due telemetry/heartbeat publication before submitting
+                    // work so sustained worker-pool bursts cannot starve heartbeats.
+                    if backend.publication_due() {
+                        backend.on_tick(nbd_dev, &mut state, starter);
+                    }
+                    backend.submit_job(job)
+                }
                 WMsg::ZeroExport { base, len, done } => {
                     let ok = backend.zero_export(base, len);
                     let _ = done.send(ok);
@@ -394,9 +408,13 @@ fn drive_nbd_loop(
         // backend mode — including `Origin`, the production path — so pages
         // allocated after `lock_memory` cannot land on the swap this daemon serves.
         if state.heartbeat_due() {
-            if !relock_resident() {
+            let locked = relock_resident();
+            state.lock_health.record_relock(locked);
+            if !locked {
                 eprintln!(
-                    "[ramsharedd] re-lock of resident pages failed; pages allocated since the lock may still be swappable to {nbd_dev}"
+                    "[ramsharedd] re-lock of resident pages failed (failures={}, optional_allocations_restricted={}); pages allocated since the lock may still be swappable to {nbd_dev}",
+                    state.lock_health.lock_failures,
+                    state.lock_health.optional_allocations_restricted
                 );
             }
             if let Some(error) = backend.probe_gpu_lost()
@@ -570,6 +588,7 @@ mod pre_inline_tests {
     struct OrderRecordingBackend {
         events: Vec<&'static str>,
         due: bool,
+        accept_in_pool: bool,
     }
 
     impl NbdServeBackend for OrderRecordingBackend {
@@ -582,7 +601,20 @@ mod pre_inline_tests {
         }
 
         fn submit_job(&mut self, job: Job) -> Option<Job> {
-            Some(job)
+            self.events.push("submit_job");
+            if self.accept_in_pool {
+                let _ = job.reply.send(Reply {
+                    reply: ramshared_block::encode_simple_reply(0, job.req.handle),
+                    data: Vec::new(),
+                    credit: job.credit,
+                    disconnect: false,
+                    silent_disconnect: false,
+                });
+                None
+            } else {
+                // Simulate ServePool::SubmitError::Full forcing inline execution.
+                Some(job)
+            }
         }
 
         fn serve_inline(&mut self, req: &Request, _payload: &[u8]) -> ServeOutcome {
@@ -653,6 +685,10 @@ mod pre_inline_tests {
         }
     }
 
+    /// When ServePool is full and `publication_due()` is true, `drive_nbd_loop`
+    /// flushes `on_tick()` BEFORE submitting or entering synchronous
+    /// `serve_inline()` so slow origin I/O never starves cache-status or
+    /// heartbeat publication.
     #[test]
     fn inline_fallback_flushes_due_publication_before_blocking_serve_inline() {
         let (jobs_tx, jobs_rx) = sync_channel::<WMsg>(4);
@@ -682,13 +718,114 @@ mod pre_inline_tests {
         let mut backend = OrderRecordingBackend {
             events: Vec::new(),
             due: true,
+            accept_in_pool: false,
         };
         let mut starter = MinimalStarter;
         let _permit = drive_nbd_loop("/dev/nbd0", &jobs_rx, &mut backend, &mut starter);
         let _reply = reply_rx.recv().unwrap();
 
-        assert!(backend.events.len() >= 2, "{:?}", backend.events);
+        assert!(
+            backend.events.len() >= 3,
+            "expected on_tick -> submit_job -> serve_inline, got {:?}",
+            backend.events
+        );
         assert_eq!(backend.events[0], "on_tick");
-        assert_eq!(backend.events[1], "serve_inline");
+        assert_eq!(backend.events[1], "submit_job");
+        assert_eq!(backend.events[2], "serve_inline");
+    }
+
+    /// Even when `submit_job` accepts every request into the worker pool, a due
+    /// telemetry tick flushes before `submit_job`; when not due, no extra tick
+    /// runs before submission.
+    #[test]
+    fn drive_nbd_loop_flushes_due_tick_before_worker_pool_submit() {
+        for (due, expected_first) in [(true, "on_tick"), (false, "submit_job")] {
+            let (jobs_tx, jobs_rx) = sync_channel::<WMsg>(4);
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Reply>();
+            let credit = ramshared_wsl2d::reply_budget::ReplyBudget::new(2, 0)
+                .admit(0)
+                .unwrap();
+            let req = Request {
+                flags: 0,
+                cmd: Command::Flush,
+                handle: 9,
+                offset: 0,
+                len: 0,
+            };
+            jobs_tx
+                .send(WMsg::Job(Job {
+                    export: 0,
+                    req,
+                    payload: Vec::new(),
+                    reply: reply_tx,
+                    credit,
+                }))
+                .unwrap();
+            jobs_tx.send(WMsg::Shutdown).unwrap();
+            drop(jobs_tx);
+
+            let mut backend = OrderRecordingBackend {
+                events: Vec::new(),
+                due,
+                accept_in_pool: true,
+            };
+            let mut starter = MinimalStarter;
+            let _permit = drive_nbd_loop("/dev/nbd0", &jobs_rx, &mut backend, &mut starter);
+            let _reply = reply_rx.recv().unwrap();
+            assert_eq!(
+                backend.events.first().copied(),
+                Some(expected_first),
+                "due={due} events={:?}",
+                backend.events
+            );
+            assert!(backend.events.contains(&"submit_job"));
+            assert!(!backend.events.contains(&"serve_inline"));
+        }
+    }
+
+    #[test]
+    fn pending_activation_surfaces_failed_relock() {
+        let mut starter = MinimalStarter;
+        let mut state = NbdServeState::new(&mut starter);
+        let t0 = state.last_gpu_heartbeat;
+        let due_at = t0 + demote::GPU_HEARTBEAT_INTERVAL;
+
+        // Even while recovery activation is pending and no publication is due,
+        // once the mandatory heartbeat deadline arrives the loop must NOT skip it.
+        assert!(!state.should_fast_continue_pending_activation(true, false, due_at));
+        assert!(state.heartbeat_due_at(due_at));
+
+        // Failed relock must surface lock health and restrict optional allocations.
+        state.lock_health.record_relock(false);
+        assert!(!state.lock_health.last_lock_ok);
+        assert_eq!(state.lock_health.lock_failures, 1);
+        assert!(state.lock_health.optional_allocations_restricted);
+    }
+
+    #[test]
+    fn idle_recovery_meets_heartbeat_bound() {
+        let mut starter = MinimalStarter;
+        let mut state = NbdServeState::new(&mut starter);
+        let t0 = state.last_gpu_heartbeat;
+
+        // Before the heartbeat interval, heartbeat is not overdue.
+        let before =
+            t0 + demote::GPU_HEARTBEAT_INTERVAL.saturating_sub(std::time::Duration::from_millis(1));
+        assert!(!state.heartbeat_is_overdue(before));
+        assert!(!state.heartbeat_due_at(before));
+
+        // Exactly at the heartbeat bound, heartbeat fires and resets the deadline.
+        let at_bound = t0 + demote::GPU_HEARTBEAT_INTERVAL;
+        assert!(state.heartbeat_is_overdue(at_bound));
+        assert!(state.heartbeat_due_at(at_bound));
+        assert!(!state.heartbeat_is_overdue(at_bound));
+
+        // Successful relock clears the optional-allocation restriction while
+        // preserving cumulative failure history.
+        state.lock_health.record_relock(false);
+        state.lock_health.record_relock(true);
+        assert!(state.lock_health.last_lock_ok);
+        assert_eq!(state.lock_health.lock_failures, 1);
+        assert!(!state.lock_health.optional_allocations_restricted);
     }
 }

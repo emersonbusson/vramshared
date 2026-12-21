@@ -8,7 +8,7 @@
 use super::super::*;
 use super::support::*;
 
-/// SPEC §12 · ITEM-1 · AUD-34 · invariant check.
+/// Contract: 12 · verification item · AUD-34 · invariant check.
 ///
 /// A response is an answer only when it answers *this* request. The
 /// matching frame is accepted; the same frame with a foreign offset is
@@ -166,7 +166,7 @@ fn disable_is_terminal_after_a_failed_write() {
     assert_eq!(client.state(), CacheState::Stuck);
 }
 
-/// SPEC §12 · ITEM-1 · AUD-35 · invariant check.
+/// Contract: 12 · verification item · AUD-35 · invariant check.
 ///
 /// A handshake response reporting zero admitted capacity must never leave
 /// the client Active with the figure it asked for. The audit's

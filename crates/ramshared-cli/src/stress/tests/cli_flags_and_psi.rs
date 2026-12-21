@@ -672,3 +672,50 @@ fn an_unmeasured_psi_neither_fires_the_veto_nor_grants_the_licence() {
     assert!(!psi_below_limit(Some(20.0), 20.0));
     assert!(!psi_below_limit(None, 20.0), "absence is not a licence");
 }
+
+#[test]
+fn memory_max_mb_flag_parses_bounds_and_refuses_invalid() {
+    let ok = parse_stress_args(&["--memory-max-mb".into(), "768".into()]).unwrap();
+    assert_eq!(ok.memory_max_mb, Some(768));
+
+    let min_ok = parse_stress_args(&["--memory-max-mb".into(), "64".into()]).unwrap();
+    assert_eq!(min_ok.memory_max_mb, Some(64));
+
+    let max_ok = parse_stress_args(&["--memory-max-mb".into(), "65536".into()]).unwrap();
+    assert_eq!(max_ok.memory_max_mb, Some(65_536));
+
+    // Refusals: missing value, non-numeric, zero, below floor, and above ceiling.
+    assert!(parse_stress_args(&["--memory-max-mb".into()]).is_err());
+    assert!(parse_stress_args(&["--memory-max-mb".into(), "abc".into()]).is_err());
+    assert!(parse_stress_args(&["--memory-max-mb".into(), "0".into()]).is_err());
+    assert!(parse_stress_args(&["--memory-max-mb".into(), "32".into()]).is_err());
+    assert!(parse_stress_args(&["--memory-max-mb".into(), "65537".into()]).is_err());
+}
+
+#[test]
+fn apply_stress_cgroup_memory_limits_writes_high_and_max() {
+    let dir =
+        std::env::temp_dir().join(format!("ramshared-stress-cg-limits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Legitimate: 768 MiB -> memory.high = 576 MiB (75%), memory.max = 768 MiB.
+    assert!(super::super::host::apply_stress_cgroup_memory_limits(
+        &dir, 768
+    ));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("memory.high")).unwrap(),
+        format!("{}\n", 576u64 * 1024 * 1024)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("memory.max")).unwrap(),
+        format!("{}\n", 768u64 * 1024 * 1024)
+    );
+
+    // Refusal: non-existent cgroup directory fails closed cleanly.
+    let missing = dir.join("missing");
+    assert!(!super::super::host::apply_stress_cgroup_memory_limits(
+        &missing, 768
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

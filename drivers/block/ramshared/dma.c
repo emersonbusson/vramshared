@@ -10,6 +10,11 @@
  * RamShared - Direct PCIe DMA memory management for discrete GPU VRAM
  *
  * Copyright (C) 2026 Emerson Busson <emersonbusson@gmail.com>
+ * Author: Emerson Busson
+ * Email: emersonbusson@gmail.com
+ * GitHub: https://github.com/emersonbusson
+ * LinkedIn: https://www.linkedin.com/in/emersonbusson
+ * Source: https://github.com/emersonbusson/vramshared
  */
 
 #include <linux/module.h>
@@ -35,7 +40,7 @@ int ramshared_dma_init(struct ramshared_device *rs_dev, struct pci_dev *pdev)
 		return -ENODEV;
 	}
 
-	/* SPEC: kernel-pci-bar-capacity-contract §RF-2. */
+	/* Contract: kernel-pci-bar-capacity-contract §contract requirement. */
 	if (bar_len == 0 || (u64)bar_len < rs_dev->capacity_bytes) {
 		dev_err(&pdev->dev,
 			"BAR0 is smaller than requested capacity (%llu < %llu)\n",

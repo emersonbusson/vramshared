@@ -219,9 +219,7 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
                     .unwrap();
             }
             if command == "swapoff" {
-                TEST_SWAPS.with(|cell| {
-                    *cell.borrow_mut() = Some("Filename Type Size Used Priority\n".into())
-                });
+                TEST_SWAPS.with(|cell| *cell.borrow_mut() = Some(FALLBACK_SWAPS.into()));
             }
             self.0.borrow_mut().push(command.to_owned());
             Ok(String::new())
@@ -746,7 +744,7 @@ fn down_plan_refuses_runtime_evidence_without_a_binding() {
     assert!(matches!(error, CascadeError::Precondition(_)), "{error:?}");
 }
 
-// SPEC swap-drain-safety T14 (RF-11/DT-2): the read-only plan reports the
+// design contract T14: the read-only plan reports the
 // blocked decision with zero absorber; it has no runner or creator.
 #[test]
 fn attended_down_plan_reports_zero_absorber() {

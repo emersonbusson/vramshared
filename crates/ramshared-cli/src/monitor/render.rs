@@ -42,9 +42,9 @@ use crate::installed_image::{
     BUILD_GIT_SHA, BUILD_TREE_STATE, InstallKind, InstallationIdentityCache, PRODUCT_ROOT,
     ProcessInstallOrigin, cli_install_entries, current_release_version,
     current_running_executable_metadata, current_running_executable_path,
-    current_running_executable_sha256, effective_tui_reexec_origin,
-    format_installed_identity_lines, format_running_identity_line, format_top_build_identity,
-    restart_target, running_install_status_from_metadata, selected_release_version,
+    current_running_executable_sha256, effective_tui_reexec_origin, format_build_identity,
+    format_installed_identity_lines, format_running_identity_line, restart_target,
+    running_install_status_from_metadata, selected_release_version,
 };
 use crate::release_coherence::{client_banner, previous_release_hint};
 use crate::zram_compression::{
@@ -471,12 +471,64 @@ pub(super) struct RecentGpuProcess {
 
 const RECENT_GPU_PROCESS_TTL_MS: u64 = 6_000;
 const MAX_RECENT_GPU_PROCESSES: usize = 3;
+const BYTES_PER_MIB_F64: f64 = 1024.0 * 1024.0;
+const MS_PER_SEC_F64: f64 = 1000.0;
+const US_PER_MS_F64: f64 = 1000.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ZramCpuRate {
+    pub(super) host_cpu_pct: f64,
+    pub(super) core_cpu_pct: f64,
+    pub(super) read_mib_per_s: f64,
+    pub(super) write_mib_per_s: f64,
+    pub(super) read_avg_us: Option<f64>,
+    pub(super) write_avg_us: Option<f64>,
+}
+
+/// Compute live ZRAM CPU utilization, throughput, and per-op compression /
+/// decompression latency from two monotonic `/sys/block/zram*/stat` samples.
+/// Returns `None` if timestamps did not advance, device changed, or counters
+/// wrapped/reset.
+pub(super) fn compute_zram_cpu_rate(
+    prev_ms: u64,
+    prev: &super::model::ZramCpuObservation,
+    now_ms: u64,
+    now: &super::model::ZramCpuObservation,
+) -> Option<ZramCpuRate> {
+    let dt_ms = now_ms.checked_sub(prev_ms)?;
+    if dt_ms == 0 || now.cpu_count == 0 || now.device != prev.device {
+        return None;
+    }
+    let d_read_ms = now.read_ticks_ms.checked_sub(prev.read_ticks_ms)?;
+    let d_write_ms = now.write_ticks_ms.checked_sub(prev.write_ticks_ms)?;
+    let d_read_bytes = now.read_bytes.checked_sub(prev.read_bytes)?;
+    let d_write_bytes = now.write_bytes.checked_sub(prev.write_bytes)?;
+    let d_read_ios = now.read_ios.checked_sub(prev.read_ios)?;
+    let d_write_ios = now.write_ios.checked_sub(prev.write_ios)?;
+
+    let dt_secs = dt_ms as f64 / MS_PER_SEC_F64;
+    let d_cpu_ms = d_read_ms.saturating_add(d_write_ms) as f64;
+    let core_cpu_pct = (d_cpu_ms * 100.0) / dt_ms as f64;
+    let host_cpu_pct = (core_cpu_pct / f64::from(now.cpu_count)).clamp(0.0, 100.0);
+    Some(ZramCpuRate {
+        host_cpu_pct,
+        core_cpu_pct,
+        read_mib_per_s: (d_read_bytes as f64 / BYTES_PER_MIB_F64) / dt_secs,
+        write_mib_per_s: (d_write_bytes as f64 / BYTES_PER_MIB_F64) / dt_secs,
+        read_avg_us: (d_read_ios > 0)
+            .then(|| (d_read_ms as f64 * US_PER_MS_F64) / d_read_ios as f64),
+        write_avg_us: (d_write_ios > 0)
+            .then(|| (d_write_ms as f64 * US_PER_MS_F64) / d_write_ios as f64),
+    })
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct DashHistory {
     pub(super) ram: VecDeque<u64>,
     pub(super) gpu: VecDeque<u64>,
     pub(super) zram_saved: VecDeque<u64>,
+    #[serde(default)]
+    pub(super) zram_cpu_pct: VecDeque<u64>,
     pub(super) cache_saved: VecDeque<u64>,
     pub(super) cache_held: VecDeque<u64>,
     pub(super) cache_hit_rate: VecDeque<u64>,
@@ -486,6 +538,10 @@ pub(super) struct DashHistory {
     pub(super) pressure_full: VecDeque<u64>,
     #[serde(skip)]
     pub(super) recent_gpu_processes: Vec<RecentGpuProcess>,
+    #[serde(skip)]
+    pub(super) prev_zram_cpu: Option<(u64, super::model::ZramCpuObservation)>,
+    #[serde(skip)]
+    pub(super) last_zram_cpu_rate: Option<ZramCpuRate>,
 }
 
 impl DashHistory {
@@ -502,6 +558,17 @@ impl DashHistory {
         }
         if let Some(pct) = compression_saved_pct(observation.value("zram_compression")) {
             self.zram_saved.push_back(pct);
+        }
+        if let Some(sample) = observation.zram_cpu.as_ref() {
+            if let Some((prev_ms, prev)) = self.prev_zram_cpu.as_ref()
+                && let Some(rate) =
+                    compute_zram_cpu_rate(*prev_ms, prev, observation.epoch_ms, sample)
+            {
+                self.zram_cpu_pct
+                    .push_back(rate.host_cpu_pct.round().clamp(0.0, 100.0) as u64);
+                self.last_zram_cpu_rate = Some(rate);
+            }
+            self.prev_zram_cpu = Some((observation.epoch_ms, sample.clone()));
         }
         let cache = observation.value("gpu_cache");
         if let Some(pct) = cache_saved_pct(cache) {
@@ -583,6 +650,7 @@ impl DashHistory {
             &mut self.ram,
             &mut self.gpu,
             &mut self.zram_saved,
+            &mut self.zram_cpu_pct,
             &mut self.cache_saved,
             &mut self.cache_held,
             &mut self.cache_hit_rate,
@@ -620,7 +688,7 @@ pub(super) struct DashboardMetadata {
     pub(super) runtime_notice: Option<String>,
     /// `Update installed · from → to` / `Updated from → to`. Names both
     /// releases so the operator can see which transition happened (SPEC
-    /// DT-4 / NFR-5).
+    /// contract requirement / NFR-5).
     pub(super) update_notice: Option<String>,
     /// True when `/opt/ramshared/current` resolves to an installed release.
     pub(super) release_installed: bool,
@@ -662,19 +730,17 @@ impl DashboardMetadata {
             direct_install.as_ref(),
             active_install.as_ref(),
         );
-        let running_release = current_release_version();
         let update_notice = client_banner(
             reexec_origin,
-            running_release.as_deref(),
+            current_release_version().as_deref(),
             selected_release_version().as_deref(),
             previous_release_hint().as_deref(),
         );
         Self {
-            version_line: format_top_build_identity(
+            version_line: format_build_identity(
                 env!("CARGO_PKG_VERSION"),
                 BUILD_GIT_SHA,
                 BUILD_TREE_STATE,
-                running_release.as_deref(),
             ),
             running_line: format_running_identity_line(
                 env!("CARGO_PKG_VERSION"),

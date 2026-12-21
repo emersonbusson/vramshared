@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/demote_status.rs
-//! Persist demote counters for CLI `status --json` (cascade-lifecycle-observability ITEM-3).
+//! Persist demote counters for CLI `status --json` (cascade-lifecycle-observability verification item).
 //!
 //! Path: `/run/ramshared/demote-status.json` (same run dir as pid/sock).
 //! Pure parse/render unit-tested; write is best-effort.
@@ -22,7 +22,7 @@ pub struct DemoteStatusFile {
     pub last_reason: Option<String>,
     pub in_progress: bool,
     /// Age in seconds of the `swapoff` currently in flight, once it has outlived
-    /// the stuck-detection window (SPEC §9.2). `None` while nothing is pending
+    /// the stuck-detection window. `None` while nothing is pending
     /// or while a pending drain is still inside the window.
     pub pending_age_secs: Option<u64>,
 }

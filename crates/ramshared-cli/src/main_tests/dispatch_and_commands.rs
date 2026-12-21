@@ -351,7 +351,7 @@ fn boot_command_parses_and_dispatches() {
 
 #[test]
 fn release_sync_command_parses_and_dispatches() {
-    // DT-3: the joint-move verb is not a start/stop surface. It takes no
+    // contract requirement: the joint-move verb is not a start/stop surface. It takes no
     // options, so a flag can never widen it into one.
     assert_eq!(
         parse_cli_command(&cli_args(&["release-sync"])).unwrap(),
@@ -424,7 +424,7 @@ fn ensure_origin_command_parses_and_dispatches() {
 
 #[test]
 fn ensure_guardian_command_parses_and_dispatches() {
-    // DT-19: the guest-restart twin of `ensure-origin`. It takes no
+    // contract requirement: the guest-restart twin of `ensure-origin`. It takes no
     // options — a flag here would be a task-name, sizing or approval
     // surface that does not belong on an idempotent producer start. The
     // task name comes from the sealed document, never from argv.
@@ -463,7 +463,7 @@ fn ensure_guardian_command_parses_and_dispatches() {
 
 #[test]
 fn boot_command_rejects_unknown_options() {
-    // DT-7: `boot` has no deploy API. Every deploy-shaped flag and every
+    // contract requirement: `boot` has no deploy API. Every deploy-shaped flag and every
     // unknown flag is refused by the parser before any gate runs.
     for args in [
         cli_args(&["boot", "--install"]),

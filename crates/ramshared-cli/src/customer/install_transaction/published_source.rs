@@ -46,8 +46,15 @@ pub(super) fn fetch_outside_install_lock(
     lifecycle: &dyn LifecycleHost,
     lock: &mut Option<InstallerLock>,
 ) -> Result<Option<FetchedPatch>, CustomerError> {
+    // An interrupted drain owns its selected inputs until recovery completes.
+    let Some(current) = lock.as_ref() else {
+        return Ok(None);
+    };
+    if current.active_inputs()?.is_some() {
+        return Ok(None);
+    }
     // The local fixture environment has no production fetch authorization.
-    if !env.require_root || req.bundle_root.is_some() || lock.is_none() {
+    if !env.require_root || req.bundle_root.is_some() {
         return Ok(None);
     }
     let policy_path = req.policy.as_deref().unwrap_or(&env.default_policy);

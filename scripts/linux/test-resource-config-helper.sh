@@ -412,7 +412,7 @@ test_cleanup_replay_is_idempotent() {
     hash=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["transaction_hash"])' "$target.owner")
     dd if=/dev/zero of="$MANAGED/other.swap" bs=1M count=1 status=none
 
-    # DT-9 precondition: the swap must already be inactive and unused. This
+    # contract requirement precondition: the swap must already be inactive and unused. This
     # helper never calls swapoff, so the owner deactivates first.
     awk -v t="$target" 'NR == 1 || $1 != t' "$SWAPS" >"$SWAPS.clean"
     mv -f -- "$SWAPS.clean" "$SWAPS"

@@ -685,12 +685,11 @@ mod tests {
     #[test]
     fn publication_space_check_respects_the_current_reserve() {
         let directory = File::open(std::env::temp_dir()).unwrap();
-        let stat = rustix::fs::fstatvfs(&directory).unwrap();
-        let free = stat.f_bavail.checked_mul(stat.f_frsize).unwrap();
-        assert!(check_space(&directory, &[], free.saturating_add(1)).is_err());
-        if free > 0 && !stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
-            assert!(check_space(&directory, &[], 0).is_ok());
-        }
+        let ceiling = crate::customer::test_space::SpaceCeiling::new();
+        ceiling.set(Some(0));
+        let refusal = check_space(&directory, &[], 1).unwrap_err();
+        assert!(refusal.detail.contains("insufficient observed space"));
+        check_space(&directory, &[], 0).unwrap();
     }
 
     #[test]

@@ -29,7 +29,7 @@ fn isolated_gpu_worker_arguments_accept_bounded_values() {
     assert_eq!(config.chunk_bytes, 1024 * 1024);
     assert_eq!(config.reserve_floor_bytes, 2 * 1024 * 1024 * 1024);
 
-    // `--reserve-floor 0` is a legal explicit value (DT-9 case 3): the
+    // `--reserve-floor 0` is a legal explicit value: the
     // shared helper still applies `capacity.div_ceil(5)`. Presence is what
     // the parser requires, not a non-zero floor.
     let request =
@@ -42,7 +42,7 @@ fn isolated_gpu_worker_arguments_accept_bounded_values() {
     assert_eq!(zero.chunk_bytes, GpuWorkerConfig::default().chunk_bytes);
 }
 
-/// RF-1 / RF-5: a missing `--reserve-floor` must fail closed instead of
+/// contract requirement / contract requirement: a missing `--reserve-floor` must fail closed instead of
 /// falling back to `GpuWorkerConfig::default()` and undercutting the
 /// sealed floor (invariant check— the refusal is the evidence).
 #[test]

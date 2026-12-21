@@ -6,7 +6,7 @@
 # File: scripts/safety/systemd/ramsharedd.service
 [Unit]
 Description=RamShared legacy daemon path (disabled staging only)
-Documentation=file://@REPO_PATH@/ARCHITECTURE.md
+Documentation=file://@REPO_PATH@/docs/reference/ARCHITECTURE.md
 # This legacy name must not become an alternate device/lifecycle route.  A
 # future sealed attended transaction, if approved, must publish a distinct unit
 # rather than repurposing this one.

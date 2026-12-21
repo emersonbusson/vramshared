@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 pub(super) use super::worker_retry::{WORKER_RESPAWN_COOLDOWN, WORKER_RESPAWN_HEALTHY_AFTER};
 pub(super) use super::worker_retry::{WORKER_RESPAWN_MAX_CONSECUTIVE, WorkerRespawnBudget};
 
+#[derive(Clone, Copy)]
+pub(super) struct RecoveryAdmission {
+    pub(super) host_authorized: bool,
+    pub(super) pressure_allows_launch: bool,
+}
+
 /// The live isolated GPU worker and everything needed to rebuild it.
 pub(super) struct IsolatedWorkerRuntime {
     pub(super) cache_member: usize,
@@ -25,7 +31,7 @@ pub(super) struct IsolatedWorkerRuntime {
     pub(super) supervisor: Option<IsolatedWorkerSupervisor>,
     pub(super) params: WorkerSpawnParams,
     pub(super) budget: WorkerRespawnBudget,
-    /// Why the GPU cache stopped serving, when it did (SPEC DT-3).
+    /// Why the GPU cache stopped serving, when it did.
     ///
     /// A worker that exits leaves the cache unable to serve, and the operator
     /// needs the **cause** beside the state: a bare "the cache is off" says
@@ -38,7 +44,7 @@ pub(super) struct IsolatedWorkerRuntime {
     /// operator off) does not set this.
     pub(super) lease_lost_release: bool,
     /// Whether this cooldown's fallback transition has been announced (SPEC
-    /// swap-drain-safety DT-7). The serve loop revisits the recovery path on
+    /// swap-drain-safety contract requirement). The serve loop revisits the recovery path on
     /// every job; the announcement is a **transition**, so it fires once per
     /// dead-worker episode and never becomes per-job log traffic. Reset by a
     /// successful respawn.
@@ -46,7 +52,7 @@ pub(super) struct IsolatedWorkerRuntime {
 }
 
 /// Announce the retry-cooldown transition at most once per episode
-/// (SPEC swap-drain-safety RF-8). Returns `true` exactly when the caller
+///. Returns `true` exactly when the caller
 /// should log and disable the cache.
 pub(super) fn note_permanent_fallback(runtime: &mut IsolatedWorkerRuntime) -> bool {
     if runtime.permanent_fallback_logged {
@@ -147,7 +153,10 @@ pub(super) fn recover_isolated_gpu_worker_if_failed<S: NbdRuntimeStarter + ?Size
         starter,
         cache,
         runtime,
-        lease_live,
+        RecoveryAdmission {
+            host_authorized: lease_live,
+            pressure_allows_launch: true,
+        },
         std::sync::Arc::new(|| true),
     );
 }
@@ -156,13 +165,13 @@ pub(super) fn recover_isolated_gpu_worker_guarded<S: NbdRuntimeStarter + ?Sized>
     starter: &mut S,
     cache: &AuthoritativeOriginBackend<FileOrigin, OriginCache>,
     runtime: &mut IsolatedWorkerRuntime,
-    lease_live: bool,
+    admission: RecoveryAdmission,
     authority: worker_startup::StartupAuthority,
 ) {
     let index = runtime.cache_member;
     let _ = cache.try_control_cache(|cache| {
         if let Some(mut selected) = RecoveryCache::select(cache, index) {
-            recover_selected_worker(starter, &mut selected, runtime, lease_live, authority);
+            recover_selected_worker(starter, &mut selected, runtime, admission, authority);
         }
     });
 }
@@ -171,7 +180,7 @@ fn recover_selected_worker<S: NbdRuntimeStarter + ?Sized>(
     starter: &mut S,
     cache: &mut RecoveryCache<'_>,
     runtime: &mut IsolatedWorkerRuntime,
-    lease_live: bool,
+    admission: RecoveryAdmission,
     authority: worker_startup::StartupAuthority,
 ) {
     if runtime.params.expected_adapter.is_none() {
@@ -182,7 +191,8 @@ fn recover_selected_worker<S: NbdRuntimeStarter + ?Sized>(
     if !worker_exited && runtime.startup.is_none() {
         runtime.budget.mark_healthy_if_settled(state);
     }
-    if poll_startup(cache, runtime, lease_live, state) {
+    let launch_allowed = admission.host_authorized && admission.pressure_allows_launch;
+    if poll_startup(cache, runtime, launch_allowed, state) {
         return;
     }
 
@@ -191,10 +201,10 @@ fn recover_selected_worker<S: NbdRuntimeStarter + ?Sized>(
         .host_catalog
         .as_ref()
         .map(|catalog| catalog.live_generation());
-    if runtime
-        .budget
-        .note_lease_state(lease_live, !matches!(live_generation, Some(None)))
-    {
+    if runtime.budget.note_lease_state(
+        admission.host_authorized,
+        !matches!(live_generation, Some(None)),
+    ) {
         runtime.permanent_fallback_logged = false;
     }
 
@@ -213,8 +223,12 @@ fn recover_selected_worker<S: NbdRuntimeStarter + ?Sized>(
         runtime.permanent_fallback_logged = false;
     }
 
-    let recover_worker =
-        worker_recovery_requested(state, worker_exited, lease_live, runtime.lease_lost_release);
+    let recovery_needed = worker_recovery_needed(state, worker_exited, runtime.lease_lost_release);
+    if recovery_needed && runtime.budget.refresh_cooldown_at(Instant::now()) {
+        runtime.permanent_fallback_logged = false;
+    }
+    let recover_worker = recovery_needed && launch_allowed;
+    // Capture the observed status before shutdown consumes the child handle.
     if runtime.unavailable_reason.is_none() && worker_exited {
         let exit = runtime
             .supervisor
@@ -273,11 +287,8 @@ fn recover_selected_worker<S: NbdRuntimeStarter + ?Sized>(
         return;
     }
 
-    if runtime.budget.refresh_cooldown_at(Instant::now()) {
-        runtime.permanent_fallback_logged = false;
-    }
     if !runtime.budget.allows_respawn() {
-        // RF-8: a transition message, not per-job traffic. The loop calls
+        // contract requirement: a transition message, not per-job traffic. The loop calls
         // this on every serve job; unguarded, one announcement became
         // 1,043,543 lines of log written from the loop that serves swap.
         if note_permanent_fallback(runtime) {
@@ -307,37 +318,30 @@ fn recover_selected_worker<S: NbdRuntimeStarter + ?Sized>(
     }
 }
 
-fn worker_recovery_requested(
+fn worker_recovery_needed(
     state: OriginCacheState,
     worker_exited: bool,
-    lease_live: bool,
     lease_lost_release: bool,
 ) -> bool {
-    let death = matches!(
-        state,
-        OriginCacheState::Unavailable | OriginCacheState::Stuck
-    ) || (worker_exited
-        && matches!(
-            state,
-            OriginCacheState::Active | OriginCacheState::Restricted
-        ));
-    lease_live && (death || (lease_lost_release && worker_exited && state == OriginCacheState::Off))
+    match state {
+        OriginCacheState::Unavailable | OriginCacheState::Stuck => true,
+        OriginCacheState::Active | OriginCacheState::Restricted => worker_exited,
+        OriginCacheState::Off => lease_lost_release && worker_exited,
+    }
 }
 
 fn poll_startup(
     cache: &mut RecoveryCache<'_>,
     runtime: &mut IsolatedWorkerRuntime,
-    lease_live: bool,
+    launch_allowed: bool,
     state: OriginCacheState,
 ) -> bool {
+    const AUTHORITY_CANCELLED: &str = "worker startup cancelled after cache authority changed";
     if runtime.startup.is_none() {
         return false;
     }
-    if !lease_live || state == OriginCacheState::Off {
-        cancel_pending_startup(
-            runtime,
-            "worker startup cancelled after cache authority changed",
-        );
+    if !launch_allowed || state == OriginCacheState::Off {
+        cancel_pending_startup(runtime, AUTHORITY_CANCELLED);
     }
     let Some(startup) = runtime.startup.as_mut() else {
         return false;
@@ -354,7 +358,10 @@ fn poll_startup(
             drop(runtime.startup.take());
             install_started_worker(cache, runtime, client, supervisor);
         }
-        Err(error) => {
+        Err(worker_startup::StartupFailure::Cancelled) => {
+            runtime.unavailable_reason = Some(AUTHORITY_CANCELLED.into());
+        }
+        Err(worker_startup::StartupFailure::Failed(error)) => {
             drop(runtime.startup.take());
             startup_failed(cache, runtime, error);
         }
@@ -468,7 +475,6 @@ pub(super) fn cancel_pending_startup(runtime: &mut IsolatedWorkerRuntime, reason
         && !startup.is_cancelled()
     {
         startup.cancel();
-        runtime.budget.note_spawn_failed();
         runtime.unavailable_reason = Some(reason.into());
     }
 }

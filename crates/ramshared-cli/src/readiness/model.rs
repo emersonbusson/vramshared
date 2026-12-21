@@ -63,7 +63,7 @@ impl SurfaceSelection {
         matches!(self.platform, Observation::Measured(PlatformKind::Wsl2))
             && matches!(
                 self.gpu_backend,
-                Observation::Measured(GpuProviderKind::Cuda)
+                Observation::Measured(GpuProviderKind::Cuda | GpuProviderKind::D3d12)
             )
     }
 

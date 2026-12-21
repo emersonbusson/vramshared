@@ -7,14 +7,14 @@
 //! Telemetry & reconciliation of the broker (SPEC `Documentation/architecture/three-tier-cascade.rst`).
 //!
 //! Types shared between the data-plane (writes counters) and the control-plane (reads + reconciles) +
-//! the **pure** reconciliation logic. The invariant is **occupancy** (DT-4): compares the borrowed
+//! the **pure** reconciliation logic. The invariant is **occupancy**: compares the borrowed
 //! capacity (`Σ slice.len` Active|Draining) with the swap actually occupied in our slices;
 //! throughput (`bytes_served`/`io_count`) is separate telemetry, outside of the invariant. Eviction is
-//! detected by the **canary** (`demotes_delta`), not by VRAM subtraction (DT-6).
+//! detected by the **canary** (`demotes_delta`), not by VRAM subtraction.
 
 use std::sync::atomic::AtomicU64;
 
-/// IO counters per slice: the worker (data-plane) writes, the `BrokerCore` reads (DT-1). `Relaxed`
+/// IO counters per slice: the worker (data-plane) writes, the `BrokerCore` reads. `Relaxed`
 /// is sufficient — each counter is independent; the `(bytes, io)` pair is not read atomically together
 /// (a one-tick skew is accepted, telemetry, not accounting).
 #[derive(Default)]
@@ -23,7 +23,7 @@ pub struct SliceIoCounters {
     pub io_count: AtomicU64,
 }
 
-/// VRAM gauge published by the worker's residency closure (DT-5). `total == 0` is the sentinel
+/// VRAM gauge published by the worker's residency closure. `total == 0` is the sentinel
 /// for "no VRAM data" (e.g., `--backend ram`, without GPU) → `vram_*` fields output `None`.
 #[derive(Default)]
 pub struct VramGauge {
@@ -31,7 +31,7 @@ pub struct VramGauge {
     pub total: AtomicU64,
 }
 
-/// Reconciliation verdict (RF-4).
+/// Reconciliation verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReconcileFlag {
@@ -47,22 +47,22 @@ pub enum ReconcileFlag {
     Unaccounted,
 }
 
-/// Pure input for reconciliation — already collected from core/gauge (DT-4/DT-6).
+/// Pure input for reconciliation — already collected from core/gauge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReconcileInput {
     /// `Σ slice.len` of `Active|Draining` slices (borrowed capacity).
     pub alloc_active_bytes: u64,
-    /// `Σ used` (bytes) of our NBD devices (DT-10), already filtered/converted by the `Psi` handler.
+    /// `Σ used` (bytes) of our NBD devices, already filtered/converted by the `Psi` handler.
     pub occupied_swap_bytes: u64,
     /// Some slice in `pending_zero` ≥ `ZERO_RETRY_ERROR` ticks.
     pub stuck_draining: bool,
-    /// Canary DEMOTEs since the last sample (DT-6).
+    /// Canary DEMOTEs since the last sample.
     pub demotes_delta: u64,
     /// Some source missing (no VRAM gauge, no `mem`) → `Partial`.
     pub any_source_missing: bool,
 }
 
-/// Sample emitted by the **core** (without `t`/`branch`/`commit` — DT-8). `PartialEq` to enter
+/// Sample emitted by the **core** (without `t`/`branch`/`commit` — contract requirement). `PartialEq` to enter
 /// `Outbound`; `f64` prevents `Eq` (and `Outbound` does not require `Eq`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct TelemetryCore {
@@ -81,7 +81,7 @@ pub struct TelemetryCore {
 }
 
 /// Final line (the IO layer wraps [`TelemetryCore`], adding `t`/`branch`/`commit` —
-/// DT-8). 1 JSON object per line (`docs/benchmarks/results.jsonl`, RF-5).
+/// contract requirement). 1 JSON object per line (`docs/benchmarks/results.jsonl`, contract requirement).
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TelemetrySample {
     /// Epoch in seconds (timestamped by the IO layer; the core does not read the clock).
@@ -92,14 +92,14 @@ pub struct TelemetrySample {
     pub core: TelemetryCore,
 }
 
-/// VRAM of "others" (graphics/Windows) by subtraction, clamped at 0 (DT-4/DT-5). Call only when
+/// VRAM of "others" (graphics/Windows) by subtraction, clamped at 0. Call only when
 /// VRAM data exists (`total > 0`).
 pub fn vram_outros(total_used: u64, alloc_daemon: u64) -> u64 {
     total_used.saturating_sub(alloc_daemon)
 }
 
-/// Pure reconciliation (RF-4). Returns `(delta, flag)` where `delta = (occupied − borrowed)/borrowed`
-/// (positive = occupied more than borrowed). The `streak` (hysteresis, DT-12) is applied **externally**,
+/// Pure reconciliation. Returns `(delta, flag)` where `delta = (occupied − borrowed)/borrowed`
+/// (positive = occupied more than borrowed). The `streak` (hysteresis, contract requirement) is applied **externally**,
 /// in `on_tick`. F-v2-1: `delta` is computed **before** any return.
 pub fn reconcile(inp: &ReconcileInput, tol_frac: f64) -> (f64, ReconcileFlag) {
     // alloc=0 (nothing borrowed): fraction is undefined → 0.0 if nothing is occupied, else 1.0 (total
@@ -118,7 +118,7 @@ pub fn reconcile(inp: &ReconcileInput, tol_frac: f64) -> (f64, ReconcileFlag) {
         return (delta, ReconcileFlag::Partial);
     }
     if inp.demotes_delta > 0 {
-        // Canary is the authority on eviction (DT-6); VRAM subtraction does not detect WDDM eviction.
+        // Canary is the authority on eviction; VRAM subtraction does not detect WDDM eviction.
         return (delta, ReconcileFlag::Eviction);
     }
     if inp.stuck_draining {
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn telemetry_sample_serializes_flat_jsonl() {
-        // RF-5/DT-8: `core` is flattened at the root level (one JSON line) + flag in snake_case.
+        // contract requirement/contract requirement: `core` is flattened at the root level (one JSON line) + flag in snake_case.
         let core = TelemetryCore {
             tenant: Some("guest-tenant".into()),
             slice: None,

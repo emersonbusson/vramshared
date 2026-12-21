@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-block/src/swap_absorber.rs
-//! Descriptor-owned Linux emergency swap backing (SPEC swap-drain-safety).
+//! Descriptor-owned Linux emergency swap backing.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -86,6 +86,12 @@ impl RetainedAbsorberIdentity {
         &self.path
     }
 
+    /// Match an existing path to this backing inode, including an alias.
+    pub fn matches_path(&self, path: &Path) -> io::Result<bool> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(metadata.dev() == self.dev && metadata.ino() == self.ino)
+    }
+
     /// Bind an original file across reboot without trusting recycled device
     /// or mount numbers. The caller must independently prove inactivity.
     pub fn matches_other_boot(&self, current: &Self) -> bool {
@@ -98,30 +104,6 @@ impl RetainedAbsorberIdentity {
     /// An absent file is conclusive only under the same mounted parent.
     pub fn prove_absent(&self) -> io::Result<()> {
         self.absent_directory().map(drop)
-    }
-
-    /// Prove this named backing is absent and none of the active swap paths
-    /// still resolves to its recorded inode.
-    pub fn prove_absent_and_inactive<'a>(
-        &self,
-        swap_paths: impl IntoIterator<Item = &'a str>,
-    ) -> io::Result<()> {
-        self.prove_absent()?;
-        for row in swap_paths {
-            let swap = Path::new(row);
-            if !swap.is_absolute() || row.contains('\\') || row.contains(char::is_whitespace) {
-                return Err(io::Error::other(
-                    "swap row cannot be resolved exactly for absorber absence",
-                ));
-            }
-            let observed = std::fs::metadata(swap)?;
-            if observed.dev() == self.dev && observed.ino() == self.ino {
-                return Err(io::Error::other(
-                    "retained absorber inode is still active through an alias",
-                ));
-            }
-        }
-        self.prove_absent()
     }
 
     /// Commit a previously attempted unlink before retiring its receipt.
@@ -450,21 +432,27 @@ impl SwapAbsorber {
         inactive: impl FnOnce() -> bool,
         sync_directory: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.validate()?;
+        let (directory, name) = self.pin_named_parent()?;
         if !inactive() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "absorber inactivity unproven",
             ));
         }
-        self.validate()?;
-        let (directory, name) = self.pin_named_parent()?;
+        self.validate_named(&directory, name)?;
         unlinkat(&directory, name, AtFlags::empty())?;
         sync_directory(&directory)
     }
 
     fn pin_named_parent(&self) -> io::Result<(File, &std::ffi::OsStr)> {
         let (directory, name) = open_parent(&self.path)?;
-        let named = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        self.validate_named(&directory, name)?;
+        Ok((directory, name))
+    }
+
+    fn validate_named(&self, directory: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+        let named = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if named.st_dev != self.dev
             || named.st_ino != self.ino
             || named.st_uid != self.uid
@@ -477,7 +465,7 @@ impl SwapAbsorber {
                 "absorber identity changed under its parent",
             ));
         }
-        Ok((directory, name))
+        Ok(())
     }
 }
 
@@ -553,6 +541,13 @@ mod tests {
                 SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&path).unwrap();
+            let dir_file = File::open(&path).unwrap();
+            let statfs = rustix::fs::fstatfs(&dir_file).unwrap();
+            assert!(
+                matches!(statfs.f_type, 0xef53 | 0x5846_5342),
+                "swap_absorber positive fixtures require ext4/XFS temp_dir, got fs_type=0x{:x}",
+                statfs.f_type
+            );
             Self(path)
         }
         fn absorber(&self) -> SwapAbsorber {
@@ -563,7 +558,7 @@ mod tests {
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -604,6 +599,20 @@ mod tests {
             assert!(restored.remove_inactive(|| false).is_err());
         }
         assert!(receipt.path.exists());
+    }
+
+    #[test]
+    fn retained_identity_matches_an_alias_by_device_and_inode() {
+        let dir = Fixture::new();
+        let backing = dir.absorber();
+        let receipt = backing.retained_identity().unwrap();
+        let alias = dir.0.join("alias.swap");
+        symlink(backing.path(), &alias).unwrap();
+        let unrelated = dir.0.join("unrelated.swap");
+        std::fs::write(&unrelated, b"different inode").unwrap();
+
+        assert!(receipt.matches_path(&alias).unwrap());
+        assert!(!receipt.matches_path(&unrelated).unwrap());
     }
 
     #[test]
@@ -860,5 +869,21 @@ mod tests {
         assert!(!backing.path().exists());
         assert_eq!(backing.file().metadata().unwrap().nlink(), 0);
         assert!(backing.validate().is_err());
+    }
+
+    #[test]
+    fn absorber_removal_revalidates_name_after_inactivity_admission() {
+        let dir = Fixture::new();
+        let backing = dir.absorber();
+        let replacement = dir.0.join("replacement.swap");
+        std::fs::write(&replacement, b"foreign backing").unwrap();
+
+        let result = backing.remove_inactive(|| {
+            std::fs::rename(&replacement, backing.path()).unwrap();
+            true
+        });
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(backing.path()).unwrap(), b"foreign backing");
     }
 }

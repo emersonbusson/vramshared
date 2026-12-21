@@ -230,7 +230,7 @@ fn parse_up_args_errors_and_flags() {
     assert!(parse(&["--vram"]).is_err());
     assert!(parse(&["--vram", "nope"]).is_err());
     assert!(parse(&["--zram"]).is_err());
-    // SPEC tier-ownership ITEM-1: the backing device is named by an
+    // SPEC tier-ownership verification item: the backing device is named by an
     // absolute path, and a relative one is refused before anything is
     // bound.
     assert!(parse(&["--zram-backing-dev"]).is_err());

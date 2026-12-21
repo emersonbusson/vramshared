@@ -5,45 +5,66 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-block/src/compressed_cache.rs
 //! Bounded extent index and slab allocation for the optional compressed cache
-//! (DT-4 through DT-7).
+//!.
 //!
 //! Cache records are **non-overlapping logical extents**. On update, every
-//! overlapping record is invalidated before the new bytes are published (DT-6).
+//! overlapping record is invalidated before the new bytes are published.
 //! On read, the request must have complete contiguous coverage; the response is
 //! assembled and verified privately before anything is sent.
 //!
 //! Backing storage is dynamically allocated 2 MiB slabs with a coalescing
-//! free-range allocator (DT-5). No slab and no metadata are allocated when the
+//! free-range allocator. No slab and no metadata are allocated when the
 //! physical target is zero. Host metadata is capped at
 //! `min(16 MiB, max(64 KiB, physical_target_bytes / 256))`, index and allocator
 //! overhead included. Live extents are **not** compacted in this slice —
 //! fragmentation may refuse admission.
 
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::time::Instant;
 
 use ramshared_vram::{VramError, VramSpan};
 
-/// Logical extent size cap for one cache record (DT-4).
+/// Logical extent size cap for one cache record.
 pub const MAX_EXTENT_LEN: usize = 64 * 1024;
 
-/// Backing slab size (DT-5).
+/// Backing slab size.
 pub const SLAB_BYTES: usize = 2 * 1024 * 1024;
 
-/// Largest private read response (DT-4).
+/// Largest private read response.
 pub const MAX_READ_LEN: usize = 16 * 1024 * 1024;
 
-/// A cache record: one non-overlapping logical extent (DT-6).
+/// Metadata cost of one free-range interval inside a slab.
+pub const FREE_RANGE_METADATA_BYTES: usize = core::mem::size_of::<(usize, usize)>();
+
+/// Fixed metadata cost of one slab header plus its initial free-range slot.
+pub const SLAB_METADATA_BYTES: usize = core::mem::size_of::<VramSlab>() + FREE_RANGE_METADATA_BYTES;
+
+/// Metadata cost of one tracked live allocation entry (key + value + BTree overhead).
+pub const LIVE_ALLOCATION_METADATA_BYTES: usize =
+    core::mem::size_of::<(usize, usize)>() + core::mem::size_of::<LiveAllocation>() + 32;
+
+/// Metadata cost of one compressed cache extent entry in the index.
+pub const ENTRY_METADATA_BYTES: usize = core::mem::size_of::<CacheEntry>();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveAllocation {
+    allocation_len: usize,
+    generation: u64,
+}
+
+/// A cache record: one non-overlapping logical extent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheEntry {
     /// Logical start offset in the cached address space.
     pub logical_start: u64,
     /// Logical length of the extent. Always `<= MAX_EXTENT_LEN`.
     pub logical_len: u64,
-    /// CRC32 of the original logical bytes (DT-7).
+    /// CRC32 of the original logical bytes.
     pub original_crc32: u32,
     /// Monotonic publication generation; replays are idempotent.
     pub generation: u64,
-    /// Last publication or serve time. The LRU order for eviction (DT-5).
+    /// Last publication or serve time. The LRU order for eviction.
     pub last_accessed: Instant,
     /// How the bytes are stored.
     pub representation: CacheRepresentation,
@@ -51,7 +72,7 @@ pub struct CacheEntry {
 
 /// One allocator-owned region, addressed as (slab index, slab-local span).
 ///
-/// `VramSpan` offsets are slab-local (DT-5): without the slab index a free
+/// `VramSpan` offsets are slab-local: without the slab index a free
 /// cannot tell which 2 MiB region it belongs to once more than one slab
 /// exists. The index is part of the address and travels with every entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,17 +81,50 @@ pub struct SlabSpan {
     pub slab_index: usize,
     /// Slab-local allocation.
     pub span: VramSpan,
+    /// Monotonic single-use allocation generation issued by [`VramSpanAllocator`].
+    pub generation: u64,
 }
 
 impl SlabSpan {
     /// Builds a slab address, refusing a span that does not fit the slab.
     pub fn new(slab_index: usize, span: VramSpan, slab_len: usize) -> Result<Self, VramError> {
+        Self::with_generation(slab_index, span, slab_len, 0)
+    }
+
+    /// Builds a slab address bound to a specific allocator generation.
+    pub fn with_generation(
+        slab_index: usize,
+        span: VramSpan,
+        slab_len: usize,
+        generation: u64,
+    ) -> Result<Self, VramError> {
         span.check_within(slab_len)?;
-        Ok(Self { slab_index, span })
+        Ok(Self {
+            slab_index,
+            span,
+            generation,
+        })
+    }
+
+    /// Returns a copy with an updated stored payload span while preserving
+    /// the original slab index, allocation length, and single-use generation.
+    pub fn with_stored_span(self, span: VramSpan) -> Result<Self, VramError> {
+        if span.offset != self.span.offset || span.allocation_len != self.span.allocation_len {
+            return Err(VramError::OutOfRange {
+                off: span.offset,
+                len: span.allocation_len as u64,
+                size: self.span.allocation_len as u64,
+            });
+        }
+        Ok(Self {
+            slab_index: self.slab_index,
+            span,
+            generation: self.generation,
+        })
     }
 }
 
-/// How one entry's bytes are held (DT-9, RF-3).
+/// How one entry's bytes are held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheRepresentation {
     /// Uncompressed bytes in a raw region.
@@ -78,14 +132,14 @@ pub enum CacheRepresentation {
         /// Address of the raw payload.
         address: SlabSpan,
     },
-    /// Compressed payload in a backing slab (DT-7 record fields).
+    /// Compressed payload in a backing slab.
     Compressed {
         /// Address of the compressed payload.
         address: SlabSpan,
         /// CRC32 of the original logical bytes.
         original_crc32: u32,
         /// CRC32 of the stored compressed payload, computed on the provider
-        /// **before** decode (DT-7).
+        /// **before** decode.
         stored_crc32: u32,
         /// Codec/format id that produced the payload.
         codec_id: u8,
@@ -98,7 +152,7 @@ impl CacheEntry {
         self.logical_start.saturating_add(self.logical_len)
     }
 
-    /// `true` when `other` overlaps this extent (DT-6).
+    /// `true` when `other` overlaps this extent.
     pub fn overlaps(&self, other: &CacheEntry) -> bool {
         self.logical_start < other.logical_end() && other.logical_start < self.logical_end()
     }
@@ -109,7 +163,7 @@ impl CacheEntry {
     }
 }
 
-/// One 2 MiB backing slab and its free ranges (DT-5).
+/// One 2 MiB backing slab and its free ranges.
 #[derive(Clone, Debug)]
 pub struct VramSlab {
     /// Index of this slab in the allocator's slab list.
@@ -142,10 +196,24 @@ impl VramSlab {
         self.free.iter().map(|(_, len)| *len).sum()
     }
 
+    /// Extra free-range slots beyond the single initial free range.
+    fn extra_free_ranges(&self) -> usize {
+        self.free.len().saturating_sub(1)
+    }
+
+    /// Finds the first free range that can hold `len` bytes and reports whether
+    /// splitting it will create an additional free-range slot.
+    fn find_first_fit(&self, len: usize) -> Option<(usize, usize)> {
+        self.free
+            .iter()
+            .find(|(_, flen)| *flen >= len)
+            .map(|&(off, flen)| (off, flen))
+    }
+
     fn take(&mut self, at: usize, len: usize) -> bool {
         let mut start = None;
         for (i, (off, flen)) in self.free.iter().enumerate() {
-            if *off <= at && at + len <= *off + *flen {
+            if *off <= at && at.checked_add(len).is_some_and(|end| end <= *off + *flen) {
                 start = Some((i, *off, *flen));
                 break;
             }
@@ -153,6 +221,12 @@ impl VramSlab {
         let Some((i, off, flen)) = start else {
             return false;
         };
+        let Some(new_used) = self.used_bytes.checked_add(len) else {
+            return false;
+        };
+        if new_used > self.capacity {
+            return false;
+        }
         self.free.remove(i);
         // Left remnant, then right remnant; coalescing happens on free().
         let left_end = at;
@@ -164,41 +238,76 @@ impl VramSlab {
             self.free.push((right_start, off + flen - right_start));
         }
         self.free.sort_unstable();
-        self.used_bytes = self.used_bytes.saturating_add(len);
+        self.used_bytes = new_used;
         true
     }
 
-    fn give_back(&mut self, off: usize, len: usize) {
+    fn give_back(&mut self, off: usize, len: usize) -> Result<(), VramError> {
+        let Some(new_used) = self.used_bytes.checked_sub(len) else {
+            return Err(VramError::OutOfRange {
+                off: off as u64,
+                len: len as u64,
+                size: self.capacity as u64,
+            });
+        };
+        // Reject any overlap with an existing free range to prevent double-free drift.
+        let Some(end) = off.checked_add(len) else {
+            return Err(VramError::OutOfRange {
+                off: off as u64,
+                len: len as u64,
+                size: self.capacity as u64,
+            });
+        };
+        if self
+            .free
+            .iter()
+            .any(|&(foff, flen)| foff < end && off < foff.saturating_add(flen))
+        {
+            return Err(VramError::OutOfRange {
+                off: off as u64,
+                len: len as u64,
+                size: self.capacity as u64,
+            });
+        }
         self.free.push((off, len));
         self.free.sort_unstable();
         // Coalesce adjacent ranges.
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.free.len());
-        for (off, len) in self.free.drain(..) {
+        for (range_off, range_len) in self.free.drain(..) {
             match merged.last_mut() {
-                Some(last) if last.0 + last.1 == off => last.1 = last.1.saturating_add(len),
-                Some(last) if off + len == last.0 => {
-                    last.1 = last.1.saturating_add(len);
-                    last.0 = off;
+                Some(last) if last.0 + last.1 == range_off => {
+                    last.1 = last.1.saturating_add(range_len);
                 }
-                _ => merged.push((off, len)),
+                _ => merged.push((range_off, range_len)),
             }
         }
         self.free = merged;
-        self.used_bytes = self.used_bytes.saturating_sub(len);
+        self.used_bytes = new_used;
+        Ok(())
     }
 }
 
-/// Coalescing free-range allocator over a list of 2 MiB slabs (DT-5).
+/// Coalescing free-range allocator over a list of 2 MiB slabs.
 ///
-/// Fragmentation may refuse admission — live extents are not compacted in this
-/// slice.
+/// Tracks every live allocation with a monotonic single-use generation to
+/// reject duplicate or stale releases after span reuse, and accounts for slabs,
+/// extra free-range fragments, live allocation handles, and index entries under
+/// `metadata_cap_bytes`.
 #[derive(Clone, Debug, Default)]
 pub struct VramSpanAllocator {
     slabs: Vec<VramSlab>,
     slab_bytes: usize,
-    /// Host metadata bytes attributable to index + allocator overhead.
-    metadata_bytes: usize,
-    /// Hard cap on host metadata (DT-5).
+    /// Active allocations keyed by `(slab_index, offset)`.
+    live_allocations: BTreeMap<(usize, usize), LiveAllocation>,
+    /// Next non-zero monotonic generation assigned to new allocations.
+    next_generation: u64,
+    /// Host metadata bytes attributable to slabs and extra free ranges.
+    slab_metadata_bytes: usize,
+    /// Host metadata bytes attributable to live allocation handles.
+    live_metadata_bytes: usize,
+    /// Host metadata bytes attributable to compressed index entries.
+    index_metadata_bytes: usize,
+    /// Hard cap on host metadata.
     metadata_cap_bytes: usize,
     /// Slab ceiling derived from the physical target: one 2 MiB slab per
     /// 2 MiB of target. Prevents unbounded slab growth when the allocator
@@ -208,14 +317,27 @@ pub struct VramSpanAllocator {
 
 impl VramSpanAllocator {
     /// Builds an allocator with no slabs. `physical_target_bytes == 0` means
-    /// nothing is ever allocated (DT-5).
+    /// nothing is ever allocated.
     pub fn new(physical_target_bytes: u64) -> Self {
+        Self::with_metadata_cap(
+            physical_target_bytes,
+            metadata_cap_bytes(physical_target_bytes),
+        )
+    }
+
+    /// Builds an allocator with an explicit metadata cap (bounded for tests and
+    /// tight host-memory ceilings).
+    pub fn with_metadata_cap(physical_target_bytes: u64, cap_bytes: usize) -> Self {
         let slab_bytes = SLAB_BYTES;
         Self {
             slabs: Vec::new(),
             slab_bytes,
-            metadata_bytes: 0,
-            metadata_cap_bytes: metadata_cap_bytes(physical_target_bytes),
+            live_allocations: BTreeMap::new(),
+            next_generation: 1,
+            slab_metadata_bytes: 0,
+            live_metadata_bytes: 0,
+            index_metadata_bytes: 0,
+            metadata_cap_bytes: cap_bytes,
             max_slabs: max_slabs_for(physical_target_bytes, slab_bytes),
         }
     }
@@ -230,12 +352,20 @@ impl VramSpanAllocator {
         self.slabs.len()
     }
 
-    /// Host metadata bytes currently attributed to index + allocator.
-    pub fn metadata_bytes(&self) -> usize {
-        self.metadata_bytes
+    /// Number of currently live allocations.
+    pub fn live_allocation_count(&self) -> usize {
+        self.live_allocations.len()
     }
 
-    /// Hard metadata cap for this physical target (DT-5).
+    /// Host metadata bytes currently attributed to slabs, free ranges, live
+    /// allocation handles, and index entries.
+    pub fn metadata_bytes(&self) -> usize {
+        self.slab_metadata_bytes
+            .saturating_add(self.live_metadata_bytes)
+            .saturating_add(self.index_metadata_bytes)
+    }
+
+    /// Hard metadata cap for this physical target.
     pub fn metadata_cap_bytes(&self) -> usize {
         self.metadata_cap_bytes
     }
@@ -245,11 +375,58 @@ impl VramSpanAllocator {
         self.slabs.iter().map(VramSlab::free_bytes).sum()
     }
 
-    /// Allocates one span of `len` bytes (DT-5).
+    /// Checks whether adding `extra_bytes` of metadata stays within the hard cap.
+    fn can_charge_metadata(&self, extra_bytes: usize) -> bool {
+        self.metadata_bytes()
+            .checked_add(extra_bytes)
+            .is_some_and(|total| total <= self.metadata_cap_bytes)
+    }
+
+    /// Recomputes exact slab + extra free-range metadata from live slabs.
+    fn recompute_slab_metadata_bytes(&mut self) {
+        let mut total = 0usize;
+        for slab in &self.slabs {
+            total = total.saturating_add(SLAB_METADATA_BYTES).saturating_add(
+                slab.extra_free_ranges()
+                    .saturating_mul(FREE_RANGE_METADATA_BYTES),
+            );
+        }
+        self.slab_metadata_bytes = total;
+    }
+
+    /// Precharges metadata for one [`CacheEntry`] before inserting it into the index.
+    pub fn try_reserve_entry_metadata(&mut self) -> Result<(), VramError> {
+        let Some(next_total) = self.metadata_bytes().checked_add(ENTRY_METADATA_BYTES) else {
+            return Err(VramError::OutOfMemory);
+        };
+        if next_total > self.metadata_cap_bytes {
+            return Err(VramError::OutOfMemory);
+        }
+        self.index_metadata_bytes = self
+            .index_metadata_bytes
+            .checked_add(ENTRY_METADATA_BYTES)
+            .ok_or(VramError::OutOfMemory)?;
+        Ok(())
+    }
+
+    /// Releases metadata previously reserved for one [`CacheEntry`].
+    pub fn release_entry_metadata(&mut self) {
+        self.index_metadata_bytes = self
+            .index_metadata_bytes
+            .saturating_sub(ENTRY_METADATA_BYTES);
+    }
+
+    /// Releases all index-entry metadata (used when clearing the entire index on disable).
+    pub fn clear_index_metadata(&mut self) {
+        self.index_metadata_bytes = 0;
+    }
+
+    /// Allocates one span of `len` bytes.
     ///
     /// First-fit over existing free ranges; otherwise a new slab is created.
-    /// Refuses when the metadata cap would be crossed, when `len` exceeds the
-    /// slab size, or when the physical target is zero and no slab exists.
+    /// Refuses when the metadata cap (including live handle and fragment
+    /// overhead) would be crossed, when `len` exceeds the slab size, or when
+    /// the physical target is zero and no slab exists.
     pub fn alloc(&mut self, len: usize) -> Result<SlabSpan, VramError> {
         if len == 0 {
             return Err(VramError::OutOfRange {
@@ -265,16 +442,47 @@ impl VramSpanAllocator {
                 size: self.slab_bytes as u64,
             });
         }
-        // First fit in an existing slab. The slab index is part of the address.
-        for slab in &mut self.slabs {
-            for (off, flen) in slab.free.clone() {
-                if flen >= len && slab.take(off, len) {
-                    let span = VramSpan::new(off as u64, len, len)?;
-                    return SlabSpan::new(slab.index, span, slab.capacity);
-                }
+        let generation = self.next_generation;
+        let next_gen = generation.checked_add(1).ok_or(VramError::OutOfMemory)?;
+
+        // First fit in an existing slab. Precharge live-handle metadata before mutation.
+        let mut candidate = None;
+        for (slab_idx, slab) in self.slabs.iter().enumerate() {
+            if let Some((off, _flen)) = slab.find_first_fit(len) {
+                candidate = Some((slab_idx, off));
+                break;
             }
         }
-        // A physical target of zero must not create the first slab (DT-5).
+        if let Some((slab_idx, off)) = candidate {
+            if !self.can_charge_metadata(LIVE_ALLOCATION_METADATA_BYTES) {
+                return Err(VramError::OutOfMemory);
+            }
+            if self.live_allocations.contains_key(&(slab_idx, off)) {
+                return Err(VramError::OutOfMemory);
+            }
+            let slab = &mut self.slabs[slab_idx];
+            if !slab.take(off, len) {
+                return Err(VramError::OutOfMemory);
+            }
+            let capacity = slab.capacity;
+            let span = VramSpan::new(off as u64, len, len)?;
+            let address = SlabSpan::with_generation(slab_idx, span, capacity, generation)?;
+            self.live_allocations.insert(
+                (slab_idx, off),
+                LiveAllocation {
+                    allocation_len: len,
+                    generation,
+                },
+            );
+            self.next_generation = next_gen;
+            self.live_metadata_bytes = self
+                .live_metadata_bytes
+                .saturating_add(LIVE_ALLOCATION_METADATA_BYTES);
+            self.recompute_slab_metadata_bytes();
+            return Ok(address);
+        }
+
+        // A physical target of zero must not create the first slab.
         if self.metadata_cap_bytes == 0 && self.slabs.is_empty() {
             return Err(VramError::OutOfMemory);
         }
@@ -283,10 +491,11 @@ impl VramSpanAllocator {
         if self.slabs.len() >= self.max_slabs {
             return Err(VramError::OutOfMemory);
         }
-        // A new slab: refuse if its metadata crosses the cap.
-        let slab_overhead =
-            core::mem::size_of::<VramSlab>() + core::mem::size_of::<(usize, usize)>();
-        if self.metadata_bytes.saturating_add(slab_overhead) > self.metadata_cap_bytes {
+        // A new slab: refuse if slab + live-handle metadata crosses the cap.
+        let new_slab_cost = SLAB_METADATA_BYTES
+            .checked_add(LIVE_ALLOCATION_METADATA_BYTES)
+            .ok_or(VramError::OutOfMemory)?;
+        if !self.can_charge_metadata(new_slab_cost) {
             return Err(VramError::OutOfMemory);
         }
         let index = self.slabs.len();
@@ -294,18 +503,29 @@ impl VramSpanAllocator {
         if !slab.take(0, len) {
             return Err(VramError::OutOfMemory);
         }
-        self.metadata_bytes = self.metadata_bytes.saturating_add(slab_overhead);
         let span = VramSpan::new(0, len, len)?;
-        let address = SlabSpan::new(index, span, slab.capacity)?;
+        let address = SlabSpan::with_generation(index, span, slab.capacity, generation)?;
         self.slabs.push(slab);
+        self.live_allocations.insert(
+            (index, 0),
+            LiveAllocation {
+                allocation_len: len,
+                generation,
+            },
+        );
+        self.next_generation = next_gen;
+        self.live_metadata_bytes = self
+            .live_metadata_bytes
+            .saturating_add(LIVE_ALLOCATION_METADATA_BYTES);
+        self.recompute_slab_metadata_bytes();
         Ok(address)
     }
 
-    /// Returns a span to its slab and coalesces neighbours (DT-5).
+    /// Returns a span to its slab and coalesces neighbours.
     ///
-    /// The slab index is authoritative: a slab-local offset alone is
-    /// ambiguous once more than one slab exists, so a free for an unknown
-    /// index is refused instead of being applied to slab 0.
+    /// Rejects unknown slab indices, unallocated offsets, mismatched
+    /// allocation lengths, or stale generations after span reuse without
+    /// modifying any live allocation or inflating free space.
     pub fn free(&mut self, address: SlabSpan) -> Result<(), VramError> {
         let span = address.span;
         let off = usize::try_from(span.offset).map_err(|_| VramError::OutOfRange {
@@ -331,15 +551,60 @@ impl VramSpanAllocator {
                 len: span.allocation_len as u64,
                 size: self.slab_bytes as u64,
             })?;
-        if end > slab.capacity {
+        if end > slab.capacity || address.generation == 0 {
             return Err(VramError::OutOfRange {
                 off: span.offset,
                 len: span.allocation_len as u64,
                 size: slab.capacity as u64,
             });
         }
-        slab.give_back(off, span.allocation_len);
+        let key = (address.slab_index, off);
+        let Some(&live) = self.live_allocations.get(&key) else {
+            return Err(VramError::OutOfRange {
+                off: span.offset,
+                len: span.allocation_len as u64,
+                size: slab.capacity as u64,
+            });
+        };
+        if live.allocation_len != span.allocation_len || live.generation != address.generation {
+            return Err(VramError::OutOfRange {
+                off: span.offset,
+                len: span.allocation_len as u64,
+                size: slab.capacity as u64,
+            });
+        }
+        // Check metadata growth before mutating if returning a span in the middle
+        // of two allocated neighbours introduces a new free-range entry.
+        slab.give_back(off, live.allocation_len)?;
+        self.live_allocations.remove(&key);
+        self.live_metadata_bytes = self
+            .live_metadata_bytes
+            .saturating_sub(LIVE_ALLOCATION_METADATA_BYTES);
+        self.recompute_slab_metadata_bytes();
         Ok(())
+    }
+
+    /// Pops empty trailing slabs (zero used bytes and zero live allocations)
+    /// so the worker can physically release their backing VRAM regions.
+    pub fn pop_empty_tail_slabs(&mut self) -> usize {
+        let mut popped = 0usize;
+        while let Some(last) = self.slabs.last() {
+            let idx = last.index;
+            let has_live = self
+                .live_allocations
+                .range((idx, 0)..=(idx, usize::MAX))
+                .next()
+                .is_some();
+            if last.used_bytes != 0 || has_live {
+                break;
+            }
+            self.slabs.pop();
+            popped += 1;
+        }
+        if popped > 0 {
+            self.recompute_slab_metadata_bytes();
+        }
+        popped
     }
 
     /// Slab capacity for a known index (used to bound span checks).
@@ -351,7 +616,7 @@ impl VramSpanAllocator {
     }
 }
 
-/// Slab ceiling for one physical target (DT-5).
+/// Slab ceiling for one physical target.
 ///
 /// One 2 MiB slab per 2 MiB of physical target, minimum one slab for any
 /// non-zero target, zero for a zero target.
@@ -363,7 +628,7 @@ pub fn max_slabs_for(physical_target_bytes: u64, slab_bytes: usize) -> usize {
     by_target.clamp(1, 1 << 20)
 }
 
-/// Host metadata cap for one physical target (DT-5).
+/// Host metadata cap for one physical target.
 ///
 /// `min(16 MiB, max(64 KiB, physical_target_bytes / 256))`. A zero physical
 /// target yields zero — no slab and no metadata at startup.
@@ -376,7 +641,7 @@ pub fn metadata_cap_bytes(physical_target_bytes: u64) -> usize {
     lower.min(16 * 1024 * 1024)
 }
 
-/// Splits one logical range into extents no larger than `MAX_EXTENT_LEN` (DT-4).
+/// Splits one logical range into extents no larger than `MAX_EXTENT_LEN`.
 ///
 /// The last extent absorbs the remainder. A zero-length range yields nothing.
 pub fn split_extent(logical_start: u64, logical_len: u64) -> Vec<(u64, u64)> {
@@ -396,7 +661,7 @@ pub fn split_extent(logical_start: u64, logical_len: u64) -> Vec<(u64, u64)> {
 }
 
 /// Removes every entry overlapping `[start, end)` and returns what was removed
-/// (DT-6).
+///.
 ///
 /// Invalidation happens **before** the replacement is published, so a partial
 /// update can never expose mixed or stale bytes.
@@ -414,7 +679,7 @@ pub fn invalidate_overlaps(entries: &mut Vec<CacheEntry>, start: u64, end: u64) 
     removed
 }
 
-/// Coverage of `[start, end)` over the current index (DT-6).
+/// Coverage of `[start, end)` over the current index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadCoverage {
     /// One entry covers the whole range exactly.
@@ -429,9 +694,59 @@ pub enum ReadCoverage {
     Overlap,
 }
 
-/// Reports how `entries` cover `[start, end)` (DT-6).
+/// Inserts `entry` into `entries` while keeping ascending `logical_start` order.
+pub fn insert_sorted_entry(entries: &mut Vec<CacheEntry>, entry: CacheEntry) {
+    let idx = entries.partition_point(|existing| existing.logical_start < entry.logical_start);
+    entries.insert(idx, entry);
+}
+
+/// Evaluates linear-pass coverage over an already `logical_start`-sorted slice
+/// of overlapping entries.
+fn evaluate_sorted_covering<T: AsRef<CacheEntry>>(
+    covering: &[T],
+    start: u64,
+    end: u64,
+) -> ReadCoverage {
+    if covering.is_empty() {
+        return ReadCoverage::Gap { missing_at: start };
+    }
+    // Single linear pass: detect any pair overlap first (O(K), zero nested loops).
+    let mut prev_end = covering[0].as_ref().logical_end();
+    for item in &covering[1..] {
+        let entry = item.as_ref();
+        if entry.logical_len > 0 && entry.logical_start < prev_end {
+            return ReadCoverage::Overlap;
+        }
+        prev_end = prev_end.max(entry.logical_end());
+    }
+    let mut at = start;
+    for item in covering {
+        let entry = item.as_ref();
+        if entry.logical_start > at {
+            return ReadCoverage::Gap { missing_at: at };
+        }
+        at = at.max(entry.logical_end());
+    }
+    if at < end {
+        return ReadCoverage::Gap { missing_at: at };
+    }
+    if covering.len() == 1 {
+        ReadCoverage::Exact
+    } else {
+        ReadCoverage::Contiguous
+    }
+}
+
+impl AsRef<CacheEntry> for CacheEntry {
+    fn as_ref(&self) -> &CacheEntry {
+        self
+    }
+}
+
+/// Reports how `entries` cover `[start, end)`.
 ///
 /// A read requires **complete contiguous coverage**. Anything else is a miss.
+/// Runs in O(N + K log K) with a single linear overlap/gap pass (no O(N^2) scan).
 pub fn read_coverage(entries: &[CacheEntry], start: u64, end: u64) -> ReadCoverage {
     if start >= end {
         return ReadCoverage::Exact;
@@ -443,37 +758,48 @@ pub fn read_coverage(entries: &[CacheEntry], start: u64, end: u64) -> ReadCovera
     if covering.is_empty() {
         return ReadCoverage::Gap { missing_at: start };
     }
-    covering.sort_by_key(|e| e.logical_start);
-    let mut at = start;
-    for entry in &covering {
-        if entry.logical_start > at {
-            return ReadCoverage::Gap { missing_at: at };
+    covering.sort_unstable_by_key(|e| (e.logical_start, e.logical_end()));
+    evaluate_sorted_covering(&covering, start, end)
+}
+
+/// Binary-search coverage lookup for an index maintained in ascending
+/// `logical_start` order where every extent has length `<= max_entry_len`.
+///
+/// Returns both the coverage classification and the contiguous slice range of
+/// covering entries in O(log N + K) time with zero heap allocation.
+pub fn read_coverage_sorted(
+    entries: &[CacheEntry],
+    start: u64,
+    end: u64,
+    max_entry_len: u64,
+) -> (ReadCoverage, Range<usize>) {
+    if start >= end {
+        return (ReadCoverage::Exact, 0..0);
+    }
+    let search_floor = start.saturating_sub(max_entry_len.max(MAX_EXTENT_LEN as u64));
+    let mut first = entries.partition_point(|e| e.logical_start < search_floor);
+    while first < entries.len() && entries[first].logical_end() <= start {
+        if entries[first].logical_start >= end {
+            return (ReadCoverage::Gap { missing_at: start }, first..first);
         }
-        if entry.logical_start < at && entry.logical_end() > entry.logical_start {
-            // A second entry starts before the previous one ended.
-            if entry.logical_start < at && at < entry.logical_end() && entry.logical_start != at {
-                // Only an overlap if this entry starts strictly before `at`
-                // while `at` is already past the previous entry's start.
-            }
-        }
-        at = at.max(entry.logical_end());
+        first += 1;
     }
-    // Detect overlap: two covering entries whose ranges intersect.
-    for (i, a) in covering.iter().enumerate() {
-        for b in covering.iter().skip(i + 1) {
-            if a.overlaps(b) {
-                return ReadCoverage::Overlap;
-            }
-        }
+    let mut last = first;
+    while last < entries.len() && entries[last].logical_start < end {
+        last += 1;
     }
-    if at < end {
-        return ReadCoverage::Gap { missing_at: at };
+    let slice = &entries[first..last];
+    if slice.is_empty() {
+        return (ReadCoverage::Gap { missing_at: start }, first..first);
     }
-    if covering.len() == 1 {
-        ReadCoverage::Exact
-    } else {
-        ReadCoverage::Contiguous
+    // Verify ascending invariant locally; fallback if caller bypassed sorted insert.
+    if slice
+        .windows(2)
+        .any(|w| w[0].logical_start > w[1].logical_start)
+    {
+        return (read_coverage(entries, start, end), first..last);
     }
+    (evaluate_sorted_covering(slice, start, end), first..last)
 }
 
 #[cfg(test)]
@@ -494,12 +820,13 @@ mod tests {
                 address: SlabSpan {
                     slab_index: 0,
                     span: VramSpan::new(0, len as usize, len as usize).expect("span"),
+                    generation: 1,
                 },
             },
         }
     }
 
-    /// `extent_split_respects_maximum` — DT-4.
+    /// `extent_split_respects_maximum` — contract requirement.
     #[test]
     fn extent_split_respects_maximum() {
         // A range under the cap is a single extent.
@@ -528,7 +855,7 @@ mod tests {
         assert!(split_extent(0, 0).is_empty());
     }
 
-    /// `allocator_coalesces_and_refuses_fragmented_request` — DT-5.
+    /// `allocator_coalesces_and_refuses_fragmented_request` — contract requirement.
     #[test]
     fn allocator_coalesces_and_refuses_fragmented_request() {
         // One slab only: a 2 MiB physical target backs exactly one 2 MiB
@@ -585,7 +912,7 @@ mod tests {
         assert!(alloc.alloc(64 * 1024).is_ok());
     }
 
-    /// `overlap_invalidation_removes_only_affected_entries` — DT-6.
+    /// `overlap_invalidation_removes_only_affected_entries` — contract requirement.
     #[test]
     fn overlap_invalidation_removes_only_affected_entries() {
         let mut entries = vec![
@@ -623,7 +950,7 @@ mod tests {
         assert_eq!(read_coverage(&entries, 0, 1024), ReadCoverage::Exact);
     }
 
-    /// `metadata_budget_caps_entry_count` — DT-5.
+    /// `metadata_budget_caps_entry_count` — contract requirement.
     #[test]
     fn metadata_budget_caps_entry_count() {
         // 8 MiB physical target → cap = max(64 KiB, 8 MiB / 256) = 64 KiB.
@@ -654,7 +981,7 @@ mod tests {
         );
     }
 
-    /// `zero_physical_target_allocates_no_metadata` — DT-5.
+    /// `zero_physical_target_allocates_no_metadata` — contract requirement.
     #[test]
     fn zero_physical_target_allocates_no_metadata() {
         let mut alloc = VramSpanAllocator::new(0);
@@ -678,14 +1005,14 @@ mod tests {
             read_coverage(&entries, 0, 4096),
             ReadCoverage::Gap { missing_at: 2048 }
         ));
-        // Overlapping index entries refuse the read (DT-6).
+        // Overlapping index entries refuse the read.
         let bad = vec![entry(0, 2048), entry(1024, 2048)];
         assert_eq!(read_coverage(&bad, 0, 3072), ReadCoverage::Overlap);
         // An empty range is trivially exact.
         assert_eq!(read_coverage(&[], 0, 0), ReadCoverage::Exact);
     }
 
-    /// `free_addresses_the_slab_not_the_offset` — DT-5.
+    /// `free_addresses_the_slab_not_the_offset` — contract requirement.
     ///
     /// A slab-local offset alone is ambiguous once more than one slab exists:
     /// offset 0 lives in every slab. Free must use the slab index and must
@@ -715,6 +1042,7 @@ mod tests {
         let bogus = SlabSpan {
             slab_index: 7,
             span: first.span,
+            generation: first.generation,
         };
         assert!(alloc.free(bogus).is_err());
         assert_eq!(
@@ -728,11 +1056,73 @@ mod tests {
         assert_eq!(alloc.free_bytes(), 2 * SLAB_BYTES);
     }
 
-    /// `slab_span_refuses_a_span_outside_its_slab` — RF-6.
+    /// `slab_span_refuses_a_span_outside_its_slab` — contract requirement.
     #[test]
     fn slab_span_refuses_a_span_outside_its_slab() {
         let span = VramSpan::new(0, 64 * 1024, 64 * 1024).expect("span");
         assert!(SlabSpan::new(0, span, 32 * 1024).is_err());
         assert!(SlabSpan::new(0, span, 64 * 1024).is_ok());
+    }
+
+    #[test]
+    fn reject_replayed_span_after_reuse() {
+        let mut alloc = VramSpanAllocator::new(SLAB_BYTES as u64);
+        let first = alloc.alloc(4096).expect("first span");
+        assert_eq!(first.span.offset, 0);
+        assert_eq!(alloc.live_allocation_count(), 1);
+        alloc.free(first).expect("legitimate first free");
+        assert_eq!(alloc.free_bytes(), SLAB_BYTES);
+        assert_eq!(alloc.live_allocation_count(), 0);
+
+        // Immediate duplicate release of the freed span must fail without inflating capacity.
+        assert!(alloc.free(first).is_err());
+        assert_eq!(alloc.free_bytes(), SLAB_BYTES);
+
+        // Reuse the exact same (slab_index, offset) for a new owner with a new generation.
+        let reused = alloc.alloc(4096).expect("reused span");
+        assert_eq!(reused.slab_index, first.slab_index);
+        assert_eq!(reused.span.offset, first.span.offset);
+        assert_ne!(reused.generation, first.generation);
+        let free_while_reused = alloc.free_bytes();
+        assert_eq!(free_while_reused, SLAB_BYTES - 4096);
+
+        // Replaying the stale handle must be rejected and leave the new live owner intact.
+        assert!(alloc.free(first).is_err());
+        assert_eq!(alloc.free_bytes(), free_while_reused);
+        assert_eq!(alloc.live_allocation_count(), 1);
+
+        // Wrong allocation length on the live generation is also refused.
+        let wrong_len = SlabSpan {
+            slab_index: reused.slab_index,
+            span: VramSpan::new(reused.span.offset, 2048, 2048).expect("half"),
+            generation: reused.generation,
+        };
+        assert!(alloc.free(wrong_len).is_err());
+        assert_eq!(alloc.free_bytes(), free_while_reused);
+
+        // The live owner can still free cleanly once.
+        alloc.free(reused).expect("live owner free");
+        assert_eq!(alloc.free_bytes(), SLAB_BYTES);
+        assert_eq!(alloc.live_allocation_count(), 0);
+    }
+
+    #[test]
+    fn reuse_freed_span_once() {
+        let mut alloc = VramSpanAllocator::new(SLAB_BYTES as u64);
+        let a = alloc.alloc(8192).expect("span a");
+        let b = alloc.alloc(8192).expect("span b");
+        assert_ne!(a.span.offset, b.span.offset);
+        alloc.free(a).expect("free a");
+        let c = alloc.alloc(8192).expect("span c reuses a");
+        assert_eq!(c.span.offset, a.span.offset);
+        assert_ne!(c.span.offset, b.span.offset);
+        assert_ne!(c.generation, a.generation);
+        alloc.free(c).expect("free c once");
+        assert!(alloc.free(c).is_err(), "second free of c must refuse");
+        alloc.free(b).expect("free b once");
+        assert_eq!(alloc.free_bytes(), SLAB_BYTES);
+        assert_eq!(alloc.pop_empty_tail_slabs(), 1);
+        assert_eq!(alloc.slab_count(), 0);
+        assert_eq!(alloc.metadata_bytes(), 0);
     }
 }

@@ -7,15 +7,15 @@
 # File: scripts/windows/Invoke-B1SurpriseRemove.ps1
 <#
 .SYNOPSIS
-  ITEM-8 B1 lab drill (VM ONLY): surprise-remove disk path with controlled preconditions.
+  verification item B1 lab drill (VM ONLY): surprise-remove disk path with controlled preconditions.
 
 .DESCRIPTION
-  SPEC DT-9 / DEGRADATION-MATRIX B1:
+  SPEC contract requirement / DEGRADATION-MATRIX B1:
   Pulling the virtual disk while a pagefile is active is the dangerous vector (0x7A).
 
   This drill has two arms (invariant check— no fake PASS):
 
-  Arm SAFE (DT-9 compliant):
+  Arm SAFE:
     1) Ensure NO secondary pagefile on RamShared volume (or Usage/alloc == 0)
     2) Ensure backend running + LUN present
     3) Surprise: kill backend AND/OR remove PnP device (devcon remove)
@@ -66,7 +66,7 @@ $pfHot = $pf -and $pf.AllocatedBaseSize -gt 0
 L "PF=$(if($pf){"$($pf.Name) a=$($pf.AllocatedBaseSize) u=$($pf.CurrentUsage)"}else{"absent"}) HOT=$pfHot"
 
 if ($pfHot -and -not $ForceHotPagefileKill) {
-    L "ARM=SAFE but pagefile still hot -> ABORT to DT-9 first (refuse surprise-remove)"
+    L "ARM=SAFE but pagefile still hot -> ABORT to contract requirement first (refuse surprise-remove)"
     L "VERDICT=INCONCLUSIVO_NEED_DT9"
     $log | Set-Content (Join-Path $ArtifactDir "b1-inconclusive.txt")
     exit 3

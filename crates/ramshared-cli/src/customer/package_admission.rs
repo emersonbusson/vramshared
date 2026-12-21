@@ -6,7 +6,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/customer/package_admission.rs
-//! DT-6 package admission: one pure decision, no effect (ITEM-3 / ITEM-7).
+//! contract requirement package admission: one pure decision, no effect.
 //!
 //! [`admit_package`] decides whether one package action may proceed against an
 //! observed owned lifecycle and a named release. It sits beside the
@@ -25,7 +25,7 @@ use super::{CustomerError, CustomerReason, CustomerState};
 
 /// Who owns the observed lifecycle.
 ///
-/// DT-4: unknown owner, process or device observations fail closed. A package
+/// contract requirement: unknown owner, process or device observations fail closed. A package
 /// action is admitted only against a lifecycle this product owns and can name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LifecycleOwnership {
@@ -42,7 +42,7 @@ pub(crate) enum LifecycleOwnership {
 /// `state` reuses [`CustomerState`] so a package path cannot invent a state
 /// name. `guarded_hooks` is observed from the journal surface, never inferred
 /// from a version number: "releases before X are legacy" is exactly the
-/// hardcoded predicate DT-6 must not rely on.
+/// hardcoded predicate contract requirement must not rely on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LifecycleSnapshot {
     pub(crate) state: CustomerState,
@@ -74,7 +74,7 @@ pub(crate) struct PackagePlan {
 
 /// Admit one package action against an observed owned lifecycle.
 ///
-/// DT-6: ordinary upgrade/removal requires an already quiescent owned
+/// contract requirement: ordinary upgrade/removal requires an already quiescent owned
 /// lifecycle and a compatible, guarded old package. Unsafe legacy hooks get a
 /// separately attended, exact-version migration; automatic upgrade from those
 /// versions is unsupported, and this function refuses them rather than
@@ -90,7 +90,7 @@ pub(crate) fn admit_package(
     old: &ReleaseIdentity,
 ) -> Result<PackagePlan, CustomerError> {
     // A lifecycle whose owner is not this product is not a surface a package
-    // may mutate. DT-4: unknown owner, process or device observations fail
+    // may mutate. contract requirement: unknown owner, process or device observations fail
     // closed before anything else is considered.
     match snapshot.owner {
         LifecycleOwnership::Owned => {}
@@ -152,7 +152,7 @@ pub(crate) fn admit_package(
         _ => {}
     }
 
-    // DT-6: upgrade and removal act on an old package whose hooks may run
+    // contract requirement: upgrade and removal act on an old package whose hooks may run
     // before the new guard exists. A package without guarded hooks needs the
     // attended exact-version migration; automatic upgrade from it is
     // unsupported. A fresh install runs no old hooks, so the observation does
@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(error.exit_code(), 6);
     }
 
-    /// DT-6: an old package whose hooks carry no transition guard is not a
+    /// contract requirement: an old package whose hooks carry no transition guard is not a
     /// compatible upgrade target. Automatic upgrade from it is unsupported,
     /// and a fresh install — which runs no old hooks — is unaffected.
     #[test]

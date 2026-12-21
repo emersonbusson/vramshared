@@ -14,17 +14,23 @@ pub struct Lz4DecodeError;
 
 pub type Lz4DecodeResult = Result<(), Lz4DecodeError>;
 
-/// Deterministic LZ4 block encoder. Returns `None` when the encoded form is
-/// not smaller than the 3072-byte compression cutoff.
-pub fn lz4_compress_block(src: &[u8]) -> Option<Vec<u8>> {
+/// Maximum output length accepted for compressed LZ4 blocks (`< 3072`).
+pub const LZ4_MAX_ENCODED_BYTES: usize = 3071;
+
+/// Allocation-free deterministic LZ4 block encoder writing into caller-owned
+/// scratch buffers (`table` = 4096 entries, `dst` >= 3072 bytes).
+///
+/// Returns `None` when the encoded form is not strictly smaller than 3072 bytes
+/// or would overflow `dst`.
+pub fn lz4_compress_into(src: &[u8], table: &mut [usize; 4096], dst: &mut [u8]) -> Option<usize> {
     const HASH_LOG: u32 = 12;
-    const HASH_SIZE: usize = 1 << HASH_LOG;
     const MIN_MATCH: usize = 4;
-    if src.len() < 13 || src.len() > PAGE_BYTES {
+    if src.len() < 13 || src.len() > PAGE_BYTES || dst.is_empty() {
         return None;
     }
-    let mut table = vec![0usize; HASH_SIZE];
-    let mut out = Vec::with_capacity(src.len());
+    table.fill(0);
+    let mut out_len = 0usize;
+    let limit = dst.len().min(LZ4_MAX_ENCODED_BYTES);
     let mut anchor = 0usize;
     let mut pos = 0usize;
     while pos + 12 <= src.len() {
@@ -51,46 +57,89 @@ pub fn lz4_compress_block(src: &[u8]) -> Option<Vec<u8>> {
             match_len += 1;
         }
         let literal_len = pos - anchor;
-        emit_sequence(&mut out, &src[anchor..pos], literal_len, match_len, offset);
+        out_len = emit_sequence_into(
+            dst,
+            out_len,
+            limit,
+            &src[anchor..pos],
+            literal_len,
+            match_len,
+            offset,
+        )?;
         pos += match_len;
         anchor = pos;
     }
     let literal_len = src.len() - anchor;
-    emit_last_literals(&mut out, &src[anchor..], literal_len);
-    if out.len() >= 3072 { None } else { Some(out) }
+    out_len = emit_last_literals_into(dst, out_len, limit, &src[anchor..], literal_len)?;
+    (out_len <= LZ4_MAX_ENCODED_BYTES).then_some(out_len)
 }
 
-fn emit_sequence(
-    out: &mut Vec<u8>,
+/// Deterministic LZ4 block encoder. Returns `None` when the encoded form is
+/// not smaller than the 3072-byte compression cutoff.
+pub fn lz4_compress_block(src: &[u8]) -> Option<Vec<u8>> {
+    let mut table = vec![0usize; 4096];
+    let mut scratch = [0u8; PAGE_BYTES];
+    let table_arr: &mut [usize; 4096] = table.as_mut_slice().try_into().ok()?;
+    let len = lz4_compress_into(src, table_arr, &mut scratch)?;
+    Some(scratch[..len].to_vec())
+}
+
+fn push_byte(dst: &mut [u8], pos: usize, limit: usize, byte: u8) -> Option<usize> {
+    if pos >= limit {
+        return None;
+    }
+    dst[pos] = byte;
+    Some(pos + 1)
+}
+
+fn push_slice(dst: &mut [u8], pos: usize, limit: usize, src: &[u8]) -> Option<usize> {
+    let end = pos.checked_add(src.len())?;
+    if end > limit {
+        return None;
+    }
+    dst[pos..end].copy_from_slice(src);
+    Some(end)
+}
+
+fn emit_length_into(dst: &mut [u8], mut pos: usize, limit: usize, len: usize) -> Option<usize> {
+    if len < 15 {
+        return Some(pos);
+    }
+    let mut remaining = len - 15;
+    while remaining >= 255 {
+        pos = push_byte(dst, pos, limit, 255)?;
+        remaining -= 255;
+    }
+    push_byte(dst, pos, limit, remaining as u8)
+}
+
+fn emit_sequence_into(
+    dst: &mut [u8],
+    mut pos: usize,
+    limit: usize,
     literals: &[u8],
     literal_len: usize,
     match_len: usize,
     offset: usize,
-) {
+) -> Option<usize> {
     let token = ((literal_len.min(15) as u8) << 4) | (match_len.saturating_sub(4).min(15) as u8);
-    out.push(token);
-    emit_length(out, literal_len);
-    out.extend_from_slice(literals);
-    out.extend_from_slice(&(offset as u16).to_le_bytes());
-    emit_length(out, match_len - 4);
+    pos = push_byte(dst, pos, limit, token)?;
+    pos = emit_length_into(dst, pos, limit, literal_len)?;
+    pos = push_slice(dst, pos, limit, literals)?;
+    pos = push_slice(dst, pos, limit, &(offset as u16).to_le_bytes())?;
+    emit_length_into(dst, pos, limit, match_len - 4)
 }
 
-fn emit_last_literals(out: &mut Vec<u8>, literals: &[u8], literal_len: usize) {
-    out.push((literal_len.min(15) as u8) << 4);
-    emit_length(out, literal_len);
-    out.extend_from_slice(literals);
-}
-
-fn emit_length(out: &mut Vec<u8>, len: usize) {
-    if len < 15 {
-        return;
-    }
-    let mut remaining = len - 15;
-    while remaining >= 255 {
-        out.push(255);
-        remaining -= 255;
-    }
-    out.push(remaining as u8);
+fn emit_last_literals_into(
+    dst: &mut [u8],
+    mut pos: usize,
+    limit: usize,
+    literals: &[u8],
+    literal_len: usize,
+) -> Option<usize> {
+    pos = push_byte(dst, pos, limit, (literal_len.min(15) as u8) << 4)?;
+    pos = emit_length_into(dst, pos, limit, literal_len)?;
+    push_slice(dst, pos, limit, literals)
 }
 
 /// Strict LZ4 block decoder. The output must be exactly 4096 bytes.

@@ -6,10 +6,10 @@
 // File: crates/ramshared-cli/src/cascade/boot.rs
 //! Native cascade bootstrap (`ramshared boot`).
 //!
-//! Owns config loading (RF-4), the gate sequence of PRD §3 steps 1–4, and the
-//! refusal surface (RF-2, NFR-6). `boot` is gate-then-act: every gate completes
+//! Owns config loading, the gate sequence of PRD §3 steps 1–4, and the
+//! refusal surface. `boot` is gate-then-act: every gate completes
 //! before the first mutation, there is no retry loop (NFR-5), and the function
-//! never writes to a product binary path (RF-8, DT-7).
+//! never writes to a product binary path.
 //!
 
 use std::fs::{self, Metadata};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use super::posture::{self, Posture, PostureError};
 use crate::customer::transition::{CustomerTransitionGuard, OperationOwner};
 
-/// Environment seam so sizing resolution is pure and testable (DT-3).
+/// Environment seam so sizing resolution is pure and testable.
 pub trait Env {
     fn var(&self, key: &str) -> Option<String>;
 }
@@ -33,11 +33,11 @@ impl Env for ProcessEnv {
     }
 }
 
-/// Built-in conservative sizing (RF-4, DT-3).
+/// Built-in conservative sizing.
 pub const DEFAULT_VRAM_MIB: u64 = 1024;
-/// Built-in conservative sizing (RF-4, DT-3).
+/// Built-in conservative sizing.
 pub const DEFAULT_ZRAM_MIB: u64 = 1024;
-/// Built-in shared-hardware cushion (DT-3).
+/// Built-in shared-hardware cushion.
 ///
 /// Bound to the sealed GPU free-floor authority — `MIN_VRAM_HEADROOM_MIB` is
 /// the operator-facing name for the same configured reserve
@@ -53,10 +53,10 @@ pub const CONF_KEY_ZRAM_MIB: &str = "ZRAM_MIB";
 /// Config keys accepted in `/etc/ramshared/cascade.conf` (PRD §7).
 pub const CONF_KEY_MIN_VRAM_HEADROOM_MIB: &str = "MIN_VRAM_HEADROOM_MIB";
 
-/// Approved activation verb (DT-4).
+/// Approved activation verb.
 pub const APPROVAL_VERB: &str = "activate";
 
-/// Durable WSL2 SIGBUS-risk acknowledgment verb (DT-13).
+/// Durable WSL2 SIGBUS-risk acknowledgment verb.
 pub const WSL2_ACCEPT_VERB: &str = "accept-wsl2-nbd";
 
 /// File name prefix of the durable WSL2 acknowledgment token.
@@ -70,7 +70,7 @@ pub struct BootConfig {
     pub min_vram_headroom_mib: u64,
 }
 
-/// Where each sizing value came from (observability, DT-3).
+/// Where each sizing value came from (observability, contract requirement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSource {
     /// `/etc/ramshared/cascade.conf`.
@@ -83,7 +83,7 @@ pub enum ConfigSource {
 
 impl ConfigSource {
     /// Stable spelling for logs, journal lines, and `status` JSON.
-    #[allow(dead_code)] // consumed by the ITEM-5 display surface
+    #[allow(dead_code)] // consumed by the verification item display surface
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Etc => "etc",
@@ -120,21 +120,21 @@ struct CascadeConf {
     min_vram_headroom_mib: Option<u64>,
 }
 
-/// Version-scoped activation approval (DT-4, RF-9).
+/// Version-scoped activation approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedApproval {
     pub verb: String,
     pub release: String,
     pub vram_mib: Option<u64>,
     pub zram_mib: Option<u64>,
-    /// The posture the attended enrollment bound to this release (DT-1,
-    /// DT-2). There is no default: an absent binding is `POSTURE_ABSENT`.
+    /// The posture the attended enrollment bound to this release (contract requirement,
+    /// contract requirement). There is no default: an absent binding is `POSTURE_ABSENT`.
     pub posture: Posture,
 }
 
 impl ScopedApproval {
     /// Version **equality** with the running release. A different release is
-    /// stale and must not authorize this one (RF-9).
+    /// stale and must not authorize this one.
     pub fn matches_release(&self, release: &str) -> bool {
         self.release == release
     }
@@ -147,7 +147,7 @@ pub enum BootError {
     ConfigInvalid(String),
     /// No approval token for the running release.
     ApprovalMissing,
-    /// Approval names another release (RF-9).
+    /// Approval names another release.
     ApprovalStaleVersion { found: String, running: String },
     /// Token is not root-owned, or is group/world-writable (security checklist).
     ApprovalUntrusted(&'static str),
@@ -156,17 +156,17 @@ pub enum BootError {
     /// `--accept-wsl2-nbd` gate in force on WSL2.
     Wsl2Acceptance(&'static str),
     /// The token carries no posture, an unknown one, or one whose
-    /// prerequisites the resolved configuration does not meet (DT-1..DT-3).
+    /// prerequisites the resolved configuration does not meet.
     Posture(PostureError),
-    /// Sealed identity / binary-match gate refused (DT-2).
+    /// Sealed identity / binary-match gate refused.
     Identity(ramshared_tier::nbd_readiness::RefusalCode),
     /// Origin, Guardian, or host lease is missing or stale.
     HostPrerequisite(&'static str),
     /// Ghost swap, half cascade, or unbound managed device is present.
     DirtyState(&'static str),
-    /// `boot` was invoked with deploy/upgrade arguments (DT-7).
+    /// `boot` was invoked with deploy/upgrade arguments.
     DeployRefused,
-    /// Customer-mutation custody refused (ITEM-6 / DT-4).
+    /// Customer-mutation custody refused.
     ///
     /// The reason is the stable customer reason string so `status` can surface
     /// it without parsing prose. Deterministic; never retried (NFR-5).
@@ -215,7 +215,7 @@ pub struct BootPaths {
 }
 
 impl BootPaths {
-    /// Production layout (PRD §7, DT-4).
+    /// Production layout (PRD §7, contract requirement).
     pub fn production() -> Self {
         Self {
             config: PathBuf::from("/etc/ramshared/cascade.conf"),
@@ -279,7 +279,7 @@ fn env_u64(env: &dyn Env, key: &str) -> Option<u64> {
         })
 }
 
-/// Resolve sizing: `/etc/ramshared/cascade.conf` → env → built-in defaults (DT-3).
+/// Resolve sizing: `/etc/ramshared/cascade.conf` → env → built-in defaults.
 ///
 /// The sealed `cascade.conf.example` is never read here; it keeps only the
 /// machine binding keys that `nbd-product-preflight.sh` owns.
@@ -305,7 +305,7 @@ pub fn resolve_boot_config_from(
     resolve_boot_config_text(&text, env)
 }
 
-/// Resolve sizing from an already-read `cascade.conf` body (DT-3).
+/// Resolve sizing from an already-read `cascade.conf` body.
 ///
 /// Split out of `resolve_boot_config_from` so the attended `up` path and the
 /// tests share one chain: `/etc/ramshared/cascade.conf` → env → built-in
@@ -336,7 +336,7 @@ pub fn resolve_boot_config_text(
         (None, Some(n)) => (n, ConfigSource::Env),
         (None, None) => (DEFAULT_MIN_VRAM_HEADROOM_MIB, ConfigSource::Default),
     };
-    // DT-8 raise-only, same rule `preflight.sh` and `ReserveFloorPolicy` apply
+    // contract requirement raise-only, same rule `preflight.sh` and `ReserveFloorPolicy` apply
     // to this name: the operator may be more conservative than the seal, never
     // less. A value below the sealed authority is a refusal, not a clamp.
     if min_vram_headroom_mib < DEFAULT_MIN_VRAM_HEADROOM_MIB {
@@ -358,7 +358,7 @@ pub fn resolve_boot_config_text(
     })
 }
 
-/// Parse the version-scoped approval wire format (DT-2):
+/// Parse the version-scoped approval wire format:
 /// `activate:<release>[:vram=<n>][:zram=<n>]:posture=<writeback|swap>`.
 ///
 /// The posture is mandatory: absence never chooses a posture, and an unknown
@@ -471,7 +471,7 @@ fn verify_host_lease(path: &Path, boot_id: &str) -> Result<(), BootError> {
         .map_err(BootError::HostPrerequisite)
 }
 
-/// DT-7: `boot` has no deploy API. Reject any invocation that carries
+/// contract requirement: `boot` has no deploy API. Reject any invocation that carries
 /// install/upgrade/replace style arguments before a single gate runs.
 pub fn parse_boot_invocation(args: &[String]) -> Result<(), BootError> {
     if args.iter().any(|arg| {
@@ -491,7 +491,7 @@ pub fn parse_boot_invocation(args: &[String]) -> Result<(), BootError> {
     Ok(())
 }
 
-/// Locate the approval token for `release` and prove it trusted (RF-9).
+/// Locate the approval token for `release` and prove it trusted.
 pub(super) fn read_scoped_approval(
     approval_dir: &Path,
     running_release: &str,
@@ -541,7 +541,7 @@ pub(super) fn read_scoped_approval(
 /// `accept-wsl2-nbd:<release>`.
 ///
 /// The acknowledgment is the install-time consent that replaces the per-boot
-/// `--accept-wsl2-nbd` flag (DT-13). It is deliberately a separate token from
+/// `--accept-wsl2-nbd` flag. It is deliberately a separate token from
 /// the activation approval: the operator consents to the SIGBUS risk once per
 /// release, not to a posture.
 pub(crate) fn parse_wsl2_acceptance(raw: &str, running_release: &str) -> Result<(), BootError> {
@@ -608,10 +608,10 @@ fn read_wsl2_acceptance(approval_dir: &Path, running_release: &str) -> Result<bo
 /// production implementation touches the real host; tests inject a fake so the
 /// gate order and the no-mutation-on-refusal property are executable.
 pub trait BootHost {
-    /// Gate 1 (identity, RF-2/RF-8): `evaluate_product` over a fresh
+    /// Gate 1 (identity, contract requirement/contract requirement): `evaluate_product` over a fresh
     /// observation of the sealed release, BINARY_MATCH, and lifecycle.
     fn identity_gate(&self, config: &BootConfig, running_release: &str) -> Result<(), BootError>;
-    /// Gate 2 (approval, RF-9, DT-4): token trust + version equality.
+    /// Gate 2 (approval, contract requirement, contract requirement): token trust + version equality.
     fn resolve_approval(
         &self,
         approval_dir: &Path,
@@ -619,16 +619,16 @@ pub trait BootHost {
     ) -> Result<ScopedApproval, BootError>;
     /// Gate 4 (dirty state, NFR-1): ghost / half cascade refusal.
     fn dirty_gate(&self) -> Result<(), BootError>;
-    /// RF-5: `Some(true)` when a healthy cascade is already mounted
+    /// contract requirement: `Some(true)` when a healthy cascade is already mounted
     /// (idempotent no-op). `None` when the swap table was unreadable — a
     /// probe that never took, never a measured `false`. Only `Some(true)`
     /// short-circuits into the no-op; `None` and `Some(false)` both fall
     /// through to the full gate path.
     fn already_healthy(&self) -> Option<bool>;
-    /// The single mutation: the existing idempotent `up` (RF-5).
+    /// The single mutation: the existing idempotent `up`.
     ///
     /// `guard` is the customer-mutation custody the caller already holds
-    /// (ITEM-6). This method **borrows** it; it never acquires the non-reentrant
+    ///. This method **borrows** it; it never acquires the non-reentrant
     /// lock again.
     fn activate(&self, guard: &CustomerTransitionGuard, args: &[String]) -> Result<(), String>;
 }
@@ -643,7 +643,7 @@ use probes::{
     sealed_digest, sealed_release_identity, sha256_path, statvfs_free_bytes,
 };
 
-/// Gate 0 (DT-7, RF-8): `boot` has no deploy API. Checked on the caller's argv
+/// Gate 0: `boot` has no deploy API. Checked on the caller's argv
 /// before any gate reads the filesystem.
 fn gate_no_deploy_api(args: &[String]) -> Result<(), BootError> {
     parse_boot_invocation(args)
@@ -671,14 +671,14 @@ fn evaluate_boot_gates(
     boot_id: &str,
 ) -> Result<BootDecision, BootError> {
     gate_no_deploy_api(args)?;
-    // Sizing is an input to the identity/capacity gate (DT-3), not a gate: it
+    // Sizing is an input to the identity/capacity gate, not a gate: it
     // is resolved before `evaluate_product` can validate lower-tier capacity,
     // and a refusal below never reports a config it would not have used.
     let config = load_boot_config_from(&paths.config, env)?;
     host.identity_gate(&config, running_release)?;
     // Approval before host prerequisites: a missing token is the operator's
-    // first actionable refusal, not a lease error (RF-9). The posture comes
-    // from that same token (DT-1): it is validated against the sizing and the
+    // first actionable refusal, not a lease error. The posture comes
+    // from that same token: it is validated against the sizing and the
     // tier before anything is prepared, and an absent/unknown binding refuses.
     let approval = host.resolve_approval(&paths.approval_dir, running_release)?;
     posture::validate(approval.posture, config.zram_mib, Some(super::NBD))
@@ -691,7 +691,7 @@ fn evaluate_boot_gates(
 /// The activation argv `boot` hands to the lifecycle owner.
 ///
 /// The posture comes from the version-scoped approval; the optional WSL2
-/// acknowledgment comes from the installer's durable token (DT-13). Keeping
+/// acknowledgment comes from the installer's durable token. Keeping
 /// this pure lets both the boot path and its tests see one ordering.
 fn activation_argv(config: &BootConfig, posture: Posture, accept_wsl2: bool) -> Vec<String> {
     let mut args = vec![
@@ -711,9 +711,9 @@ fn activation_argv(config: &BootConfig, posture: Posture, accept_wsl2: bool) -> 
     args
 }
 
-/// Native bootstrap entrypoint (RF-7). Gate-then-act, no retry loop.
+/// Native bootstrap entrypoint. Gate-then-act, no retry loop.
 ///
-/// Custody is taken **first** (ITEM-6), before the already-healthy short
+/// Custody is taken **first**, before the already-healthy short
 /// circuit: a durable `PackagePending` record must refuse `boot` even when the
 /// cascade is up, because the operator is being told a bootstrap is being
 /// attempted and that is not true while a package transaction is in flight.
@@ -753,7 +753,7 @@ pub fn boot_with(
         });
     }
     if host.already_healthy() == Some(true) {
-        // RF-5 / a second `boot` on a healthy cascade is a no-op.
+        // contract requirement / a second `boot` on a healthy cascade is a no-op.
         // Sizing is reported best-effort; a missing config must not turn a
         // proven-healthy cascade into a failure. `None` is not a proven-healthy
         // cascade — the probe never took — so it falls through to the gates.
@@ -765,12 +765,12 @@ pub fn boot_with(
     let boot_id = crate::workload::current_boot_id()
         .map_err(|_| BootError::HostPrerequisite("current boot id is unreadable"))?;
     let decision = evaluate_boot_gates(host, paths, env, running_release, args, &boot_id)?;
-    // DT-13: the installer's durable WSL2 acknowledgment is the install-time
+    // contract requirement: the installer's durable WSL2 acknowledgment is the install-time
     // consent for the SIGBUS risk. It is bound to this release; a stale or
     // untrusted document refuses. Absence leaves the per-boot gate in force.
     let accept_wsl2 = read_wsl2_acceptance(&paths.approval_dir, running_release)?;
-    // DT-3: sizes come from the resolved config, never from the sealed example.
-    // DT-1/DT-2: the posture the token bound to this release decides the
+    // contract requirement: sizes come from the resolved config, never from the sealed example.
+    // contract requirement/contract requirement: the posture the token bound to this release decides the
     // activation shape; it is never inferred from the absence of a flag.
     let up_args = activation_argv(&decision.config, decision.approval.posture, accept_wsl2);
     host.activate(guard, &up_args).map_err(|error| {

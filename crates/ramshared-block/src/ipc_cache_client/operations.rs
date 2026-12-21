@@ -48,7 +48,7 @@ impl BoundedCache for IpcCacheClient {
             Err(()) => return CacheRead::Failed,
         }
         // A read issued while a mutation frame is still draining would be
-        // concatenated into that incomplete frame and corrupt both (DT-10).
+        // concatenated into that incomplete frame and corrupt both.
         // Origin is authoritative, so a miss is the correct answer and the
         // cache stays alive for the next quiet window.
         match try_drain_pending(&mut self.socket, &mut self.pending_frame) {
@@ -183,9 +183,9 @@ impl BoundedCache for IpcCacheClient {
             }
         };
         // Teardown must observe mutation order: append the disable frame behind
-        // anything still queued and flush the whole backlog (DT-10).
+        // anything still queued and flush the whole backlog.
         self.pending_frame.extend_from_slice(&req.encode());
-        if write_all_until(&mut self.socket, &self.pending_frame, deadline).is_err() {
+        if write_all_until(&mut self.socket, self.pending_frame.as_slice(), deadline).is_err() {
             self.state = CacheState::Stuck;
             return CacheMutation::Failed;
         }
@@ -236,7 +236,7 @@ impl BoundedCache for IpcCacheClient {
             Err(()) => return Err("GPU cache deferred invalidation failed"),
         }
         // A heartbeat request written mid-frame would corrupt the stream
-        // (DT-10), and telemetry is optional: skip the round-trip and report
+        //, and telemetry is optional: skip the round-trip and report
         // the last confirmed sample while the queue drains.
         match try_drain_pending(&mut self.socket, &mut self.pending_frame) {
             Ok(true) => {}
@@ -247,7 +247,7 @@ impl BoundedCache for IpcCacheClient {
             }
         }
         // Telemetry is optional and must never sit in a mutation backlog
-        // (DT-1). Skip the round-trip and report the last confirmed sample:
+        //. Skip the round-trip and report the last confirmed sample:
         // occupancy only moves when the worker answers, and a skipped beat is
         // cheaper than the fail-closed revocation a 50 ms timeout used to
         // trigger under write load.
@@ -283,7 +283,7 @@ impl BoundedCache for IpcCacheClient {
             || read_exact_until(&mut self.socket, &mut buf, deadline).is_err()
         {
             // Fail closed, deliberately. This is one ordered frame stream
-            // (DT-10): a partial heartbeat write leaves the stream mid-frame,
+            //: a partial heartbeat write leaves the stream mid-frame,
             // and a late response would be read as the next message. Skipping
             // the beat would desynchronise the protocol; tearing the cache
             // down is the only outcome that cannot serve stale bytes.
@@ -314,7 +314,7 @@ impl BoundedCache for IpcCacheClient {
             return Err("GPU cache worker heartbeat mismatched");
         }
         // Physical occupancy stays in the frame header fields and is never
-        // re-derived from the envelope (DT-8).
+        // re-derived from the envelope.
         self.clear_unacked_mutation_window();
         self.observe_cached_kib(resp.aux);
         if resp.payload_len > MAX_GPU_BUDGET_PAYLOAD_BYTES {

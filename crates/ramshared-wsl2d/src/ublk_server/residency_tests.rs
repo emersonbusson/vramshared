@@ -496,7 +496,7 @@ fn residency_shutdown_preserves_memory_until_absence_and_custody_are_proven() {
     assert_eq!(zero_calls.load(Ordering::Relaxed), 2);
 }
 
-/// SPEC §9.2: a `swapoff` that never reaches a terminal result is a stuck
+/// Contract: 9.2: a `swapoff` that never reaches a terminal result is a stuck
 /// drain. The loop must report it once with its age, and must neither abort
 /// the child nor re-arm the spawn while the flight is pending. The window is
 /// `Duration::ZERO` so the report is due on the first poll — waiting 30 s is

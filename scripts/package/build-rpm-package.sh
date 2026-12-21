@@ -25,7 +25,7 @@ OUT_DIR="$ROOT/artifacts/packages"
 RPM_ROOT="$OUT_DIR/rpmbuild"
 SPEC_FILE="$RPM_ROOT/SPECS/ramshared.spec"
 # Staged FHS tree. The spec copies this tree into %{buildroot}, so the package
-# can never contain a file no declared member staged (DT-8).
+# can never contain a file no declared member staged.
 STAGE_DIR="$RPM_ROOT/BUILD/payload"
 FILES_LIST="$RPM_ROOT/BUILD/payload.files"
 DIRS_LIST="$RPM_ROOT/BUILD/payload.dirs"
@@ -59,7 +59,7 @@ fi
 rm -rf "$RPM_ROOT"
 mkdir -p "$RPM_ROOT"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$STAGE_DIR"
 
-# One declaration, one inclusion list (customer-installation DT-8). This
+# One declaration, one inclusion list (customer-installation contract requirement). This
 # builder maps each member's `kind` onto the RPM layout; it never re-derives
 # *which* product members exist. The table is the same one the Debian, bundle
 # and Arch builders stage from, so a packaging difference is a declared
@@ -204,7 +204,7 @@ origin. Transport and performance depend on the qualified host configuration.
 
 %prep
 # Payload is staged by scripts/package/build-rpm-package.sh from the one
-# product payload declaration (customer-installation DT-8). There is no source
+# product payload declaration (customer-installation contract requirement). There is no source
 # archive to unpack.
 
 %build
@@ -228,7 +228,7 @@ SPEC_EOF
 
 %changelog
 * Sun Sep 27 2026 Emerson Busson - ${RPM_VERSION}-1
-- Official ${VERSION} Linux RPM release for the documented support matrix.
+- Official v1.0.1 Linux RPM release for the documented support matrix.
 SPEC_EOF
 } > "$SPEC_FILE"
 

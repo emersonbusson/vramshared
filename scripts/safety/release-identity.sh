@@ -7,9 +7,9 @@
 # File: scripts/safety/release-identity.sh
 # release-identity.sh — the single release-identity ordering predicate.
 #
-# §RF-7/DT-6. Both release entry points (`scripts/safety/auto-update.sh` and
+# §contract requirement/contract requirement. Both release entry points (`scripts/safety/auto-update.sh` and
 # `scripts/install-release.sh`) source this so there is one ordering rule and
-# it is never re-derived (RF-8).
+# it is never re-derived.
 #
 # `git describe` output is `vMAJOR.MINOR.PATCH-COUNT-gHASH[-dirty]`. The
 # `COUNT` is the commit count since the tag and is monotonic **for one tag

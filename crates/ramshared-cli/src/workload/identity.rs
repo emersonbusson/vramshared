@@ -351,7 +351,7 @@ pub(crate) enum HostHardwareHealth {
 }
 
 /// On-disk host-resume lease: the boot-ephemeral authorization that heavy
-/// guest units require (pressure-incident DT-11).
+/// guest units require (pressure-incident contract requirement).
 ///
 /// Its lifetime is **this boot**, expressed by `boot_id`, not by a wall-clock
 /// deadline: `/run` clears at reboot and a lease bound to another boot is

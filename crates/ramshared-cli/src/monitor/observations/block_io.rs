@@ -6,8 +6,8 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/monitor/observations/block_io.rs
-//! Bounded per-tier block I/O collection from `/sys/block/<dev>/stat` and
-//! `/proc/diskstats` cross-checks (`topology-aware-observability` DT-4).
+//! Bounded per-tier block I/O and ZRAM CPU time collection from
+//! `/sys/block/<dev>/stat` and `/proc/diskstats` cross-checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -46,18 +46,102 @@ fn classify_diskstats_dev(
     }
 }
 
+const SECTOR_BYTES: u64 = 512;
+const MIN_SYSFS_STAT_FIELDS: usize = 11;
+
+/// Monotonic kernel block-layer CPU time and I/O counters for active ZRAM
+/// devices (`/sys/block/zram*/stat`). Because ZRAM is a synchronous in-RAM
+/// block driver with zero disk seek wait, `read_ticks_ms` and `write_ticks_ms`
+/// directly measure kernel CPU time spent decompressing and compressing pages.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ZramCpuObservation {
+    pub device: String,
+    pub cpu_count: u32,
+    pub read_ios: u64,
+    pub read_bytes: u64,
+    pub read_ticks_ms: u64,
+    pub write_ios: u64,
+    pub write_bytes: u64,
+    pub write_ticks_ms: u64,
+    pub io_ticks_ms: u64,
+}
+
+/// Parses one `/sys/block/<zram>/stat` line into monotonic ZRAM CPU and I/O
+/// counters. Returns `None` on malformed lines or `cpu_count == 0`.
+pub(in crate::monitor) fn parse_zram_cpu_stat(
+    device: &str,
+    text: &str,
+    cpu_count: u32,
+) -> Option<ZramCpuObservation> {
+    if device.trim().is_empty() || cpu_count == 0 {
+        return None;
+    }
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    if fields.len() < MIN_SYSFS_STAT_FIELDS {
+        return None;
+    }
+    Some(ZramCpuObservation {
+        device: device.to_string(),
+        cpu_count,
+        read_ios: fields[0].parse().ok()?,
+        read_bytes: fields[2].parse::<u64>().ok()?.saturating_mul(SECTOR_BYTES),
+        read_ticks_ms: fields[3].parse().ok()?,
+        write_ios: fields[4].parse().ok()?,
+        write_bytes: fields[6].parse::<u64>().ok()?.saturating_mul(SECTOR_BYTES),
+        write_ticks_ms: fields[7].parse().ok()?,
+        io_ticks_ms: fields[9].parse().ok()?,
+    })
+}
+
+/// Collect cumulative ZRAM CPU time and throughput counters across all active
+/// ZRAM swap devices under `sys_block_root` (read-only, zero privileges).
+pub(in crate::monitor) fn collect_zram_cpu_observation(
+    sys_block_root: &Path,
+    zram_devices: &[String],
+) -> Option<ZramCpuObservation> {
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get().min(u32::MAX as usize) as u32)
+        .unwrap_or(1);
+    let mut aggregate: Option<ZramCpuObservation> = None;
+    for raw_dev in zram_devices {
+        let Some(name) = Path::new(raw_dev).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(sys_block_root.join(name).join("stat")) else {
+            continue;
+        };
+        let Some(sample) = parse_zram_cpu_stat(name, &text, cpu_count) else {
+            continue;
+        };
+        aggregate = Some(match aggregate {
+            None => sample,
+            Some(mut acc) => {
+                acc.read_ios = acc.read_ios.saturating_add(sample.read_ios);
+                acc.read_bytes = acc.read_bytes.saturating_add(sample.read_bytes);
+                acc.read_ticks_ms = acc.read_ticks_ms.saturating_add(sample.read_ticks_ms);
+                acc.write_ios = acc.write_ios.saturating_add(sample.write_ios);
+                acc.write_bytes = acc.write_bytes.saturating_add(sample.write_bytes);
+                acc.write_ticks_ms = acc.write_ticks_ms.saturating_add(sample.write_ticks_ms);
+                acc.io_ticks_ms = acc.io_ticks_ms.saturating_add(sample.io_ticks_ms);
+                acc
+            }
+        });
+    }
+    aggregate
+}
+
 /// Parses a Linux `/sys/block/<dev>/stat` line (`fields[2]` sectors read,
 /// `fields[6]` sectors written) into `(read_bytes, write_bytes)` (`* 512`).
 pub(in crate::monitor) fn parse_sysfs_block_stat(text: &str) -> Option<(u64, u64)> {
     let fields: Vec<&str> = text.split_whitespace().collect();
-    if fields.len() < 11 {
+    if fields.len() < MIN_SYSFS_STAT_FIELDS {
         return None;
     }
     let read_sectors = fields[2].parse::<u64>().ok()?;
     let write_sectors = fields[6].parse::<u64>().ok()?;
     Some((
-        read_sectors.saturating_mul(512),
-        write_sectors.saturating_mul(512),
+        read_sectors.saturating_mul(SECTOR_BYTES),
+        write_sectors.saturating_mul(SECTOR_BYTES),
     ))
 }
 
@@ -126,7 +210,7 @@ fn device_counter_candidates(
 
 /// Measures per-tier and total swap I/O from `/sys/block/<dev>/stat` first and
 /// uses `/proc/diskstats` as a cross-check fallback when sysfs is missing
-/// (`topology-aware-observability` DT-4). Reads are bounded to the devices
+/// (`topology-aware-observability` contract requirement). Reads are bounded to the devices
 /// already listed by the snapshot (one `/stat` read per unique device).
 pub(in crate::monitor) fn collect_per_tier_io(
     sys_block: &Path,

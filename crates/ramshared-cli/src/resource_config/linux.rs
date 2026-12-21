@@ -14,8 +14,8 @@
 //! separate lets the refusal matrix be unit-tested without root, without a
 //! real swap device, and without touching host state.
 //!
-//! Governing decisions: DT-8 (create-once under an app-owned root-controlled
-//! directory, never disable existing swap on apply) and DT-9 (forward-only
+//! Governing decisions: contract requirement (create-once under an app-owned root-controlled
+//! directory, never disable existing swap on apply) and contract requirement (forward-only
 //! migration; cleanup requires exact ownership, inactive identity, zero use,
 //! no unit references, and unchanged transaction hashes).
 //!
@@ -25,19 +25,19 @@
 use std::fmt;
 
 /// Filesystems whose swapfile allocation and `swapon` contract is named and
-/// tested (DT-7). Everything else stays visible but ineligible.
+/// tested. Everything else stays visible but ineligible.
 pub use ramshared_block::storage_inventory::SUPPORTED_SWAP_FILESYSTEMS;
 
-/// Block transports qualified as local backing for a managed swapfile (DT-7).
+/// Block transports qualified as local backing for a managed swapfile.
 /// A transport outside this set — including missing or unrecognized identity —
 /// is refused rather than guessed safe.
 pub use ramshared_block::storage_inventory::{QUALIFIED_SWAP_TRANSPORTS, REFUSED_SWAP_TRANSPORTS};
 
-/// App-owned directory under which every managed swapfile must live (DT-8).
+/// App-owned directory under which every managed swapfile must live.
 /// Relative to the managed root; the helper resolves the absolute path.
 pub const MANAGED_SWAP_SUBDIR: &str = "var/lib/ramshared/swap";
 
-/// Persistent mount binding captured when the plan was written (DT-6).
+/// Persistent mount binding captured when the plan was written.
 /// Only filesystem UUID and stable backing identity participate in the drift
 /// check; mount IDs and major:minor numbers are boot-scoped and never
 /// persisted.
@@ -47,7 +47,7 @@ pub struct MountBinding {
     pub stable_backing_identity: String,
 }
 
-/// Fresh mount observation taken immediately before the first write (DT-5).
+/// Fresh mount observation taken immediately before the first write.
 /// `fstype` and `read_only` are eligibility properties of the current mount,
 /// not part of the persisted identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub struct SwapOwnership {
     pub path: String,
     pub bytes: u64,
     pub unit_name: String,
-    /// Transaction hash captured at creation time (DT-9).
+    /// Transaction hash captured at creation time.
     pub transaction_hash: String,
 }
 
@@ -89,7 +89,7 @@ pub enum ActivationRefusal {
     UnsupportedFilesystem,
     /// Backing transport is network-backed or unrecognized.
     RefusedTransport,
-    /// The mount is read-only or not a filesystem root (DT-6).
+    /// The mount is read-only or not a filesystem root.
     IneligibleMount,
     /// The requested path escapes the app-owned managed directory.
     PathOutsideManagedRoot,
@@ -110,7 +110,7 @@ impl fmt::Display for ActivationRefusal {
     }
 }
 
-/// Why a cleanup must not proceed. DT-9: any missing proof leaves the old
+/// Why a cleanup must not proceed. contract requirement: any missing proof leaves the old
 /// file and unit intact and reports cleanup pending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CleanupRefusal {
@@ -172,7 +172,7 @@ pub fn path_is_managed(path: &str) -> bool {
 }
 
 /// True when `fstype` is in the named/tested swapfile set and `transport` is a
-/// recognized local transport (DT-7). Missing or unrecognized transport
+/// recognized local transport. Missing or unrecognized transport
 /// identity is refused, never guessed safe.
 pub fn filesystem_allows_swapfile(fstype: &str, transport: &str) -> bool {
     let fstype_ok = SUPPORTED_SWAP_FILESYSTEMS
@@ -185,7 +185,7 @@ pub fn filesystem_allows_swapfile(fstype: &str, transport: &str) -> bool {
 }
 
 /// True when `transport` is a known network-backed identity or one of its
-/// common suffixed spellings (DT-7).
+/// common suffixed spellings.
 pub fn transport_is_network_backed(transport: &str) -> bool {
     let lowered = transport.to_ascii_lowercase();
     REFUSED_SWAP_TRANSPORTS
@@ -193,7 +193,7 @@ pub fn transport_is_network_backed(transport: &str) -> bool {
         .any(|refused| lowered == *refused || lowered.starts_with(&format!("{refused}-")))
 }
 
-/// Decide whether a swap activation may proceed (DT-8).
+/// Decide whether a swap activation may proceed.
 ///
 /// `bound` is the mount binding captured when the plan was written; `observed`
 /// is the mount resolved immediately before the first write. `active` is the
@@ -237,7 +237,7 @@ pub fn activation_refusal(
     Ok(())
 }
 
-/// Inputs required to decide a cleanup (DT-9).
+/// Inputs required to decide a cleanup.
 pub struct CleanupContext<'a> {
     pub target: &'a str,
     pub ownership: Option<&'a SwapOwnership>,
@@ -250,7 +250,7 @@ pub struct CleanupContext<'a> {
     pub remaining_persistent_fallbacks: u32,
 }
 
-/// Decide whether a cleanup may proceed (DT-9).
+/// Decide whether a cleanup may proceed.
 ///
 /// Every proof must be present and exact. Any missing proof is a refusal that
 /// leaves the file and unit intact and reports cleanup pending.
@@ -427,7 +427,7 @@ mod tests {
         );
 
         // A foreign (non-RamShared) swap elsewhere does not block a new
-        // managed swapfile: apply never disables existing swap (DT-8).
+        // managed swapfile: apply never disables existing swap.
         let foreign_only = vec![ActiveSwap {
             path: "/swapfile".into(),
             used_kib: 128,
@@ -477,7 +477,7 @@ mod tests {
 
     /// TestName: `linux_swap_cleanup_refuses_last_persistent_fallback`
     ///
-    /// Cleanup is forward-only and proof-gated (DT-9). Removing the final
+    /// Cleanup is forward-only and proof-gated. Removing the final
     /// persistent fallback would leave the machine with no configured
     /// fallback tier, so it is refused even when every other proof is exact.
     #[test]

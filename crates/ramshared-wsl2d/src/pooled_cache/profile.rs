@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/pooled_cache/profile.rs
 //! Sealed next-boot cache profile parsing, validation, and atomic staging.
-//! SPEC: the protocol specification §DT-1, §DT-11.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

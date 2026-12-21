@@ -676,7 +676,7 @@ fn catalog_requires_negotiated_version_nonempty_key_and_fresh_nonces() {
     }
     let start = Instant::now();
     let wire = session(7, HostFixture::Primary)
-        .seal(SECRET, &ack(), Some(observation(4998)))
+        .seal(SECRET, &ack(), Some(observation(GPU_BUDGET_MAX_AGE_MS - 2)))
         .unwrap();
     assert!(
         session(7, HostFixture::Primary)

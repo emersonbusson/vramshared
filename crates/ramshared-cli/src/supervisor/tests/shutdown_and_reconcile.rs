@@ -58,7 +58,7 @@ fn sample_parsers_and_atomic_publication_are_bounded() {
         "live supervisor writer payload must satisfy cascade supervisor_status reader"
     );
     if std::path::Path::new("/proc/pressure/memory").exists() {
-        assert!(collect_sample(Instant::now(), Instant::now()).is_ok());
+        assert!(collect_sample(Instant::now()).is_ok());
     }
     assert!(run(&["--invalid".into()]).is_err());
     fs::remove_dir_all(root).unwrap();
@@ -78,13 +78,7 @@ fn close_admission_publishes_a_serialized_closed_gate_before_guarded_state() {
         cache_recovery_samples: 0,
     };
     let runtime = root.join("runtime");
-    let ledger = ledger_root.join("reservations.json");
-    let action_paths = ActionPaths {
-        runtime: &runtime,
-        ledger: &ledger,
-        daemon_instance_id: Some("fixture-daemon"),
-        issued_at_unix_ms: Some(1_000),
-    };
+    let action_paths = ActionPaths::new(&runtime, Some("fixture-daemon"));
     let runner = FakeUnitRunner {
         calls: RefCell::new(Vec::new()),
         fail: false,
@@ -136,8 +130,8 @@ fn close_admission_publishes_a_serialized_closed_gate_before_guarded_state() {
 }
 
 #[test]
-// TestName: critical_actions_remain_executable_when_admission_transition_busy
-fn critical_actions_remain_executable_when_admission_transition_busy() {
+// TestName: legacy_thaw_keeps_running_when_admission_transition_is_busy
+fn legacy_thaw_keeps_running_when_admission_transition_is_busy() {
     let root = fixture();
     let state_path = root.join("supervisor-state.json");
     let ledger_root = root.join("admission");
@@ -145,12 +139,12 @@ fn critical_actions_remain_executable_when_admission_transition_busy() {
     let authority = File::open(&ledger_root).unwrap();
     authority.try_lock().unwrap();
     let runtime = root.join("runtime");
+    let frozen = write_legacy_freeze(&runtime, "applied");
     let decision = SupervisorDecision {
         state: SupervisorState::Critical,
         actions: vec![
             SupervisorAction::CloseAdmission,
-            SupervisorAction::ReduceVramCache,
-            SupervisorAction::RequestReclaim,
+            SupervisorAction::ThawDiscardable,
         ],
         healthy_samples: 0,
         cache_recovery_samples: 0,
@@ -163,19 +157,12 @@ fn critical_actions_remain_executable_when_admission_transition_busy() {
 
     // The lock is held for the whole call, so the bounded intra-action
     // budget is exhausted and the busy is the definitive CloseAdmission
-    // outcome. The control plane must still live: a `DecisionApplyError`
-    // here is what `run()` turns into exit 1 and `Restart=on-failure`
-    // crash-loops under ordinary reservation churn.
+    // outcome. The supervisor must continue to serve and record the thaw.
     let results = apply_decision_with(
         &state_path,
         &ledger_root,
         &decision,
-        &ActionPaths {
-            runtime: &runtime,
-            ledger: &ledger_root.join("reservations.json"),
-            daemon_instance_id: Some("fixture-daemon"),
-            issued_at_unix_ms: Some(1_000),
-        },
+        &ActionPaths::new(&runtime, Some("fixture-daemon")),
         &runner,
         &identity,
         1_000,
@@ -185,13 +172,14 @@ fn critical_actions_remain_executable_when_admission_transition_busy() {
              instead of being recorded and retried on the next sample",
     );
 
-    assert_eq!(results.len(), 3);
-    assert!(runtime.join("cache-target.json").is_file());
-    assert!(runtime.join("reclaim-request.json").is_file());
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1].status, SupervisorActionStatus::Succeeded);
+    assert!(!frozen.exists());
+    assert_eq!(runner.calls.borrow().len(), 1);
     let state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     assert_eq!(state["control_state"], "CRITICAL");
-    assert_eq!(state["action_results"].as_array().unwrap().len(), 3);
+    assert_eq!(state["action_results"].as_array().unwrap().len(), 2);
     let close = state["action_results"]
         .as_array()
         .unwrap()
@@ -237,12 +225,7 @@ fn deterministic_admission_close_failure_still_terminates_the_supervisor() {
         &state_path,
         &ledger_root,
         &decision,
-        &ActionPaths {
-            runtime: &runtime,
-            ledger: &ledger_root.join("reservations.json"),
-            daemon_instance_id: Some("fixture-daemon"),
-            issued_at_unix_ms: Some(1_000),
-        },
+        &ActionPaths::new(&runtime, Some("fixture-daemon")),
         &runner,
         &identity,
         1_000,
@@ -276,7 +259,7 @@ fn transient_admission_lock_contention_does_not_terminate_the_supervisor() {
     };
     let identity = OwnerIdentity::current().unwrap();
 
-    // A DecisionApplyError here is what makes `run()` return Err and lets
+    // An error here is what makes `run()` return Err and lets
     // systemd restart the supervisor. A lock that another ledger actor is
     // about to release must not reach that outcome.
     let contended_state_path = state_path.clone();
@@ -288,12 +271,7 @@ fn transient_admission_lock_contention_does_not_terminate_the_supervisor() {
             calls: RefCell::new(Vec::new()),
             fail: false,
         };
-        let action_paths = ActionPaths {
-            runtime: &contended_runtime,
-            ledger: &contended_ledger_root.join("reservations.json"),
-            daemon_instance_id: Some("fixture-daemon"),
-            issued_at_unix_ms: Some(1_000),
-        };
+        let action_paths = ActionPaths::new(&contended_runtime, Some("fixture-daemon"));
         apply_decision_with(
             &contended_state_path,
             &contended_ledger_root,
@@ -355,7 +333,6 @@ fn resuming_after_a_fresh_non_healthy_state_stays_closed() {
         control_reserve_bytes: 4 * 1024 * 1024 * 1024,
         psi_full_avg10: 0.0,
         sample_delay_ms: 0,
-        elapsed_ms: 1,
     });
     assert_eq!(
         decision.state,
@@ -398,7 +375,6 @@ fn resuming_after_a_stale_or_absent_state_starts_healthy() {
         control_reserve_bytes: 4 * 1024 * 1024 * 1024,
         psi_full_avg10: 0.0,
         sample_delay_ms: 0,
-        elapsed_ms: 1,
     });
     assert_eq!(decision.state, SupervisorState::Healthy);
     assert!(decision.actions.is_empty());
@@ -483,58 +459,6 @@ fn bounded_systemctl_adapter_parallel_fixtures_stay_isolated() {
         let error = timeout.join().unwrap().unwrap_err();
         assert!(error.contains("timed out"), "{error}");
     });
-}
-
-#[test]
-fn successful_action_results_commit_only_their_owned_state() {
-    let mut supervisor = Supervisor::default();
-    let action_results = [
-        SupervisorActionResult {
-            action: SupervisorAction::FreezeDiscardable,
-            status: SupervisorActionStatus::Succeeded,
-            error: None,
-        },
-        SupervisorActionResult {
-            action: SupervisorAction::ThawDiscardable,
-            status: SupervisorActionStatus::Succeeded,
-            error: None,
-        },
-        SupervisorActionResult {
-            action: SupervisorAction::TerminateDiscardable,
-            status: SupervisorActionStatus::Succeeded,
-            error: None,
-        },
-        SupervisorActionResult {
-            action: SupervisorAction::KillDiscardable,
-            status: SupervisorActionStatus::Succeeded,
-            error: None,
-        },
-        SupervisorActionResult {
-            action: SupervisorAction::CloseAdmission,
-            status: SupervisorActionStatus::Succeeded,
-            error: None,
-        },
-        SupervisorActionResult {
-            action: SupervisorAction::ReduceVramCache,
-            status: SupervisorActionStatus::Succeeded,
-            error: None,
-        },
-        SupervisorActionResult {
-            action: SupervisorAction::RequestReclaim,
-            status: SupervisorActionStatus::Failed,
-            error: Some(SupervisorActionError::new("retry later".into())),
-        },
-    ];
-
-    supervisor.commit_action_results(&action_results, 1_234);
-
-    assert!(!supervisor.discardable_frozen);
-    assert!(!supervisor.discardable_freeze_pending);
-    assert_eq!(
-        supervisor.emergency_kill_eligible_ms,
-        Some(1_234 + EMERGENCY_TERM_GRACE_MS)
-    );
-    assert!(supervisor.emergency_kill_sent);
 }
 
 #[test]

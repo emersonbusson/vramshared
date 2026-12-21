@@ -21,12 +21,18 @@ unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
+pub mod d3d12;
 mod process_identity;
 mod query_scope;
+pub mod topology;
 pub use process_identity::LinuxProcessIdentity;
 #[cfg(test)]
 mod process_scope_tests;
 pub use query_scope::{BudgetProcess, BudgetQueryScope, BudgetRequest, MemorySegmentGroup};
+pub use topology::{
+    AdapterKind, AdapterTopology, enumerate_topologies, open_and_enumerate_topologies,
+    open_and_enumerate_topologies_at,
+};
 
 use ramshared_vram::host_identity::{
     INTERFACE_UTF16_CAPACITY, decode_interface_id_utf16, validate_interface_id,

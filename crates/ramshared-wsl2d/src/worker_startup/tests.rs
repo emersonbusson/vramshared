@@ -29,7 +29,7 @@ fn wait_for(mut predicate: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-fn wait_result(startup: &mut Startup) -> Result<StartedWorker, String> {
+fn wait_result(startup: &mut Startup) -> Result<StartedWorker, StartupFailure> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match startup.poll() {
@@ -61,13 +61,13 @@ fn startup_slot_refuses_overlap_and_releases_only_finished_tasks() {
     assert!(!startup.is_quiescent());
     release_tx.send(()).unwrap();
     assert_eq!(
-        wait_result(&mut startup).err().unwrap(),
+        wait_result(&mut startup).err().unwrap().to_string(),
         "fixture start refusal"
     );
     wait_for(|| startup.is_quiescent());
     let mut next = owner.begin(failed_task()).unwrap();
     assert_eq!(
-        wait_result(&mut next).err().unwrap(),
+        wait_result(&mut next).err().unwrap().to_string(),
         "fixture start refusal"
     );
     wait_for(|| next.is_quiescent());
@@ -103,6 +103,7 @@ fn startup_thread_panic_latches_unknown_outcome_without_replacement() {
         wait_result(&mut startup)
             .err()
             .unwrap()
+            .to_string()
             .contains("disconnected")
     );
     wait_for(
@@ -296,6 +297,7 @@ fn failed_handshake_retains_creator_and_stop_custody_until_exit() {
         wait_result(&mut startup)
             .err()
             .unwrap()
+            .to_string()
             .contains("handshake refused")
     );
     assert!(!startup.is_quiescent());
@@ -352,7 +354,7 @@ fn failed_production_child_reports_eof_and_retains_exact_process() {
             .unwrap();
         let error = wait_result(&mut startup).err().unwrap();
         assert!(
-            error.contains("worker handshake failed"),
+            error.to_string().contains("worker handshake failed"),
             "unexpected launcher refusal: {error}"
         );
         let mut child = child_rx
@@ -383,7 +385,10 @@ fn revoked_supervisor_refuses_start_and_discards_late_worker() {
             Arc::new(move || gate.load(Ordering::Acquire)),
         )
         .unwrap();
-    assert!(wait_result(&mut refused).is_err());
+    assert!(matches!(
+        wait_result(&mut refused),
+        Err(StartupFailure::Cancelled)
+    ));
     wait_for(|| refused.is_quiescent());
     assert_eq!(calls.load(Ordering::Acquire), 0);
 
@@ -409,7 +414,7 @@ fn revoked_supervisor_refuses_start_and_discards_late_worker() {
     allowed.store(false, Ordering::Release);
     release_tx.send(()).unwrap();
     assert!(
-        wait_result(&mut startup).is_err(),
+        matches!(wait_result(&mut startup), Err(StartupFailure::Cancelled)),
         "revoked supervisor cannot deliver a worker"
     );
     assert!(
@@ -436,7 +441,7 @@ fn authority_lost_after_worker_creation_refuses_queued_handoff() {
     let mut control = control_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     wait_for(|| calls.load(Ordering::Acquire) >= 2);
     assert!(
-        startup.poll().is_err(),
+        matches!(startup.poll(), Err(StartupFailure::Cancelled)),
         "revoked authority delivered the queued worker"
     );
     assert!(!startup.is_quiescent());

@@ -5,7 +5,7 @@
 # LinkedIn: https://www.linkedin.com/in/emersonbusson
 # Source: https://github.com/emersonbusson/vramshared
 # File: scripts/p0/measure-cascade-demote.sh
-# measure-cascade-demote.sh — proves the DEMOTE ACTION (SPEC §9 / §14.4).
+# measure-cascade-demote.sh — proves the DEMOTE ACTION.
 #
 # With active pages in the VRAM tier (/dev/nbd0), runs `swapoff /dev/nbd0` while the
 # daemon continues to serve read-back; checks the integrity of the hog after migration

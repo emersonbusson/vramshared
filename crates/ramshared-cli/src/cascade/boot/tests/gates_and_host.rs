@@ -116,7 +116,7 @@ fn boot_is_idempotent_when_cascade_already_healthy() {
     };
     let mut host = FakeHost::passing();
     host.healthy = Some(true);
-    // RF-5 / a second `boot` on a healthy cascade is a no-op
+    // contract requirement / a second `boot` on a healthy cascade is a no-op
     // and issues zero activation calls.
     let result = boot_with(
         &host,
@@ -259,7 +259,7 @@ fn boot_records_refusal_reason_and_leaves_state_off() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// ITEM-6: `boot`'s nested activation **borrows** the already held typed
+/// verification item: `boot`'s nested activation **borrows** the already held typed
 /// guard. It never acquires the non-reentrant lock again — a second `flock`
 /// from the same process would be refused as `active_session` against its
 /// own caller.
@@ -313,7 +313,7 @@ fn nested_boot_activation_borrows_the_held_guard() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// DT-1/DT-3: the writeback flag is appended exactly
+/// contract requirement/contract requirement: the writeback flag is appended exactly
 /// once, and the lab posture adds nothing.
 #[test]
 fn the_posture_flag_is_appended_once() {
@@ -329,7 +329,7 @@ fn the_posture_flag_is_appended_once() {
     assert!(posture::activation_args(Posture::Swap).is_empty());
 }
 
-/// DT-1/DT-3: the activation shape comes from the token's posture, once.
+/// contract requirement/contract requirement: the activation shape comes from the token's posture, once.
 /// `writeback` adds the single flag that makes the tier zram's backing
 /// device; `swap` adds nothing, and neither duplicates the flag.
 #[test]
@@ -391,7 +391,7 @@ fn the_token_posture_is_appended_to_the_activation_arguments() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// ITEM-6: `boot_with` validates the authority it was handed. A guard owned
+/// verification item: `boot_with` validates the authority it was handed. A guard owned
 /// by another operation is not boot authority, and bootstrap will not
 /// mutate under it.
 #[test]

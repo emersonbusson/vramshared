@@ -154,7 +154,7 @@ impl VsockConfig {
         }
         LeasePolicy::new(self.heartbeat_secs, self.lease_timeout_secs)?;
         if self.mode == VsockMode::Connect {
-            // SPEC RF-1/RF-2/DT-1: `vm_id` is optional. `None` or `"auto"`
+            // SPEC contract requirement/contract requirement/contract requirement: `vm_id` is optional. `None` or `"auto"`
             // means "resolve one current native Linux VM route"; anything else must
             // be a well-formed GUID (an explicit operator override).
             match self.vm_id.as_deref() {
@@ -386,7 +386,7 @@ impl From<HandshakeError> for LeaseServerError {
     }
 }
 
-/// Drive the DT-3 exchange on one accepted connection and mint a lease.
+/// Drive the contract requirement exchange on one accepted connection and mint a lease.
 ///
 /// Version negotiation is `max(min_guest, IPC_MIN_VERSION) ..=
 /// min(max_guest, IPC_MAX_VERSION)`; no overlap and any failed guest proof leave

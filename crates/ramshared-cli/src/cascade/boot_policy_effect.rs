@@ -6,17 +6,17 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/cascade/boot_policy_effect.rs
-//! The boot-policy effect owner (ITEM-6).
+//! The boot-policy effect owner.
 //!
 //! [`crate::customer::service`] owns the **decision** and never calls
-//! `systemctl`. DT-5 / DT-9 leave the canonical sealed unit and its lifecycle
+//! `systemctl`. contract requirement / contract requirement leave the canonical sealed unit and its lifecycle
 //! with [`crate::cascade::boot`] and the existing activation owner, so this
 //! module is the narrow enablement effect that consumes a decided
 //! [`BootPolicyPlan`] and changes only what a future boot may do.
 //!
 //! Enablement **is** the recorded policy. A future boot consults the unit's
 //! enablement state; [`crate::cascade::boot`] still re-checks current
-//! capabilities and safety on every startup (RF-6), so this never pins a
+//! capabilities and safety on every startup, so this never pins a
 //! readiness snapshot and never creates a second record that could drift from
 //! the unit. Activity is deliberately not policy: a running cascade under a
 //! disabled unit is an operator's live tier, not an opt-in.
@@ -239,7 +239,7 @@ pub(crate) enum BootPolicyObservation {
     Off,
     /// Every member enabled: a future boot may activate the cascade complete
     /// with its observer, and startup still re-checks current capabilities and
-    /// safety (RF-6).
+    /// safety.
     On,
     /// The members disagree. The cascade's enablement is what a future boot
     /// acts on, so its value is carried; the set is not a recorded policy.
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn the_effect_has_no_verb_that_can_tear_down_a_live_tier() {
-        // DT-5: "Disable changes future activation only and never tears down a
+        // contract requirement: "Disable changes future activation only and never tears down a
         // live tier." The proof is structural as well as behavioural: the host
         // trait this effect is written against has no stop verb at all, so a
         // running cascade cannot be reached from a policy change.

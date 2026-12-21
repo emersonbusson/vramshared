@@ -21,7 +21,7 @@ pub(super) static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 /// The exact attach label the product must produce. The shape is a literal
 /// on purpose: these `ScriptedRunner` fixtures pin the argv independently
 /// of the builder that emits it, so a change to `nbd_client_attach_args`
-/// flag order or to the DT-14 flags fails here rather than silently.
+/// flag order or to the contract requirement flags fails here rather than silently.
 /// The export name interpolates the one production constant, so the two
 /// sides of an attach cannot drift on the name itself.
 pub(super) fn expected_attach_label(socket: &str) -> String {
@@ -61,6 +61,8 @@ pub(super) fn up_args_fixture() -> UpArgs {
         accept_wsl2_nbd: false,
         zram_backing_dev: None,
         zram_writeback_tier: false,
+        stack_over_legacy_zram: false,
+        allow_page_cluster_zero: false,
         vram_mb: 64,
         zram_mb: 64,
         daemon: "ramsharedd".into(),
@@ -868,3 +870,411 @@ mod additional_io_contracts;
 mod legacy_migration_and_guards;
 #[path = "tests_suite/sealed_guardian_lifecycle.rs"]
 mod sealed_guardian_lifecycle;
+
+#[test]
+fn predecessor_stack_schema_v3_contract_teardown_isolation_and_double_ram_guard() {
+    use super::page_cluster::{PAGE_CLUSTER_RECEIPT_SCHEMA, SettingReceipt};
+    use super::predecessor_swap::{
+        LIFECYCLE_BINDING_SCHEMA_RESERVED_DRAFT, LIFECYCLE_BINDING_SCHEMA_V3, LifecycleBindingV3,
+        ManagedBounds, ObservedSwapIdentity, PinnedBaseline, PinnedFallbackSwap,
+        PinnedPredecessorSwap, parse_lifecycle_binding_v3_bytes, partition,
+        validate_lifecycle_binding_v3, verify_residual_baseline,
+    };
+
+    let boot = "11111111-2222-4333-8444-555555555555".to_string();
+    let mut managed_dev = bound_device_fixture("/dev/zram1", ManagedDeviceKind::Zram);
+    managed_dev.dev_t = "253:1".into();
+    managed_dev.sysfs_path = "/sys/block/zram1".into();
+    managed_dev.sysfs_dev_t = "253:1".into();
+    let legacy = PinnedPredecessorSwap {
+        path: "/dev/zram0".into(),
+        dev_t: "253:0".into(),
+        sysfs_target: "/sys/block/zram0".into(),
+        sysfs_dev_t: "253:0".into(),
+        boot_id: boot.clone(),
+        disk_generation: 7,
+        size_kib: 4_194_304,
+        priority: 100,
+    };
+    let fallback = PinnedFallbackSwap {
+        path: "/dev/sdc".into(),
+        dev_t: Some("8:32".into()),
+        fs_dev: None,
+        inode: None,
+        mount_id: None,
+        size_kib: 8_388_608,
+        priority: -2,
+    };
+    let v3 = LifecycleBindingV3 {
+        schema_version: LIFECYCLE_BINDING_SCHEMA_V3,
+        generation: 1,
+        boot_id: boot.clone(),
+        daemon_invocation_id: "0123456789abcdef0123456789abcdef".into(),
+        daemon_pid: 4242,
+        daemon_start_ticks: 100,
+        daemon_instance_id: "4242-100".into(),
+        export_socket: BoundSocketIdentity {
+            path: "/run/ramshared/wsl2d.sock".into(),
+            filesystem_dev: 1,
+            inode: 42,
+        },
+        origin: lifecycle_binding_fixture(vec![]).origin,
+        devices: vec![managed_dev.clone()],
+        legacy_predecessor_swaps: vec![legacy.clone()],
+        preserved_fallbacks: vec![fallback.clone()],
+        managed_bounds: ManagedBounds {
+            zram_disksize_bytes: 1_073_741_824,
+            zram_mem_limit_bytes: 536_870_912,
+            backing_size_bytes: 2_147_483_648,
+        },
+        page_cluster_receipt: Some(SettingReceipt {
+            schema_version: PAGE_CLUSTER_RECEIPT_SCHEMA,
+            boot_id: boot.clone(),
+            generation: 1,
+            prior_value: 3,
+            requested_value: 0,
+            owned_change: true,
+        }),
+    };
+
+    // 1. Real writer -> durable file -> reader -> strict schema v3 validation.
+    let dir = TestDir::new();
+    let path = dir.path.join("lifecycle-v3.json");
+    let encoded = serde_json::to_vec(&v3).expect("serialize v3");
+    fs::write(&path, &encoded).expect("write v3");
+    let raw = fs::read(&path).expect("read v3");
+    let parsed = parse_lifecycle_binding_v3_bytes(&raw).expect("parse strict v3");
+    assert_eq!(parsed, v3);
+
+    // 2. Reject v1 active upgrade, reserved v2, unknown v4, duplicate JSON keys, oversize, empty.
+    let v1_json = String::from_utf8(raw.clone()).expect("utf8").replacen(
+        "\"schema_version\":3",
+        "\"schema_version\":1",
+        1,
+    );
+    assert!(parse_lifecycle_binding_v3_bytes(v1_json.as_bytes()).is_err());
+    let v2_json = String::from_utf8(raw.clone()).expect("utf8").replacen(
+        "\"schema_version\":3",
+        &format!("\"schema_version\":{LIFECYCLE_BINDING_SCHEMA_RESERVED_DRAFT}"),
+        1,
+    );
+    assert!(parse_lifecycle_binding_v3_bytes(v2_json.as_bytes()).is_err());
+    let v4_json = String::from_utf8(raw.clone()).expect("utf8").replacen(
+        "\"schema_version\":3",
+        "\"schema_version\":4",
+        1,
+    );
+    assert!(parse_lifecycle_binding_v3_bytes(v4_json.as_bytes()).is_err());
+    let dup_json = String::from_utf8(raw.clone()).expect("utf8").replacen(
+        "\"schema_version\":3",
+        "\"schema_version\":3,\"schema_version\":3",
+        1,
+    );
+    assert!(parse_lifecycle_binding_v3_bytes(dup_json.as_bytes()).is_err());
+    assert!(parse_lifecycle_binding_v3_bytes(b"").is_err());
+    assert!(
+        parse_lifecycle_binding_v3_bytes(&vec![b' '; (LIFECYCLE_BINDING_MAX_BYTES + 1) as usize])
+            .is_err()
+    );
+    assert!(parse_lifecycle_binding_v3_bytes(&[0xFF, 0xFE]).is_err());
+
+    // Reject cross-boot receipt, zero generation, tied priority, alias, > 64 entries.
+    let mut bad = v3.clone();
+    bad.schema_version = LIFECYCLE_BINDING_SCHEMA_RESERVED_DRAFT;
+    assert!(validate_lifecycle_binding_v3(&bad).is_err());
+    let mut bad_receipt = v3.clone();
+    bad_receipt
+        .page_cluster_receipt
+        .as_mut()
+        .expect("rcpt")
+        .boot_id = "99999999-2222-4333-8444-555555555555".into();
+    assert!(validate_lifecycle_binding_v3(&bad_receipt).is_err());
+    let mut bad_gen = v3.clone();
+    bad_gen.generation = 0;
+    assert!(validate_lifecycle_binding_v3(&bad_gen).is_err());
+    let mut tied_prio = v3.clone();
+    tied_prio.legacy_predecessor_swaps[0].priority = 200;
+    assert!(validate_lifecycle_binding_v3(&tied_prio).is_err());
+    let mut alias = v3.clone();
+    alias.legacy_predecessor_swaps[0].dev_t = managed_dev.dev_t.clone();
+    alias.legacy_predecessor_swaps[0].sysfs_dev_t = managed_dev.dev_t.clone();
+    assert!(validate_lifecycle_binding_v3(&alias).is_err());
+    let mut oversize = v3.clone();
+    for idx in 0..64 {
+        oversize.preserved_fallbacks.push(PinnedFallbackSwap {
+            path: format!("/swapfile{idx}"),
+            dev_t: None,
+            fs_dev: Some(1),
+            inode: Some(100 + idx as u64),
+            mount_id: Some(7),
+            size_kib: 1024,
+            priority: -10 - idx,
+        });
+    }
+    assert!(validate_lifecycle_binding_v3(&oversize).is_err());
+
+    // 3. Exact disjoint partition M / L / F and residual post-teardown verification.
+    let proof = PinnedBaseline {
+        boot_id: boot.clone(),
+        managed: vec![managed_dev.clone()],
+        legacy_predecessor_swaps: vec![legacy.clone()],
+        preserved_fallbacks: vec![fallback.clone()],
+    };
+    let obs_m = ObservedSwapIdentity {
+        path: "/dev/zram1".into(),
+        is_zram: true,
+        is_deleted: false,
+        dev_t: Some("253:1".into()),
+        sysfs_target: Some("/sys/block/zram1".into()),
+        sysfs_dev_t: Some("253:1".into()),
+        boot_id: boot.clone(),
+        disk_generation: Some(1),
+        backing_dev: Some("/dev/nbd0".into()),
+        fs_dev: None,
+        inode: None,
+        mount_id: None,
+        size_kib: 1_048_576,
+        used_kib: 4_096,
+        priority: 200,
+    };
+    let obs_l = ObservedSwapIdentity {
+        path: "/dev/zram0".into(),
+        is_zram: true,
+        is_deleted: false,
+        dev_t: Some("253:0".into()),
+        sysfs_target: Some("/sys/block/zram0".into()),
+        sysfs_dev_t: Some("253:0".into()),
+        boot_id: boot.clone(),
+        disk_generation: Some(7),
+        backing_dev: None,
+        fs_dev: None,
+        inode: None,
+        mount_id: None,
+        size_kib: 4_194_304,
+        used_kib: 128_000,
+        priority: 100,
+    };
+    let obs_f = ObservedSwapIdentity {
+        path: "/dev/sdc".into(),
+        is_zram: false,
+        is_deleted: false,
+        dev_t: Some("8:32".into()),
+        sysfs_target: None,
+        sysfs_dev_t: None,
+        boot_id: boot.clone(),
+        disk_generation: None,
+        backing_dev: None,
+        fs_dev: None,
+        inode: None,
+        mount_id: None,
+        size_kib: 8_388_608,
+        used_kib: 64_000,
+        priority: -2,
+    };
+    let roles = partition(&[obs_m.clone(), obs_l.clone(), obs_f.clone()], &proof, true)
+        .expect("exact M/L/F partition");
+    assert_eq!(roles.managed.len(), 1);
+    assert_eq!(roles.legacy_predecessors.len(), 1);
+    assert_eq!(roles.preserved_fallbacks.len(), 1);
+
+    // Residual baseline refuses lingering M, accepts exact L U F.
+    assert!(
+        verify_residual_baseline(&[obs_m.clone(), obs_l.clone(), obs_f.clone()], &proof).is_err()
+    );
+    let residual = verify_residual_baseline(&[obs_l.clone(), obs_f.clone()], &proof)
+        .expect("clean residual L U F");
+    assert!(residual.managed.is_empty());
+    assert_eq!(residual.legacy_predecessors[0].used_kib, 128_000);
+
+    // Reject drifted generation, deleted ghost, foreign boot, backing on L, orphan, disappeared F.
+    let mut gen_drift = obs_l.clone();
+    gen_drift.disk_generation = Some(8);
+    assert!(partition(&[obs_m.clone(), gen_drift, obs_f.clone()], &proof, true).is_err());
+    let mut ghost = obs_l.clone();
+    ghost.is_deleted = true;
+    assert!(partition(&[obs_m.clone(), ghost, obs_f.clone()], &proof, true).is_err());
+    let mut backed_l = obs_l.clone();
+    backed_l.backing_dev = Some("/dev/nbd0".into());
+    assert!(partition(&[obs_m.clone(), backed_l, obs_f.clone()], &proof, true).is_err());
+    assert!(partition(&[obs_m.clone(), obs_l.clone()], &proof, true).is_err());
+    let mut orphan = obs_f.clone();
+    orphan.path = "/dev/sdd".into();
+    orphan.dev_t = Some("8:48".into());
+    assert!(
+        partition(
+            &[obs_m.clone(), obs_l.clone(), obs_f.clone(), orphan],
+            &proof,
+            true
+        )
+        .is_err()
+    );
+
+    // Additional adverse baseline, JSON escape, live aliasing, and managed drift branches.
+    assert!(
+        parse_lifecycle_binding_v3_bytes(br#"{"note":"escaped \"quote\"","schema_version":3}"#)
+            .is_err()
+    );
+    assert!(parse_lifecycle_binding_v3_bytes(b"not-json").is_err());
+    let mut bad_managed_proof = proof.clone();
+    bad_managed_proof.managed[0].dev_t = "not-a-dev".into();
+    assert!(
+        partition(
+            &[obs_m.clone(), obs_l.clone(), obs_f.clone()],
+            &bad_managed_proof,
+            false
+        )
+        .is_err()
+    );
+    let mut zero_fb = proof.clone();
+    zero_fb.preserved_fallbacks[0].size_kib = 0;
+    assert!(
+        partition(
+            &[obs_m.clone(), obs_l.clone(), obs_f.clone()],
+            &zero_fb,
+            false
+        )
+        .is_err()
+    );
+    let mut bad_fb_dt = proof.clone();
+    bad_fb_dt.preserved_fallbacks[0].dev_t = Some("bad".into());
+    assert!(
+        partition(
+            &[obs_m.clone(), obs_l.clone(), obs_f.clone()],
+            &bad_fb_dt,
+            false
+        )
+        .is_err()
+    );
+    let mut bad_fb_file = proof.clone();
+    bad_fb_file.preserved_fallbacks[0].dev_t = None;
+    bad_fb_file.preserved_fallbacks[0].fs_dev = Some(1);
+    bad_fb_file.preserved_fallbacks[0].inode = Some(2);
+    bad_fb_file.preserved_fallbacks[0].mount_id = None;
+    assert!(
+        partition(
+            &[obs_m.clone(), obs_l.clone(), obs_f.clone()],
+            &bad_fb_file,
+            false
+        )
+        .is_err()
+    );
+    let mut empty_fb_id = proof.clone();
+    empty_fb_id.preserved_fallbacks[0].dev_t = None;
+    assert!(
+        partition(
+            &[obs_m.clone(), obs_l.clone(), obs_f.clone()],
+            &empty_fb_id,
+            false
+        )
+        .is_err()
+    );
+    let mut no_legacy_proof = proof.clone();
+    no_legacy_proof.legacy_predecessor_swaps.clear();
+    assert!(partition(&[obs_m.clone(), obs_f.clone()], &no_legacy_proof, true).is_err());
+    let many: Vec<ObservedSwapIdentity> = (0..65).map(|_| obs_f.clone()).collect();
+    assert!(partition(&many, &proof, false).is_err());
+    let mut dup_dev = obs_l.clone();
+    dup_dev.path = "/dev/zram9".into();
+    assert!(
+        partition(
+            &[obs_m.clone(), obs_l.clone(), dup_dev, obs_f.clone()],
+            &proof,
+            false
+        )
+        .is_err()
+    );
+    let mut file_a = obs_f.clone();
+    file_a.path = "/swapA".into();
+    file_a.dev_t = None;
+    file_a.fs_dev = Some(7);
+    file_a.inode = Some(99);
+    file_a.mount_id = Some(3);
+    let mut file_b = file_a.clone();
+    file_b.path = "/swapB".into();
+    assert!(partition(&[file_a, file_b], &proof, false).is_err());
+    let mut drifted_m = obs_m.clone();
+    drifted_m.dev_t = Some("253:99".into());
+    assert!(partition(&[drifted_m, obs_l.clone(), obs_f.clone()], &proof, true).is_err());
+
+    // 4. Up flag combination checks.
+    assert!(
+        parse_up_args_verdict_for_test(&["--vram", "4096", "--stack-over-legacy-zram"]).is_err()
+    );
+    assert!(
+        parse_up_args_verdict_for_test(&[
+            "--vram",
+            "4096",
+            "--zram",
+            "0",
+            "--zram-writeback-tier",
+            "--stack-over-legacy-zram"
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_up_args_verdict_for_test(&[
+            "--vram",
+            "4096",
+            "--zram",
+            "0",
+            "--allow-page-cluster-zero"
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_up_args_verdict_for_test(&[
+            "--vram",
+            "4096",
+            "--zram",
+            "1024",
+            "--zram-writeback-tier",
+            "--stack-over-legacy-zram",
+            "--allow-page-cluster-zero"
+        ])
+        .is_ok()
+    );
+
+    let ordinary = ["--vram", "4096", "--zram", "1024", "--zram-writeback-tier"].map(String::from);
+    assert!(super::admit_up_request(&ordinary).is_ok());
+    for flag in ["--stack-over-legacy-zram", "--allow-page-cluster-zero"] {
+        let mut args = ordinary.to_vec();
+        args.push(flag.to_owned());
+        assert!(matches!(
+            super::admit_up_request(&args),
+            Err(CascadeError::Precondition(message)) if message.contains("not available")
+        ));
+    }
+
+    // 5. Deterministic 4,096-case property suite (seed 0x5A17D312, §13).
+    let mut state: u64 = 0x5A17_D312;
+    for case in 0..4096u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut mutated = raw.clone();
+        if case.is_multiple_of(4) && !mutated.is_empty() {
+            let cut = (state as usize) % mutated.len();
+            mutated.truncate(cut);
+            assert!(parse_lifecycle_binding_v3_bytes(&mutated).is_err());
+        } else if case % 4 == 1 {
+            let mut l_mut = obs_l.clone();
+            l_mut.disk_generation = Some(7 + 1 + (state % 100));
+            assert!(partition(&[obs_m.clone(), l_mut, obs_f.clone()], &proof, true).is_err());
+        } else if case % 4 == 2 {
+            let mut f_mut = obs_f.clone();
+            f_mut.priority = -1 - ((state % 20) as i32);
+            if f_mut.priority != obs_f.priority {
+                assert!(partition(&[obs_m.clone(), obs_l.clone(), f_mut], &proof, true).is_err());
+            }
+        } else {
+            // Permutation invariance of live swap ordering.
+            let mut perm = vec![obs_m.clone(), obs_l.clone(), obs_f.clone()];
+            let rot = (state as usize) % perm.len();
+            perm.rotate_left(rot);
+            let res = partition(&perm, &proof, true).expect("order-invariant partition");
+            assert_eq!(res.managed[0].path, "/dev/zram1");
+            assert_eq!(res.legacy_predecessors[0].path, "/dev/zram0");
+            assert_eq!(res.preserved_fallbacks[0].path, "/dev/sdc");
+        }
+    }
+}

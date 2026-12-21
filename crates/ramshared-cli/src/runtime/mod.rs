@@ -5,9 +5,10 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/runtime/mod.rs
-// Native Linux runtime modules (SPEC zero-script-native-runtime).
+// Native Linux runtime modules.
 // The mutating lifecycle reaches these through `native_ops`; no staging
 // allowance is needed because every entrypoint has a production caller.
+pub(crate) mod host_memory;
 pub(crate) mod lifecycle_plan;
 pub(crate) mod linux_swap_sys;
 pub(crate) mod native_ops;

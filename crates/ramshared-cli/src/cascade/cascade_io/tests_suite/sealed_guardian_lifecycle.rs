@@ -59,7 +59,7 @@ fn ensure_origin_attached_refuses_when_no_elevation_boundary_is_available() {
     assert!(error.to_string().contains("elevation boundary"));
 }
 
-/// DT-19. One bounded elevated host call, and the argv is exactly the
+/// contract requirement. One bounded elevated host call, and the argv is exactly the
 /// product-owned payload's `ensure` action. The guest never reaches for
 /// `schtasks`, never opens a shell and never types a task name.
 #[test]
@@ -93,7 +93,7 @@ fn ensure_guardian_starts_the_named_task_through_the_product_payload() {
     );
     // `-File` binds argv as script parameters. A `-Command` anywhere here
     // would re-lex the distro, SID and task name as PowerShell source and
-    // regress the DT-1 rule.
+    // regress the contract requirement rule.
     assert!(calls[0].contains(" -File "));
     assert!(!calls[0].contains("-Command"));
     assert!(!calls[0].contains("cmd.exe"));
@@ -102,7 +102,7 @@ fn ensure_guardian_starts_the_named_task_through_the_product_payload() {
     assert!(!calls[0].contains("wsl.exe"));
 }
 
-/// DT-19. A guest that cannot read its sealed identity must not ask the
+/// contract requirement. A guest that cannot read its sealed identity must not ask the
 /// host to start anything at all.
 #[test]
 fn ensure_guardian_refuses_an_unreadable_sealed_configuration_before_any_host_call() {
@@ -140,7 +140,7 @@ fn ensure_guardian_refuses_an_unreadable_sealed_configuration_before_any_host_ca
     );
 }
 
-/// DT-19. The start takes the task name the sealed document authorized —
+/// contract requirement. The start takes the task name the sealed document authorized —
 /// a value, never a literal typed at the start site. The fixture name is
 /// deliberately not the product constant: if the argv carried a hardcoded
 /// name, this assertion would fail.
@@ -202,7 +202,7 @@ fn ensure_guardian_refuses_when_no_elevation_boundary_is_available() {
     assert!(error.to_string().contains("elevation boundary"));
 }
 
-/// DT-17/DT-19. The guest starts the producer; it never mints the proof
+/// contract requirement/contract requirement. The guest starts the producer; it never mints the proof
 /// that verifies it. The only effect is one bounded host call, and the
 /// guardian source carries no publisher or state write on this path.
 #[test]
@@ -262,7 +262,7 @@ fn ensure_guardian_never_writes_a_health_proof() {
     }
 }
 
-/// DT-19. The verb is a safe retry: re-issuing it is the same single
+/// contract requirement. The verb is a safe retry: re-issuing it is the same single
 /// bounded request, with no accumulating guest state. The host half of the
 /// idempotency is the payload's own decision (`Get-GuardianEnsureDecision`
 /// returns `NOOP` while the task runs) plus `MultipleInstances IgnoreNew`.
@@ -291,7 +291,7 @@ fn ensure_guardian_is_idempotent_when_the_task_is_already_running() {
     assert_eq!(calls[0], calls[1], "a retry is the identical request");
 }
 
-/// DT-19. The guest only ever asks the payload to `ensure`. It never
+/// contract requirement. The guest only ever asks the payload to `ensure`. It never
 /// passes a verb that would create, register, enable or install a task, so
 /// an attended stop stays authoritative and install keeps registration
 /// ownership. The refusal itself is the payload's

@@ -21,7 +21,7 @@ use super::starter::NbdRuntimeStarter;
 
 pub(crate) const RECOVERY_ACTIVATION_OBSERVATION_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const RECOVERY_ACTIVATION_POLL_TICK: Duration = Duration::from_millis(100);
-const GPU_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const GPU_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Terminal observation for a recovery `swapon` child. `Pending` intentionally
 /// remains non-terminal after the observation deadline: the child may still be
@@ -138,6 +138,7 @@ pub(super) struct NbdServeState {
     pub(super) next_shutdown_attempt: Instant,
     pub(super) live: LiveCount,
     pub(super) last_gpu_heartbeat: Instant,
+    pub(super) lock_health: crate::memory_lock::ResidencyLockHealth,
     pub(super) demotes_total: u64,
     pub(super) last_demote_reason: Option<String>,
 }
@@ -159,6 +160,7 @@ impl NbdServeState {
             next_shutdown_attempt: Instant::now(),
             live: LiveCount::new(),
             last_gpu_heartbeat: Instant::now(),
+            lock_health: crate::memory_lock::ResidencyLockHealth::initial(true),
             demotes_total: 0,
             last_demote_reason: None,
         }
@@ -298,7 +300,7 @@ impl NbdServeState {
                 self.demote_rearm.record(outcome, Instant::now());
             }
             Err(TryRecvError::Empty) => {
-                // SPEC §9.2: a drain that outlives the detection window is reported
+                // Contract: 9.2: a drain that outlives the detection window is reported
                 // stuck — publish the pending DEMOTE and its age without aborting
                 // the D-state child or disconnecting the device.
                 if after_message
@@ -315,7 +317,7 @@ impl NbdServeState {
                         .unwrap_or(0);
                     eprintln!(
                         "[ramsharedd] DEMOTE: swapoff {nbd_dev} did not finish in {age_secs}s \
-                         ({:?}); drain still in progress (SPEC §9.2: detection, not abort)",
+                         ({:?}); drain still in progress",
                         self.last_demote_reason
                     );
                     self.publish_demote(true, Some(age_secs), starter);
@@ -407,15 +409,37 @@ impl NbdServeState {
         true
     }
 
-    pub(super) fn heartbeat_due(&mut self) -> bool {
-        if !self.demoted
+    /// Returns `true` when the mandatory heartbeat/relock cadence has expired at `now`.
+    pub(super) fn heartbeat_is_overdue(&self, now: Instant) -> bool {
+        !self.demoted
             && self.demote_rx.is_none()
-            && self.last_gpu_heartbeat.elapsed() >= GPU_HEARTBEAT_INTERVAL
-        {
-            self.last_gpu_heartbeat = Instant::now();
+            && now.saturating_duration_since(self.last_gpu_heartbeat) >= GPU_HEARTBEAT_INTERVAL
+    }
+
+    /// Pending recovery activation may fast-continue only while neither a
+    /// telemetry publication nor the mandatory heartbeat deadline is due (`A09`).
+    pub(super) fn should_fast_continue_pending_activation(
+        &self,
+        msg_is_none: bool,
+        publication_due: bool,
+        now: Instant,
+    ) -> bool {
+        msg_is_none
+            && self.recovery_activation.is_pending()
+            && !publication_due
+            && !self.heartbeat_is_overdue(now)
+    }
+
+    pub(super) fn heartbeat_due_at(&mut self, now: Instant) -> bool {
+        if self.heartbeat_is_overdue(now) {
+            self.last_gpu_heartbeat = now;
             true
         } else {
             false
         }
+    }
+
+    pub(super) fn heartbeat_due(&mut self) -> bool {
+        self.heartbeat_due_at(Instant::now())
     }
 }

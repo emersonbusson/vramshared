@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-block/src/isolated_origin/pooled_read.rs
 //! Locally fenced optional pooled read cache over an authoritative SSD origin.
-//! SPEC: the protocol specification §DT-5, §DT-6, §DT-9.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::range_lock::{RangeLocks, STRIPES};
 
 pub const POOLED_PAGE_BYTES: usize = 4096;
-pub const DEFAULT_POOLED_LOOKUP_BUDGET: Duration = Duration::from_millis(8);
+pub const DEFAULT_POOLED_LOOKUP_BUDGET: Duration = Duration::from_millis(2);
 pub const POOLED_STAGING_SLOTS: usize = 2;
 
 /// Deterministic Castagnoli CRC32C matching `ramshared_ipc::cache_wire::crc32c`.
@@ -84,6 +83,7 @@ pub struct PooledReadTelemetry {
     pub offers_submitted: u64,
     pub offers_dropped: u64,
     pub origin_fallbacks: u64,
+    pub origin_fallback_bytes: u64,
     pub quarantined_slots: u64,
 }
 
@@ -255,43 +255,75 @@ impl PooledReadState {
     /// Atomically bind a fresh authenticated transport on a new local incarnation
     /// without disturbing stripe content generations or blocking SSD origin I/O.
     pub fn rebind_client(&self, new_epoch: u64, client: impl PooledCacheClient + 'static) -> bool {
+        self.replace_binding(None, new_epoch, client)
+    }
+
+    /// Pin a disconnected incarnation before starting out-of-band negotiation.
+    pub fn retired_incarnation(&self) -> Option<u64> {
+        let guard = self.client.read().ok()?;
+        guard
+            .is_none()
+            .then(|| self.incarnation.load(Ordering::Acquire))
+    }
+
+    /// Refuse late negotiation even if an intervening binding retired again.
+    pub fn reconnect_if_unchanged(
+        &self,
+        expected: u64,
+        new_epoch: u64,
+        client: impl PooledCacheClient + 'static,
+    ) -> bool {
+        self.replace_binding(Some(expected), new_epoch, client)
+    }
+
+    fn replace_binding(
+        &self,
+        expected: Option<u64>,
+        new_epoch: u64,
+        client: impl PooledCacheClient + 'static,
+    ) -> bool {
         if new_epoch == 0 {
             return false;
         }
-        let (prev_epoch, prev_client) = {
+        let (previous, incarnation) = {
             let Ok(mut guard) = self.client.write() else {
                 return false;
             };
-            let prev_epoch = self.epoch.swap(0, Ordering::AcqRel);
-            let next_incarnation = self
-                .incarnation
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            let prev_client = guard.replace(BoundPooledClient {
-                incarnation: next_incarnation,
+            if let Some(expected) = expected
+                && (guard.is_some() || self.incarnation.load(Ordering::Acquire) != expected)
+            {
+                return false;
+            }
+            let Ok(mut pool) = self.pool.lock() else {
+                return false;
+            };
+            let Some(incarnation) = self.incarnation.load(Ordering::Acquire).checked_add(1) else {
+                return false;
+            };
+            self.epoch.store(0, Ordering::Release);
+            self.incarnation.store(incarnation, Ordering::Release);
+            let previous = guard.replace(BoundPooledClient {
+                incarnation,
                 epoch: new_epoch,
                 client: Arc::new(client),
             });
-            (prev_epoch, prev_client)
-        };
-        if prev_epoch != 0
-            && let Some(bound) = prev_client
-        {
-            bound.client.close_poisoned(prev_epoch);
-        }
-        // Release idle lookup slots quarantined under the retired transport
-        // without touching any slot still held by an in-flight call.
-        let _ = self.with_pool(|pool| {
+            // A late lookup still owns its buffer until it settles.
             for slot in &mut pool.lookup {
-                if !slot.in_use && slot.quarantined {
+                if !slot.in_use {
                     slot.quarantined = false;
                 }
             }
             pool.telemetry.quarantined_slots =
                 pool.lookup.iter().filter(|slot| slot.quarantined).count() as u64;
-        });
-        self.epoch.store(new_epoch, Ordering::Release);
-        true
+            self.epoch.store(new_epoch, Ordering::Release);
+            (previous, incarnation)
+        };
+        // Transport shutdown may re-enter retirement. Never hold either lock
+        // across the callback or publish a stale epoch after it returns.
+        if let Some(bound) = previous {
+            bound.client.close_poisoned(bound.epoch);
+        }
+        self.client_for(incarnation, new_epoch).is_some()
     }
 
     /// Advance all touched stripe generations under the write range guard before origin I/O.
@@ -444,7 +476,7 @@ impl PooledReadState {
             let slot = &mut pool.lookup[attempt.slot_idx];
             slot.buf = Some(attempt.buf);
             slot.in_use = false;
-            if timed_out && same_incarnation {
+            if timed_out && self.incarnation.load(Ordering::Acquire) == attempt.incarnation {
                 slot.quarantined = true;
                 pool.telemetry.quarantined_slots =
                     pool.telemetry.quarantined_slots.saturating_add(1);
@@ -459,9 +491,13 @@ impl PooledReadState {
         accepted
     }
 
-    pub(super) fn record_origin_fallback(&self) {
+    pub(super) fn record_origin_fallback(&self, read_bytes: u64) {
         let _ = self.with_pool(|pool| {
             pool.telemetry.origin_fallbacks = pool.telemetry.origin_fallbacks.saturating_add(1);
+            pool.telemetry.origin_fallback_bytes = pool
+                .telemetry
+                .origin_fallback_bytes
+                .saturating_add(read_bytes);
         });
     }
 

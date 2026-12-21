@@ -106,7 +106,7 @@ fn vm_report_refuses_ambiguous_missing_malformed_and_excess_data() {
 fn vm_native_projection_bounds_and_required_fields_are_enforced() {
     let valid: serde_json::Value =
         serde_json::from_str(&row(ID, "VirtualMachine", "Linux", "Running")).unwrap();
-    for field in ["SystemType", "RuntimeId", "Id"] {
+    for field in ["SystemType", "State", "RuntimeId", "Id"] {
         let mut missing = valid.clone();
         missing.as_object_mut().unwrap().remove(field);
         assert!(
@@ -418,4 +418,39 @@ fn select_connect_candidates_orders_linux_before_omitted_and_refuses_empty() {
     let mut empty = multi;
     empty.systems.clear();
     assert!(select_connect_candidates(&empty).is_err());
+}
+
+#[test]
+fn vmms_partition_without_hcs_state_does_not_poison_running_wsl_discovery() {
+    let wsl_running = serde_json::json!({
+        "Id": "28C6C4E2-1ACD-4E95-B953-E79EB83675A7",
+        "SystemType": "VirtualMachine",
+        "Owner": "WSL",
+        "RuntimeId": "28c6c4e2-1acd-4e95-b953-e79eb83675a7",
+        "State": "Running"
+    });
+    let vmms_hyperv = serde_json::json!({
+        "Id": "623334C0-912D-4BAC-86E9-815B43F321C1",
+        "SystemType": "VirtualMachine",
+        "Name": "secondary-linux-guest",
+        "Owner": "VMMS",
+        "RuntimeId": "623334c0-912d-4bac-86e9-815b43f321c1"
+    });
+    let systems =
+        project_systems(&serde_json::to_vec(&vec![wsl_running, vmms_hyperv]).unwrap()).unwrap();
+    assert_eq!(systems.len(), 1);
+    assert_eq!(
+        systems[0].runtime_id,
+        parse_guid("28c6c4e2-1acd-4e95-b953-e79eb83675a7").unwrap()
+    );
+    assert_eq!(systems[0].os_classification, VmOsClassification::Omitted);
+
+    // Non-VMMS omitted State must still fail closed.
+    let bad_missing = serde_json::json!({
+        "Id": "bad-vm",
+        "SystemType": "VirtualMachine",
+        "Owner": "WSL",
+        "RuntimeId": "11111111-2222-3333-4444-555555555555"
+    });
+    assert!(project_systems(&serde_json::to_vec(&vec![bad_missing]).unwrap()).is_err());
 }

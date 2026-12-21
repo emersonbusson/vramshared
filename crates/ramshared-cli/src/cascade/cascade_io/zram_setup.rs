@@ -345,7 +345,7 @@ pub(super) fn zram_allocator_unavailable(primary: &str) -> CascadeError {
 /// to make impossible. Failing here refuses the tier rather than creating
 /// one that can lose a page.
 ///
-/// SPEC `tier-ownership-orphan-page-elimination` DT-2, ITEM-1.
+/// SPEC `tier-ownership-orphan-page-elimination` contract requirement, verification item.
 pub(super) fn bind_zram_backing_device(
     runner: &impl CommandRunner,
     zdev: &str,
@@ -552,7 +552,7 @@ pub(super) fn setup_zram_with_custody<R: CommandRunner>(
             // makes the kernel refuse the backing write with `Can't setup
             // backing device for initialized device`. `zramctl --find --size`
             // was exactly that reversed order; the size and the compressor
-            // are applied below, in the kernel's order (DT-2).
+            // are applied below, in the kernel's order.
             match runner.native_zram_allocate() {
                 Ok(output) => {
                     let Some(zdev) = parse_zram_device(&output) else {
@@ -569,7 +569,7 @@ pub(super) fn setup_zram_with_custody<R: CommandRunner>(
                             "zramctl returned an unexpected device ({output:?}) and no new zram device was allocated"
                         )));
                     };
-                    // DT-2: the backing device is bound before the size is
+                    // contract requirement: the backing device is bound before the size is
                     // set, and a failure here refuses the whole tier rather
                     // than leaving one that can lose its pages.
                     if let Some(backing) = backing_dev

@@ -9,6 +9,10 @@
 
 //! Signed input and quiescence checks around a privileged drain.
 
+use super::super::install_fs::read_bounded_regular_at;
+use super::super::transition_custody::open_directory_no_follow;
+use super::MAX_PAYLOAD_MANIFEST_BYTES;
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +31,37 @@ use super::{
 };
 use crate::cascade::CascadeError;
 use crate::installed_image::observe_installed_input_bundle_digest;
+
+pub(super) fn read_prior_sink(prior_root: &Path) -> Result<Option<SinkWitness>, CustomerError> {
+    let Some(dir) = open_directory_no_follow(prior_root, false)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = read_bounded_regular_at(
+        &dir,
+        OsStr::new("INSTALL_PROVENANCE.json"),
+        MAX_PAYLOAD_MANIFEST_BYTES,
+    ) else {
+        return Ok(None);
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(None);
+    };
+    let Some(sink_path) = val
+        .get("lower_sink")
+        .and_then(|s| s.get("canonical_path"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    SinkWitness::observe(sink_path)
+        .ok_or_else(|| {
+            install_err(
+                CustomerReason::IdentityChanged,
+                "NBD_INSTALL_REASON=PRIOR_SINK_UNAVAILABLE",
+            )
+        })
+        .map(Some)
+}
 
 pub(in crate::customer) fn verify_install(
     req: &InstallRequest,
@@ -160,6 +195,77 @@ fn verify_observed_quiescence(
         }
     }
     Ok(())
+}
+
+/// Typed quiescence witness distinguishing foreign predecessor baselines from active managed state (`contract requirement`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn verify_quiesced_install_with_predecessor(
+    env: &InstallEnvironment,
+    prior: &PriorInstallState,
+    unit_host: &dyn UnitHost,
+    allow_legacy_zram_predecessor: bool,
+    live_swaps: Option<&[crate::cascade::cascade_io::predecessor_swap::ObservedSwapIdentity]>,
+    baseline: Option<&crate::cascade::cascade_io::predecessor_swap::PinnedBaseline>,
+    observe_drain: impl FnOnce() -> Result<Option<(bool, String)>, crate::cascade::CascadeError>,
+) -> Result<(), CustomerError> {
+    let mut observe = Some(observe_drain);
+    verify_quiesced_install_with_predecessor_dyn(
+        env,
+        prior,
+        unit_host,
+        allow_legacy_zram_predecessor,
+        live_swaps,
+        baseline,
+        &mut || observe.take().map_or(Ok(None), |f| f()),
+    )
+}
+
+fn verify_quiesced_install_with_predecessor_dyn(
+    env: &InstallEnvironment,
+    prior: &PriorInstallState,
+    unit_host: &dyn UnitHost,
+    allow_legacy_zram_predecessor: bool,
+    live_swaps: Option<&[crate::cascade::cascade_io::predecessor_swap::ObservedSwapIdentity]>,
+    baseline: Option<&crate::cascade::cascade_io::predecessor_swap::PinnedBaseline>,
+    observe_drain: &mut dyn FnMut() -> Result<Option<(bool, String)>, crate::cascade::CascadeError>,
+) -> Result<(), CustomerError> {
+    if allow_legacy_zram_predecessor {
+        if prior.prior_identity.is_some() {
+            return Err(fs_error(
+                CustomerReason::ActiveSession,
+                "NBD_INSTALL_REASON=LEGACY_PREDECESSOR_REQUIRES_FRESH_INSTALL",
+                CustomerState::Active,
+            ));
+        }
+        let (Some(live), Some(proof)) = (live_swaps, baseline) else {
+            return Err(fs_error(
+                CustomerReason::ObservationUnavailable,
+                "NBD_INSTALL_REASON=FOREIGN_BASELINE_UNPROVED",
+                CustomerState::UnknownBlocked,
+            ));
+        };
+        let roles = crate::cascade::cascade_io::predecessor_swap::partition(live, proof, true)
+            .map_err(|e| {
+                fs_error(
+                    CustomerReason::IdentityChanged,
+                    format!("NBD_INSTALL_REASON=FOREIGN_BASELINE_INVALID ({e})"),
+                    CustomerState::InstalledOff,
+                )
+            })?;
+        if !roles.managed.is_empty() {
+            return Err(fs_error(
+                CustomerReason::ActiveSession,
+                "NBD_INSTALL_REASON=MANAGED_LIFECYCLE_STILL_PRESENT",
+                CustomerState::Active,
+            ));
+        }
+    }
+    verify_observed_quiescence(
+        &env.selector_path(),
+        prior,
+        || super::super::install_units::check_units_inactive_and_disabled(unit_host, false),
+        observe_drain,
+    )
 }
 
 pub(super) struct PriorLocation {

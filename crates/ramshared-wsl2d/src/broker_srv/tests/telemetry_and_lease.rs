@@ -10,7 +10,7 @@ use super::*;
 
 #[test]
 fn on_tick_emits_telemetry() {
-    // RF-5: every tick emits a telemetry sample.
+    // contract requirement: every tick emits a telemetry sample.
     let mut c = core(1);
     let o = c.handle(CoreEvent::Tick, Instant::now());
     assert!(o.iter().any(|x| matches!(x, Outbound::Telemetry(_))));
@@ -18,7 +18,7 @@ fn on_tick_emits_telemetry() {
 
 #[test]
 fn eviction_flag_after_demote() {
-    // RF-4/DT-6: a canary DEMOTE → Eviction flag on the next tick (streak=1 in helper).
+    // contract requirement/contract requirement: a canary DEMOTE → Eviction flag on the next tick (streak=1 in helper).
     let mut c = core(1);
     reg(&mut c, 10, "a");
     c.vram.total.store(1 << 30, Ordering::Relaxed); // has_vram (otherwise Partial)
@@ -37,7 +37,7 @@ fn eviction_flag_after_demote() {
 
 #[test]
 fn unaccounted_when_occupied_exceeds_alloc() {
-    // RF-4: occupied > borrowed + tol → Unaccounted (no demote, with VRAM).
+    // contract requirement: occupied > borrowed + tol → Unaccounted (no demote, with VRAM).
     let mut c = core(1); // 1 slice of 64 MiB
     reg(&mut c, 10, "a");
     let id = *c.tenants.keys().next().expect("tenant");
@@ -79,7 +79,7 @@ fn eviction_confirmed_immediately_despite_streak() {
 
 #[test]
 fn unaccounted_respects_streak() {
-    // RF-4/DT-12: SUSTAINED flag (Unaccounted) only confirms after `recon_streak` ticks.
+    // contract requirement/contract requirement: SUSTAINED flag (Unaccounted) only confirms after `recon_streak` ticks.
     let mut c = core_streak(1, 2);
     reg(&mut c, 10, "a");
     let id = *c.tenants.keys().next().expect("tenant");
@@ -100,7 +100,7 @@ fn unaccounted_respects_streak() {
 
 #[test]
 fn telemetry_sink_writes_jsonl_line() {
-    // RF-5/DT-8: the sink writes 1 JSON object per line (write-in-file, in-process).
+    // contract requirement/contract requirement: the sink writes 1 JSON object per line (write-in-file, in-process).
     let path = std::env::temp_dir().join(format!("ramshared-telem-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
@@ -399,7 +399,7 @@ fn shared_lease_book_preserves_linux_wire_effects() {
 
 #[test]
 fn lease_revokes_active_then_grants_after_zero() {
-    // DT-8/R2: lease drena uma slice Active (de outro tenant), zera, e concede.
+    // contract requirement/R2: lease drena uma slice Active (de outro tenant), zera, e concede.
     let mut c = core(1);
     reg(&mut c, 10, "swap"); // id 1
     reg(&mut c, 20, "dcc"); // id 2
@@ -471,7 +471,7 @@ fn reg_transport(
     )
 }
 
-/// SPEC windows-swap-driver DT-7: WinDrive never receives SwapOn (lease-only).
+/// design contract contract requirement: WinDrive never receives SwapOn (lease-only).
 #[test]
 fn windrive_does_not_receive_swap() {
     let mut c = core(2);
@@ -498,7 +498,7 @@ fn windrive_does_not_receive_swap() {
     );
 }
 
-/// SPEC windows-swap-driver DT-7: WinDrive can acquire a lease (revokes swap if needed).
+/// design contract contract requirement: WinDrive can acquire a lease (revokes swap if needed).
 #[test]
 fn windrive_can_lease() {
     let mut c = core(1);

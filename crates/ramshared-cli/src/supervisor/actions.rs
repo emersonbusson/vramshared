@@ -4,82 +4,25 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/supervisor/actions.rs
-//! Victim selection, runtime request/target persistence, and systemd unit actions.
+//! Admission actions and identity-bound recovery of legacy frozen scopes.
 
 use super::*;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct VictimIdentity {
-    pub(super) unit: String,
-    pub(super) invocation_id: String,
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FrozenPhase {
+    Pending,
+    Applied,
 }
 
-pub(super) fn select_victim(path: &Path) -> Result<Option<VictimIdentity>, String> {
-    let mut candidates = workload::read_reservation_ledger(path)?
-        .into_iter()
-        .filter_map(|reservation| {
-            let priority = discard_priority(reservation.class.as_str())?;
-            let invocation_id = reservation
-                .invocation_id
-                .filter(|value| workload::valid_systemd_invocation_id(value))?;
-            valid_scope_unit(&reservation.unit).then_some((
-                priority,
-                std::cmp::Reverse(reservation.memory_bytes),
-                reservation.issued_ordinal,
-                reservation.unit,
-                invocation_id,
-            ))
-        })
-        .collect::<Vec<_>>();
-    candidates.sort();
-    Ok(candidates
-        .into_iter()
-        .next()
-        .map(|(_, _, _, unit, invocation_id)| VictimIdentity {
-            unit,
-            invocation_id,
-        }))
-}
-
-pub(super) fn required_victim<'a>(
-    victim: &'a Result<Option<VictimIdentity>, String>,
-    missing_reason: &'static str,
-) -> Result<&'a VictimIdentity, String> {
-    match victim {
-        Ok(Some(victim)) => Ok(victim),
-        Ok(None) => Err(missing_reason.into()),
-        Err(error) => Err(error.clone()),
-    }
-}
-
-pub(super) fn write_runtime_request_at(
-    parent: &Path,
-    name: &str,
-    value: serde_json::Value,
-) -> Result<(), String> {
-    invoke_runtime_write_hook(name, &value)?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let path = parent.join(name);
-    let nonce = RUNTIME_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = parent.join(format!(".{name}.{}-{nonce}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        file.write_all(format!("{value}\n").as_bytes())
-            .map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+#[derive(Debug, Deserialize)]
+struct FrozenScope {
+    schema_version: u32,
+    #[serde(rename = "phase")]
+    _phase: FrozenPhase,
+    unit: String,
+    invocation_id: String,
+    updated_at_unix_ms: u64,
 }
 
 pub(super) fn remove_runtime_record_at(parent: &Path, name: &str) -> Result<(), String> {
@@ -89,15 +32,16 @@ pub(super) fn remove_runtime_record_at(parent: &Path, name: &str) -> Result<(), 
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn read_runtime_record_at<T>(parent: &Path, name: &str) -> Result<Option<T>, String>
-where
-    T: serde::de::DeserializeOwned,
-{
+fn read_frozen_scope(parent: &Path) -> Result<Option<FrozenScope>, String> {
+    let name = "frozen-scope.json";
     const MAX_RUNTIME_RECORD_BYTES: u64 = 16 * 1024;
     let path = parent.join(name);
     let opened = match rustix::fs::open(
         &path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::empty(),
     ) {
         Ok(opened) => opened,
@@ -139,143 +83,16 @@ where
     {
         return Err(format!("{name} identity or size changed during read"));
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| format!("{name} is malformed"))
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum FrozenPhase {
-    Pending,
-    Applied,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct FrozenTargetRecord {
-    pub(super) schema_version: u32,
-    pub(super) phase: FrozenPhase,
-    pub(super) unit: String,
-    pub(super) invocation_id: String,
-    pub(super) updated_at_unix_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum EmergencyPhase {
-    PendingTerm,
-    Termed,
-    Killed,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct EmergencyTargetRecord {
-    pub(super) schema_version: u32,
-    pub(super) phase: EmergencyPhase,
-    pub(super) unit: String,
-    pub(super) invocation_id: String,
-    pub(super) term_succeeded_at_unix_ms: Option<u64>,
-    pub(super) updated_at_unix_ms: u64,
-}
-
-pub(super) fn validate_record_victim(
-    unit: String,
-    invocation_id: String,
-) -> Result<VictimIdentity, String> {
-    if !valid_scope_unit(&unit) || !workload::valid_systemd_invocation_id(&invocation_id) {
-        return Err("durable scope target identity is invalid".into());
-    }
-    Ok(VictimIdentity {
-        unit,
-        invocation_id,
-    })
-}
-
-pub(super) fn read_frozen_target(
-    runtime: &Path,
-) -> Result<Option<(FrozenPhase, VictimIdentity)>, String> {
-    let Some(record) = read_runtime_record_at::<FrozenTargetRecord>(runtime, "frozen-scope.json")?
-    else {
-        return Ok(None);
-    };
-    if record.schema_version != 3 || record.updated_at_unix_ms == 0 {
-        return Err("frozen scope evidence has an unsupported schema or timestamp".into());
-    }
-    Ok(Some((
-        record.phase,
-        validate_record_victim(record.unit, record.invocation_id)?,
-    )))
-}
-
-pub(super) fn write_frozen_target(
-    runtime: &Path,
-    phase: FrozenPhase,
-    victim: &VictimIdentity,
-    now_ms: u64,
-) -> Result<(), String> {
-    write_runtime_request_at(
-        runtime,
-        "frozen-scope.json",
-        serde_json::to_value(FrozenTargetRecord {
-            schema_version: 3,
-            phase,
-            unit: victim.unit.clone(),
-            invocation_id: victim.invocation_id.clone(),
-            updated_at_unix_ms: now_ms,
-        })
-        .map_err(|error| error.to_string())?,
-    )
-}
-
-pub(super) fn read_emergency_target(
-    runtime: &Path,
-) -> Result<Option<EmergencyTargetRecord>, String> {
-    let Some(record) =
-        read_runtime_record_at::<EmergencyTargetRecord>(runtime, "emergency-target.json")?
-    else {
-        return Ok(None);
-    };
-    if record.schema_version != 1
+    let record: FrozenScope =
+        serde_json::from_slice(&bytes).map_err(|_| format!("{name} is malformed"))?;
+    if record.schema_version != 3
         || record.updated_at_unix_ms == 0
-        || validate_record_victim(record.unit.clone(), record.invocation_id.clone()).is_err()
-        || matches!(record.phase, EmergencyPhase::PendingTerm)
-            && record.term_succeeded_at_unix_ms.is_some()
-        || matches!(
-            record.phase,
-            EmergencyPhase::Termed | EmergencyPhase::Killed
-        ) && record.term_succeeded_at_unix_ms.is_none()
+        || !valid_scope_unit(&record.unit)
+        || !workload::valid_systemd_invocation_id(&record.invocation_id)
     {
-        return Err("emergency target evidence is invalid".into());
+        return Err("frozen scope evidence has invalid identity, schema, or timestamp".into());
     }
     Ok(Some(record))
-}
-
-pub(super) fn emergency_record_victim(
-    record: &EmergencyTargetRecord,
-) -> Result<VictimIdentity, String> {
-    validate_record_victim(record.unit.clone(), record.invocation_id.clone())
-}
-
-pub(super) fn write_emergency_target(
-    runtime: &Path,
-    phase: EmergencyPhase,
-    victim: &VictimIdentity,
-    term_succeeded_at_unix_ms: Option<u64>,
-    now_ms: u64,
-) -> Result<(), String> {
-    write_runtime_request_at(
-        runtime,
-        "emergency-target.json",
-        serde_json::to_value(EmergencyTargetRecord {
-            schema_version: 1,
-            phase,
-            unit: victim.unit.clone(),
-            invocation_id: victim.invocation_id.clone(),
-            term_succeeded_at_unix_ms,
-            updated_at_unix_ms: now_ms,
-        })
-        .map_err(|error| error.to_string())?,
-    )
 }
 
 pub(super) fn unix_time_ms() -> Result<u64, String> {
@@ -293,14 +110,11 @@ pub(super) fn valid_daemon_instance_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-pub(super) fn request_daemon_instance_at(runtime: &Path, now_ms: u64) -> Result<String, String> {
+pub(super) fn current_daemon_instance_at(runtime: &Path, now_ms: u64) -> Result<String, String> {
     let path = runtime.join("cache-status.json");
     // The one reader for a published status document: descriptor-bound,
-    // `O_NOFOLLOW`, owner-matches-parent, neither side writable by a peer. A
-    // bare `read_to_string` here takes a substituted `daemon_instance_id` from
-    // anyone who can write the publication point and puts it in a critical
-    // control request. Missing, malformed and untrusted are one refusal —
-    // none of them is a document this caller may name.
+    // `O_NOFOLLOW`, owner-matches-parent, neither side writable by a peer.
+    // The supervisor snapshot only names a trusted and current daemon.
     let value = read_status_document(&path)
         .ok_or("cache status is missing, unreadable, or not a trusted publication")?;
     let schema_version = value
@@ -318,28 +132,11 @@ pub(super) fn request_daemon_instance_at(runtime: &Path, now_ms: u64) -> Result<
         .ok_or("cache status freshness is missing")?;
     if schema_version != 1
         || now_ms < written_at_ms
-        || now_ms.saturating_sub(written_at_ms) > CONTROL_REQUEST_MAX_AGE_MS
+        || now_ms.saturating_sub(written_at_ms) > CACHE_STATUS_MAX_AGE_MS
     {
         return Err("cache status is stale or invalid".into());
     }
     Ok(daemon_instance_id.to_string())
-}
-
-pub(super) fn critical_request_value(
-    daemon_instance_id: &str,
-    issued_at_unix_ms: u64,
-    target_bytes: Option<u64>,
-) -> serde_json::Value {
-    let mut request = serde_json::json!({
-        "schema_version": 1,
-        "reason": "control_pressure",
-        "daemon_instance_id": daemon_instance_id,
-        "issued_at_unix_ms": issued_at_unix_ms,
-    });
-    if let Some(target_bytes) = target_bytes {
-        request["target_bytes"] = serde_json::json!(target_bytes);
-    }
-    request
 }
 
 pub(super) fn run_systemctl_bounded(args: &[&str]) -> Result<(), String> {
@@ -375,18 +172,18 @@ pub(super) fn run_systemctl_bounded_for(
 
 pub(super) trait UnitActionRunner {
     fn current_invocation_id(&self, unit: &str) -> Result<String, String>;
-    fn run(&self, args: &[&str]) -> Result<(), String>;
+    fn thaw(&self, unit: &str) -> Result<(), String>;
 }
 
 pub(super) struct SystemUnitActionRunner;
 
 impl UnitActionRunner for SystemUnitActionRunner {
     fn current_invocation_id(&self, unit: &str) -> Result<String, String> {
-        query_unit_invocation_id(unit)
+        query_unit_invocation_id(Path::new("systemctl"), unit)
     }
 
-    fn run(&self, args: &[&str]) -> Result<(), String> {
-        run_systemctl_bounded(args)
+    fn thaw(&self, unit: &str) -> Result<(), String> {
+        run_systemctl_bounded(&["thaw", unit])
     }
 }
 
@@ -414,11 +211,11 @@ pub(super) fn parse_unit_invocation_id(unit: &str, output: &str) -> Result<Strin
         .ok_or_else(|| "systemd InvocationID is missing or invalid".into())
 }
 
-pub(super) fn query_unit_invocation_id(unit: &str) -> Result<String, String> {
+pub(super) fn query_unit_invocation_id(program: &Path, unit: &str) -> Result<String, String> {
     if !valid_scope_unit(unit) {
         return Err("invalid managed scope unit".into());
     }
-    let mut command = Command::new("systemctl");
+    let mut command = Command::new(program);
     command.args(["show", "--property=Id", "--property=InvocationID", unit]);
     let output = bounded_process::run_capture_command(
         &mut command,
@@ -439,130 +236,38 @@ pub(super) fn query_unit_invocation_id(unit: &str) -> Result<String, String> {
     parse_unit_invocation_id(unit, &output)
 }
 
-pub(super) fn run_identity_bound_action(
-    runner: &dyn UnitActionRunner,
-    victim: &VictimIdentity,
-    args: &[&str],
-) -> Result<(), String> {
-    let current = runner.current_invocation_id(&victim.unit)?;
-    if current != victim.invocation_id {
-        return Err("managed scope InvocationID changed; action refused".into());
-    }
-    runner.run(args)
-}
-
 pub(super) struct ActionPaths<'a> {
-    pub(super) runtime: &'a Path,
-    pub(super) ledger: &'a Path,
+    runtime: &'a Path,
     pub(super) daemon_instance_id: Option<&'a str>,
-    pub(super) issued_at_unix_ms: Option<u64>,
+    legacy_freeze: Result<Option<FrozenScope>, String>,
 }
 
-pub(super) fn execute_freeze(
-    paths: &ActionPaths<'_>,
-    selected: &Result<Option<VictimIdentity>, String>,
-    runner: &dyn UnitActionRunner,
-) -> Result<(), String> {
-    let now_ms = paths
-        .issued_at_unix_ms
-        .ok_or("freeze evidence timestamp is unavailable")?;
-    let existing = read_frozen_target(paths.runtime)?;
-    if matches!(&existing, Some((FrozenPhase::Applied, _))) {
-        return Ok(());
-    }
-    let victim = match existing {
-        Some((FrozenPhase::Pending, victim)) => victim,
-        Some((FrozenPhase::Applied, _)) => unreachable!("applied freeze returned above"),
-        None => required_victim(selected, "no_discardable_scope")?.clone(),
-    };
-    write_frozen_target(paths.runtime, FrozenPhase::Pending, &victim, now_ms)?;
-    run_identity_bound_action(runner, &victim, &["freeze", &victim.unit])?;
-    write_frozen_target(paths.runtime, FrozenPhase::Applied, &victim, now_ms)
-}
-
-pub(super) fn execute_thaw(
-    paths: &ActionPaths<'_>,
-    runner: &dyn UnitActionRunner,
-) -> Result<(), String> {
-    let Some((_, victim)) = read_frozen_target(paths.runtime)? else {
-        return Err("no_frozen_scope".into());
-    };
-    run_identity_bound_action(runner, &victim, &["thaw", &victim.unit])?;
-    remove_runtime_record_at(paths.runtime, "frozen-scope.json")
-}
-
-pub(super) fn execute_term(
-    paths: &ActionPaths<'_>,
-    selected: &Result<Option<VictimIdentity>, String>,
-    runner: &dyn UnitActionRunner,
-) -> Result<(), String> {
-    let now_ms = paths
-        .issued_at_unix_ms
-        .ok_or("TERM outcome timestamp is unavailable")?;
-    let existing = read_emergency_target(paths.runtime)?;
-    let victim = match existing.as_ref() {
-        Some(record) if record.phase == EmergencyPhase::Termed => return Ok(()),
-        Some(record) if record.phase == EmergencyPhase::Killed => {
-            return Err("emergency target is already durably killed".into());
+impl<'a> ActionPaths<'a> {
+    pub(super) fn new(runtime: &'a Path, daemon_instance_id: Option<&'a str>) -> Self {
+        Self {
+            runtime,
+            daemon_instance_id,
+            legacy_freeze: read_frozen_scope(runtime),
         }
-        Some(record) => emergency_record_victim(record)?,
-        None => required_victim(selected, "no_discardable_scope")?.clone(),
-    };
-    write_emergency_target(
-        paths.runtime,
-        EmergencyPhase::PendingTerm,
-        &victim,
-        None,
-        now_ms,
-    )?;
-    run_identity_bound_action(
-        runner,
-        &victim,
-        &["kill", "--kill-whom=all", "--signal=TERM", &victim.unit],
-    )?;
-    write_emergency_target(
-        paths.runtime,
-        EmergencyPhase::Termed,
-        &victim,
-        Some(now_ms),
-        now_ms,
-    )
-}
+    }
 
-pub(super) fn execute_kill(
-    paths: &ActionPaths<'_>,
-    runner: &dyn UnitActionRunner,
-) -> Result<(), String> {
-    let now_ms = paths
-        .issued_at_unix_ms
-        .ok_or("KILL outcome timestamp is unavailable")?;
-    let record = read_emergency_target(paths.runtime)?
-        .ok_or("no successfully terminated emergency target")?;
-    if record.phase == EmergencyPhase::Killed {
-        return Ok(());
+    pub(super) fn needs_thaw(&self) -> bool {
+        !matches!(self.legacy_freeze, Ok(None))
     }
-    if record.phase != EmergencyPhase::Termed {
-        return Err("emergency target has no successful TERM outcome".into());
+
+    fn thaw(&self, runner: &dyn UnitActionRunner) -> Result<(), String> {
+        let scope = self
+            .legacy_freeze
+            .as_ref()
+            .map_err(Clone::clone)?
+            .as_ref()
+            .ok_or("no_frozen_scope")?;
+        if runner.current_invocation_id(&scope.unit)? != scope.invocation_id {
+            return Err("managed scope InvocationID changed; thaw refused".into());
+        }
+        runner.thaw(&scope.unit)?;
+        remove_runtime_record_at(self.runtime, "frozen-scope.json")
     }
-    let term_succeeded_at = record
-        .term_succeeded_at_unix_ms
-        .ok_or("emergency target TERM timestamp is unavailable")?;
-    if now_ms < term_succeeded_at.saturating_add(EMERGENCY_TERM_GRACE_MS) {
-        return Err("emergency target TERM grace has not elapsed".into());
-    }
-    let victim = emergency_record_victim(&record)?;
-    run_identity_bound_action(
-        runner,
-        &victim,
-        &["kill", "--kill-whom=all", "--signal=KILL", &victim.unit],
-    )?;
-    write_emergency_target(
-        paths.runtime,
-        EmergencyPhase::Killed,
-        &victim,
-        Some(term_succeeded_at),
-        now_ms,
-    )
 }
 
 pub(super) fn execute_actions_with<F>(
@@ -574,39 +279,15 @@ pub(super) fn execute_actions_with<F>(
 where
     F: FnMut() -> Result<(), String>,
 {
-    let victim = select_victim(paths.ledger);
-    let mut outcomes = Vec::with_capacity(decision.actions.len());
-    for action in &decision.actions {
-        let result = match action {
-            SupervisorAction::CloseAdmission => close_admission(),
-            SupervisorAction::ReduceVramCache => paths
-                .daemon_instance_id
-                .zip(paths.issued_at_unix_ms)
-                .ok_or_else(|| "daemon_instance_unavailable".to_string())
-                .and_then(|(daemon_instance_id, issued_at_unix_ms)| {
-                    write_runtime_request_at(
-                        paths.runtime,
-                        "cache-target.json",
-                        critical_request_value(daemon_instance_id, issued_at_unix_ms, Some(0)),
-                    )
-                }),
-            SupervisorAction::RequestReclaim => paths
-                .daemon_instance_id
-                .zip(paths.issued_at_unix_ms)
-                .ok_or_else(|| "daemon_instance_unavailable".to_string())
-                .and_then(|(daemon_instance_id, issued_at_unix_ms)| {
-                    write_runtime_request_at(
-                        paths.runtime,
-                        "reclaim-request.json",
-                        critical_request_value(daemon_instance_id, issued_at_unix_ms, None),
-                    )
-                }),
-            SupervisorAction::FreezeDiscardable => execute_freeze(paths, &victim, runner),
-            SupervisorAction::ThawDiscardable => execute_thaw(paths, runner),
-            SupervisorAction::TerminateDiscardable => execute_term(paths, &victim, runner),
-            SupervisorAction::KillDiscardable => execute_kill(paths, runner),
-        };
-        outcomes.push(SupervisorActionResult::from_result(*action, result));
-    }
-    outcomes
+    decision
+        .actions
+        .iter()
+        .map(|action| {
+            let result = match action {
+                SupervisorAction::CloseAdmission => close_admission(),
+                SupervisorAction::ThawDiscardable => paths.thaw(runner),
+            };
+            SupervisorActionResult::from_result(*action, result)
+        })
+        .collect()
 }

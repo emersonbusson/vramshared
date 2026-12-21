@@ -97,6 +97,7 @@ pub(super) fn snapshot_for_cache_line(
         measurement_errors: Vec::new(),
         topology: TopologyFacts::default(),
         cache_unavailable_reason: None,
+        pooled_cache: None,
         control_plane_state: None,
         control_plane_lease_deadline_ms: None,
     }
@@ -157,6 +158,7 @@ pub(super) fn ready_snapshot() -> CascadeSnapshot {
         measurement_errors: Vec::new(),
         topology: TopologyFacts::default(),
         cache_unavailable_reason: None,
+        pooled_cache: None,
         control_plane_state: None,
         control_plane_lease_deadline_ms: None,
     }

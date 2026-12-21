@@ -320,7 +320,7 @@ fn a_missing_sysfs_attribute_is_reported_not_hidden() {
     assert!(matches!(outcome.writeback, WritebackOutcome::Failed(_)));
 }
 
-/// DT-9: the cycle delta is the `bd_stat` write counter's 4 KiB blocks.
+/// contract requirement: the cycle delta is the `bd_stat` write counter's 4 KiB blocks.
 /// A full-budget cycle at 32 MiB/s is neither slow nor underfilled.
 #[test]
 fn a_full_budget_cycle_reports_the_bd_stat_delta() {
@@ -355,7 +355,7 @@ fn a_full_budget_cycle_reports_the_bd_stat_delta() {
     assert!(!sample.over_ceiling);
 }
 
-/// DT-10: a kernel without `bd_stat` produces no throughput fact. The
+/// contract requirement: a kernel without `bd_stat` produces no throughput fact. The
 /// document says null, never zero, and the cycle is not called slow.
 #[test]
 fn an_absent_bd_stat_is_not_reported_as_zero() {
@@ -384,7 +384,7 @@ fn an_absent_bd_stat_is_not_reported_as_zero() {
     assert!(!json.contains("\"last_cycle_mib\":0"));
 }
 
-/// DT-9: three consecutive slow full-budget cycles stop the pump and the
+/// contract requirement: three consecutive slow full-budget cycles stop the pump and the
 /// stop is sticky: the fourth call writes nothing.
 #[test]
 fn three_slow_cycles_stop_the_pump() {
@@ -434,7 +434,7 @@ fn three_slow_cycles_stop_the_pump() {
     );
 }
 
-/// DT-8/one non-budget writeback failure stops the pump
+/// contract requirement/one non-budget writeback failure stops the pump
 /// with `tier_lost`; there is no retry into a dead tier.
 #[test]
 fn a_failed_writeback_stops_without_a_retry() {
@@ -464,7 +464,7 @@ fn a_failed_writeback_stops_without_a_retry() {
     );
 }
 
-/// DT-8: the explicit stop is idempotent, sticky, and never touches the
+/// contract requirement: the explicit stop is idempotent, sticky, and never touches the
 /// tier.
 #[test]
 fn stopping_the_runner_is_idempotent() {
@@ -486,7 +486,7 @@ fn stopping_the_runner_is_idempotent() {
     assert_eq!(writes.get(), 0, "a stopped runner writes nothing");
 }
 
-/// DT-9: one cycle over 30 s stops the pump even when it wrote the full
+/// contract requirement: one cycle over 30 s stops the pump even when it wrote the full
 /// budget.
 #[test]
 fn a_cycle_over_the_hard_ceiling_stops_the_pump() {
@@ -509,7 +509,7 @@ fn a_cycle_over_the_hard_ceiling_stops_the_pump() {
     assert_eq!(runner.health().consecutive_slow_cycles, 0);
 }
 
-/// DT-9: a small cycle is `underfilled`, not slow, even below the floor.
+/// contract requirement: a small cycle is `underfilled`, not slow, even below the floor.
 #[test]
 fn an_underfilled_cycle_is_not_slow() {
     let config = pump_config_with_zram("/dev/zram0");
@@ -541,7 +541,7 @@ fn bd_stat_reads_only_the_write_counter() {
     assert_eq!(parse_bd_stat(""), None);
 }
 
-/// DT-10: the document is 0644, atomic, and refuses a symlink instead
+/// contract requirement: the document is 0644, atomic, and refuses a symlink instead
 /// of writing through it.
 #[test]
 fn the_health_document_is_written_atomically_and_refuses_a_symlink() {

@@ -132,6 +132,7 @@ const SURFACES: &[Surface] = &[
             "--enroll-default",
             "--no-enroll",
             "--no-activate",
+            "--allow-legacy-zram-predecessor",
             "--bundle-root",
             "--target-release",
             "--running",
@@ -161,6 +162,8 @@ const SURFACES: &[Surface] = &[
             "--zram",
             "--zram-backing-dev",
             "--zram-writeback-tier",
+            "--stack-over-legacy-zram",
+            "--allow-page-cluster-zero",
             "--accept-wsl2-nbd",
             "--daemon",
             "--connections",
@@ -243,6 +246,7 @@ const SURFACES: &[Surface] = &[
             "--drain-sec",
             "--entropy-profile",
             "--min-ram-mb",
+            "--memory-max-mb",
             "--threads",
             "--battery",
             "--cascade",
@@ -356,7 +360,7 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
-        "                    --lower-sink DIR --posture <writeback|swap> [--enroll-default] [--no-enroll] [--no-activate] \\",
+        "                    --lower-sink DIR --posture <writeback|swap> [--enroll-default] [--no-enroll] [--no-activate] [--allow-legacy-zram-predecessor] \\",
     );
     line(
         stderr,
@@ -435,6 +439,14 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
+        "      --stack-over-legacy-zram unavailable until predecessor custody is verified",
+    );
+    line(
+        stderr,
+        "      --allow-page-cluster-zero unavailable until boot-bound restoration is verified",
+    );
+    line(
+        stderr,
         "      --accept-wsl2-nbd       arm NBD-backed swap on WSL2 (a peer failure can SIGBUS pages on the tier)",
     );
     line(
@@ -447,7 +459,7 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
-        "  ramshared top               # interactive real-time dashboard (TUI monitor)",
+        "  ramshared top               # real-time dashboard, [b] opens Benchmark",
     );
     line(
         stderr,
@@ -463,7 +475,7 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
-        "      --benchmark-evidence names the qualification record; the default is the installed release's",
+        "      --benchmark-evidence PATH selects a qualification record or a Top benchmark reference",
     );
     line(
         stderr,
@@ -479,7 +491,7 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
-        "                         [--min-ram-mb N] [--threads N] \\",
+        "                         [--min-ram-mb N] [--memory-max-mb N] [--threads N] \\",
     );
     line(
         stderr,

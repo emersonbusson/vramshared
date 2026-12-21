@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/pooled_cache/cuda_backend.rs
 //! Bounded CUDA slot slab implementing [`GpuWorkerBackend`] for the Windows pooled cache.
-//! SPEC: the protocol specification §DT-7, §DT-9.
 
 use std::time::Instant;
 

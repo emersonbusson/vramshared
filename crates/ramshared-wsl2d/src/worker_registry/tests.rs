@@ -199,7 +199,7 @@ fn poll_failure(startup: &mut Startup) -> String {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match startup.poll() {
-            Err(error) => return error,
+            Err(error) => return error.to_string(),
             Ok(None) => assert!(Instant::now() < deadline, "fixture startup did not report"),
             Ok(Some(_)) => panic!("refusal fixture returned a worker"),
         }

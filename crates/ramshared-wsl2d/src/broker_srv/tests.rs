@@ -793,7 +793,7 @@ fn a_registered_tenant_publishes_absence_not_a_fabricated_idle() {
 
 #[test]
 fn status_reply_includes_slice_io() {
-    // RF-1: StatusReply exposes counters per slice (read from the shared Arc).
+    // contract requirement: StatusReply exposes counters per slice (read from the shared Arc).
     let c = core(2);
     c.slice_io[0].bytes_served.store(4096, Ordering::Relaxed);
     c.slice_io[0].io_count.store(1, Ordering::Relaxed);

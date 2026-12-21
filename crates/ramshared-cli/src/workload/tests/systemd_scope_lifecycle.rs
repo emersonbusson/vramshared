@@ -275,7 +275,13 @@ fn scope_ack_timeout_reaps_group_and_owned_descendant() {
     {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
-    fs::remove_dir_all(root).unwrap();
+    if let Err(error) = fs::remove_dir_all(root) {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "fixture cleanup failed: {error}"
+        );
+    }
 
     assert!(
         error.contains("never observed"),

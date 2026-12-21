@@ -109,7 +109,7 @@ impl RuntimePaths {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ManagedDeviceKind {
+pub(crate) enum ManagedDeviceKind {
     Nbd,
     Ublk,
     Zram,
@@ -123,13 +123,13 @@ pub(super) enum NbdOwnerPolicy {
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BoundDeviceIdentity {
-    pub(super) kind: ManagedDeviceKind,
-    pub(super) path: String,
-    pub(super) dev_t: String,
-    pub(super) sysfs_path: String,
-    pub(super) sysfs_dev_t: String,
-    pub(super) kernel_owner_instance_id: Option<String>,
+pub(crate) struct BoundDeviceIdentity {
+    pub(crate) kind: ManagedDeviceKind,
+    pub(crate) path: String,
+    pub(crate) dev_t: String,
+    pub(crate) sysfs_path: String,
+    pub(crate) sysfs_dev_t: String,
+    pub(crate) kernel_owner_instance_id: Option<String>,
 }
 
 pub(super) struct BoundDeviceObservation {
@@ -145,22 +145,22 @@ pub(super) struct BoundDeviceObservation {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BoundSocketIdentity {
-    pub(super) path: String,
-    pub(super) filesystem_dev: u64,
-    pub(super) inode: u64,
+pub(crate) struct BoundSocketIdentity {
+    pub(crate) path: String,
+    pub(crate) filesystem_dev: u64,
+    pub(crate) inode: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BoundOriginIdentity {
-    pub(super) partuuid: String,
-    pub(super) ptuuid: String,
-    pub(super) partition_dev_t: String,
-    pub(super) parent_dev_t: String,
-    pub(super) expected_swap_uuid: String,
-    pub(super) host_manifest_sha256: String,
-    pub(super) configuration_sha256: String,
+pub(crate) struct BoundOriginIdentity {
+    pub(crate) partuuid: String,
+    pub(crate) ptuuid: String,
+    pub(crate) partition_dev_t: String,
+    pub(crate) parent_dev_t: String,
+    pub(crate) expected_swap_uuid: String,
+    pub(crate) host_manifest_sha256: String,
+    pub(crate) configuration_sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

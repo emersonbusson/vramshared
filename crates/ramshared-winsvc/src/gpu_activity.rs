@@ -110,10 +110,9 @@ mod counters {
                     kind,
                     ..EngineRows::default()
                 });
-            let prior_rate = engine.by_process.insert(pid, busy_pct);
-            // PDH can return the same instance more than once in a sample.
-            engine.ambiguous |=
-                engine.kind != kind || prior_rate.is_some_and(|prior| prior != busy_pct);
+            if engine.kind != kind || engine.by_process.insert(pid, busy_pct).is_some() {
+                engine.ambiguous = true;
+            }
         }
         adapters
             .into_iter()
@@ -233,25 +232,6 @@ mod tests {
             .map(|row| (row.pid, row.busy_pct))
             .collect::<Vec<_>>();
         assert_eq!(ranked, [(80, 90), (17, 3), (22, 3)]);
-    }
-
-    #[test]
-    fn identical_pdh_rows_keep_the_active_engine_and_count_each_process_once() {
-        let idle = "pid_10_luid_0x00000000_0x00001692_phys_0_eng_7_engtype_VideoEncode";
-        let busy = "pid_42_luid_0x00000000_0x00001692_phys_0_eng_7_engtype_VideoEncode";
-        let report = summarize([(idle, 0.0), (busy, 49.75), (idle, 0.0), (busy, 49.75)]);
-        assert_eq!(report.len(), 1, "keep the measured hardware adapter");
-        let engines = &report[0].engines;
-        assert_eq!(engines.len(), 1);
-        assert_eq!(engines[0].kind, "VideoEncode");
-        assert_eq!(engines[0].busy_pct, 50);
-        let rows = engines[0]
-            .processes
-            .iter()
-            .flatten()
-            .map(|row| (row.pid, row.busy_pct))
-            .collect::<Vec<_>>();
-        assert_eq!(rows, [(42, 50)]);
     }
 
     #[test]

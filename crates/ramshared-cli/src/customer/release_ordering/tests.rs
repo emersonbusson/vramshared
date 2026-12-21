@@ -189,13 +189,15 @@ fn policy_and_enrolled_posture_parse_strictly() {
     assert!(read_auto_update_policy(&hardlink_policy, Some(uid)).is_err());
     let _ = std::fs::remove_file(&hardlink_policy);
 
-    // Sticky world-writable immediate parent (e.g. /tmp/policy.conf) is rejected.
-    let direct_tmp =
-        std::env::temp_dir().join(format!("ramshared-direct-{}.conf", std::process::id()));
-    std::fs::write(&direct_tmp, "enabled=1\n").unwrap();
-    let _direct_res = read_auto_update_policy(&direct_tmp, Some(uid));
-    let _ = std::fs::remove_file(&direct_tmp);
-    assert!(_direct_res.is_err());
+    // Exercise the parent mode explicitly even with a private TMPDIR.
+    let parent = base.join("policy-parent");
+    std::fs::create_dir(&parent).unwrap();
+    let direct = parent.join("policy.conf");
+    std::fs::write(&direct, "enabled=1\n").unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(read_auto_update_policy(&direct, Some(uid)).is_err());
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(read_auto_update_policy(&direct, Some(uid)).is_ok());
 
     // Duplicate or traversal policy is rejected.
     assert!(parse_auto_update_policy(b"enabled=1\nenabled=0\n").is_err());

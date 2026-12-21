@@ -315,7 +315,7 @@ pub struct ControlPlaneObservation {
     pub vram_io: TierIoStats,
     pub disk_io: TierIoStats,
     /// Provenance of the per-tier and total swap byte counters (`sysfs_stat`,
-    /// `diskstats_crosscheck`, or combined) per SPEC `topology-aware-observability` DT-4.
+    /// `diskstats_crosscheck`, or combined) per SPEC `topology-aware-observability` contract requirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_io_source: Option<String>,
     pub boot_tier_latency_ms: Option<u64>,
@@ -424,7 +424,7 @@ impl ProcessObservation {
     }
 }
 
-/// DT-10: one observation of the GPU budget plus the enforced VRAM-reserve
+/// contract requirement: one observation of the GPU budget plus the enforced VRAM-reserve
 /// floor. Every reserve field is named `vram_reserve_*` so a reader can never
 /// confuse the GPU free floor with a system-RAM or swap threshold.
 ///
@@ -460,7 +460,7 @@ pub struct GpuObservation {
     pub vram_reserve_source: String,
     /// Sealed configured minimum from the manifest, in MiB.
     pub vram_reserve_sealed_min_mib: u64,
-    /// Sealed percentage share. Never overridable (DT-8).
+    /// Sealed percentage share. Never overridable.
     pub vram_reserve_sealed_percent: u64,
     /// Runtime headroom added on top of the configured reserve, in MiB.
     pub vram_reserve_runtime_buffer_mib: u64,
@@ -573,6 +573,8 @@ pub struct TierDeviceNames {
     pub disk: Vec<String>,
 }
 
+pub use super::observations::ZramCpuObservation;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Observation {
     #[serde(flatten)]
@@ -604,6 +606,8 @@ pub struct Observation {
     /// and carries no device names, while this is the monitor's own `/proc/swaps`
     /// read. Both describe the same host at the same instant.
     pub tier_devices: TierDeviceNames,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zram_cpu: Option<ZramCpuObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_progress: Option<crate::operation_progress::OperationProgressV1>,
     pub top_processes: Vec<ProcessObservation>,

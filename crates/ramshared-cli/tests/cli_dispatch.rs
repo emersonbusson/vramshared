@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Author: Emerson Busson
 // Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
@@ -174,12 +173,16 @@ fn cli_resource_config_benchmark_plan_and_refusals() {
         let out = stdout(&plan);
         assert!(out.contains("Read-only preview. No files or settings were modified."));
     } else {
+        assert_eq!(plan.status.code(), Some(1), "{err}");
+        let managed_directory_refusal = err.trim()
+            == "resource config failed: managed directory must be owned by the invoking effective user";
         assert!(
             err.contains("WSL2")
                 || err.contains("no eligible native Linux")
                 || err.contains("ramshared")
                 || err.contains("active")
-                || err.contains("pressure"),
+                || err.contains("pressure")
+                || managed_directory_refusal,
             "unexpected benchmark --plan refusal detail: {err}"
         );
     }
@@ -377,7 +380,7 @@ fn cli_status_flags_are_exact_and_read_only() {
     }
 }
 
-/// ITEM-7: the documented command must publish the health fragments that the
+/// verification item: the documented command must publish the health fragments that the
 /// monitor's spliced document carries. Before this was wired, `status --json`
 /// rendered only `render_status_json`, so every health key was absent from
 /// the command the docs tell an operator to run.
@@ -402,7 +405,7 @@ fn status_json_publishes_the_health_fragments() {
     ] {
         assert!(
             value.get(key).is_some(),
-            "ITEM-7 fragment `{key}` is missing: {value}"
+            "verification item fragment `{key}` is missing: {value}"
         );
     }
     // The fragments are additive: the cascade document keeps its schema and
@@ -669,7 +672,7 @@ fn cli_diagnose_errors_semantic_codes() {
 /// `diagnose export` is a new command surface, so every refusal it can raise —
 /// including a malformed request — reports through the PRD mapping. The shared
 /// errno-style codes belong to the existing `diagnose --events` form and must
-/// not leak onto the new one (SPEC: "New command exits use the PRD mapping").
+/// not leak onto the new one (Contract: "New command exits use the PRD mapping").
 #[test]
 fn new_command_refusals_use_the_customer_exit_mapping() {
     for args in [

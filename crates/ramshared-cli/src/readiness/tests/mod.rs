@@ -111,6 +111,7 @@ pub(super) fn sysctl_ok() -> SysctlTuning {
         watermark_boost_factor: Some(0),
         watermark_scale_factor: Some(125),
         page_lock_unfairness: Some(1),
+        page_cluster: Some(0),
     }
 }
 
@@ -148,7 +149,7 @@ pub(super) fn driver_budget(sampled_at_unix_ms: u64) -> GpuBudgetTelemetry {
     }
 }
 
-/// SPEC §12 · ITEM-2 · AUD-39 · invariant check.
+/// Contract: 12 · verification item · AUD-39 · invariant check.
 ///
 /// Native Linux with a hardware Vulkan provider is Ready on its own
 /// requirements. It must not grow a "not WSL2" blocker or a "CUDA
@@ -292,7 +293,7 @@ fn unavailable_transport_blocks_without_blaming_gpu_or_platform() {
     );
 }
 
-/// AUD-39 / DT-7. A software adapter is never a physical-VRAM claim and
+/// AUD-39 / contract requirement. A software adapter is never a physical-VRAM claim and
 /// cannot back the VRAM tier.
 #[test]
 fn software_adapter_is_refused_for_physical_vram_claims() {
@@ -440,7 +441,7 @@ fn an_unread_swap_table_is_not_published_as_a_measured_empty_one() {
     assert!(!empty_json.contains("\"swap\":null"));
 }
 
-/// SPEC §12 · ITEM-2 · DT-7 · invariant check.
+/// Contract: 12 · verification item · contract requirement · invariant check.
 ///
 /// Stale samples are refused; a current driver-bound sample is accepted;
 /// a software or locally-estimated sample is never physical VRAM. A
@@ -474,7 +475,7 @@ fn readiness_refuses_stale_budget_and_accepts_current_provider() {
     assert!(absent.effective_bytes.is_none());
     assert_ne!(absent.effective_bytes, Some(0));
 
-    // A local estimate is not device capacity (DT-7).
+    // A local estimate is not device capacity.
     let mut local = driver_budget(now - 1_000);
     local.source = GpuBudgetSource::ProviderLocalEstimate;
     let estimated = effective_capacity(Some(&local), now, Some(GpuProviderKind::Vulkan));
@@ -589,7 +590,7 @@ pub(super) fn ready_obs_for_capacity() -> Observations {
     )
 }
 
-/// RF-2 / DT-2: with nothing published the answer is `absent`, and an
+/// contract requirement / contract requirement: with nothing published the answer is `absent`, and an
 /// absent sample is the documented pre-publisher answer — never a warning
 /// that would train the operator to ignore the warning class.
 #[test]
@@ -602,6 +603,266 @@ fn no_published_document_reports_absent_without_a_warning() {
         "absent must not warn: {:?}",
         report.warnings
     );
+}
+
+#[test]
+fn readiness_d3d12_precedence_outranks_software_adapter_and_refuses_zero_carveout() {
+    use super::d3d12_probe::{
+        D3d12Observation, ObservedAdapterKind, classify_dxg_topologies, classify_with_d3d12,
+        probe_with_timeout,
+    };
+    use crate::customer::gpu_plan::GpuPreparationPlan;
+    use ramshared_dxg::{AdapterKind, AdapterLuid, AdapterLuidNamespace, AdapterTopology};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    let vega = AdapterTopology {
+        adapter_luid: AdapterLuid {
+            high: 0,
+            low: 0x0024_2adb,
+        },
+        adapter_namespace: AdapterLuidNamespace::WslGuest,
+        adapter_interface_id: None,
+        description: Some("AMD Radeon(TM) Graphics".into()),
+        kind: AdapterKind::IntegratedUma,
+        raw_type_flags: 1 | (1 << 5),
+        dedicated_video_memory_bytes: 2_130_460_672,
+        dedicated_system_memory_bytes: 0,
+        shared_system_memory_bytes: 15_993_245_696,
+        claims_physical_vram: false,
+    };
+    let sw = AdapterTopology {
+        adapter_luid: AdapterLuid { high: 0, low: 2 },
+        adapter_namespace: AdapterLuidNamespace::WslGuest,
+        adapter_interface_id: None,
+        description: Some("Microsoft Basic Render Driver".into()),
+        kind: AdapterKind::Software,
+        raw_type_flags: 1 | (1 << 2),
+        dedicated_video_memory_bytes: 0,
+        dedicated_system_memory_bytes: 0,
+        shared_system_memory_bytes: 4_000_000_000,
+        claims_physical_vram: false,
+    };
+
+    // 1. Hardware D3D12 UMA outranks software Vulkan/D3D12, never claims physical VRAM, admitted=0.
+    let classified = classify_dxg_topologies(&[sw.clone(), vega.clone()]);
+    let Observation::Measured(ref d3d12_obs) = classified else {
+        panic!("expected D3D12 observation");
+    };
+    assert_eq!(d3d12_obs.adapter_kind, ObservedAdapterKind::IntegratedUma);
+    assert!(!d3d12_obs.claims_physical_vram);
+    assert_eq!(d3d12_obs.admitted_bytes, 0);
+    assert_eq!(
+        d3d12_obs.admission_reason,
+        "host-placement-authority-absent"
+    );
+
+    let provider = classify_with_d3d12(
+        gpu_unknown(),
+        Observation::Measured(GpuProviderKind::SoftwareAdapter),
+        classified.clone(),
+    );
+    assert_eq!(provider.kind, Observation::Measured(GpuProviderKind::D3d12));
+    assert!(!GpuProviderKind::D3d12.claims_physical_vram());
+    assert!(provider.detail.contains("admitted=0 B"));
+
+    // 2. CUDA and hardware Vulkan strictly outrank D3D12.
+    assert_eq!(
+        classify_with_d3d12(gpu_cuda(), Observation::Unknown, classified.clone()).kind,
+        Observation::Measured(GpuProviderKind::Cuda)
+    );
+    assert_eq!(
+        classify_with_d3d12(
+            gpu_unknown(),
+            Observation::Measured(GpuProviderKind::Vulkan),
+            classified,
+        )
+        .kind,
+        Observation::Measured(GpuProviderKind::Vulkan)
+    );
+
+    // 3. Zero carve-out hardware adapter is refused and never promoted to D3D12.
+    let mut zero_uma = vega;
+    zero_uma.dedicated_video_memory_bytes = 0;
+    let zero_obs = classify_dxg_topologies(&[zero_uma]);
+    let zero_provider = classify_with_d3d12(gpu_unknown(), Observation::Unknown, zero_obs);
+    assert_eq!(zero_provider.kind, Observation::Unknown);
+    assert!(zero_provider.detail.contains("zero-dedicated-carveout"));
+
+    // Software-only D3D12 stays SoftwareAdapter.
+    let sw_obs = classify_dxg_topologies(&[sw]);
+    let sw_provider = classify_with_d3d12(gpu_unknown(), Observation::Unknown, sw_obs);
+    assert_eq!(
+        sw_provider.kind,
+        Observation::Measured(GpuProviderKind::SoftwareAdapter)
+    );
+
+    // 4. Hung probe deadline returns Observation::Unknown promptly.
+    assert_eq!(
+        probe_with_timeout(Instant::now() - Duration::from_millis(1), || {
+            Observation::Unknown
+        }),
+        Observation::Unknown
+    );
+    let hung = probe_with_timeout(Instant::now() + Duration::from_millis(15), || {
+        std::thread::sleep(Duration::from_millis(200));
+        Observation::Measured(D3d12Observation {
+            adapter_kind: ObservedAdapterKind::IntegratedUma,
+            description: None,
+            dedicated_reported_bytes: 2_000_000_000,
+            shared_system_bytes: 8_000_000_000,
+            claims_physical_vram: false,
+            admitted_bytes: 0,
+            admission_reason: "host-placement-authority-absent",
+        })
+    });
+    assert_eq!(hung, Observation::Unknown);
+
+    // 5. Capacity authority, physical plan capture, text/JSON/TTY rendering all stay consistent.
+    let now = 1_700_000_000_000u64;
+    let budget = driver_budget(now - 50);
+    let cap = effective_capacity(Some(&budget), now, Some(GpuProviderKind::D3d12));
+    assert_eq!(cap.effective_bytes, None);
+    assert!(cap.admitted_driver_budget().is_none());
+    assert!(GpuPreparationPlan::capture(&cap, &BTreeMap::new()).is_err());
+
+    let report = report_with_published_document(
+        obs(
+            platform_probe(
+                Observation::Measured(PlatformKind::Wsl2),
+                "6.18.64.1-microsoft-standard-WSL2",
+            ),
+            provider,
+            backends_ready(),
+            Observation::Measured(Vec::new()),
+        ),
+        Some(&serde_json::json!({
+            "ok": true,
+            "origin_state": "READY",
+            "cache_state": "ACTIVE",
+            "gpu_budget": published_driver_budget(now - 50),
+        })),
+        now,
+    );
+    assert_eq!(report.decision(), Decision::Blocked);
+    assert!(!report.surface.claims_physical_vram());
+    assert!(report.surface.needs_wsl_gpu_stack());
+    assert_eq!(report.capacity.effective_bytes, None);
+    let mut text = Vec::new();
+    print_text_report(&report, &mut text).unwrap();
+    let text_str = String::from_utf8(text).unwrap();
+    assert!(text_str.contains("GPU backend: d3d12"));
+    assert!(text_str.contains("headroom=unknown"));
+    let json: serde_json::Value = serde_json::from_str(&render_json(&report)).unwrap();
+    assert_eq!(json["surface"]["gpu_backend"], "d3d12");
+    assert!(json["capacity"]["effective_bytes"].is_null());
+    let tty =
+        crate::tty_format::format_check_tty(&report, None, crate::tty_format::TtyStyle::new(false));
+    assert!(tty.contains("gpu_backend=d3d12"));
+    assert!(
+        !tty.contains('\x1b'),
+        "no_color/non-TTY must emit zero ANSI escapes"
+    );
+
+    // 6. Exercise every ObservedAdapterKind rank, string label, and classify_with_d3d12 precedence arm.
+    for kind in [
+        ObservedAdapterKind::Discrete,
+        ObservedAdapterKind::IntegratedUma,
+        ObservedAdapterKind::HardwareRender,
+        ObservedAdapterKind::Software,
+        ObservedAdapterKind::NonRender,
+        ObservedAdapterKind::Ambiguous,
+    ] {
+        assert!(!kind.as_str().is_empty());
+    }
+    let all_topos = vec![
+        ramshared_dxg::AdapterTopology {
+            adapter_luid: ramshared_dxg::AdapterLuid { low: 1, high: 0 },
+            adapter_namespace: ramshared_dxg::AdapterLuidNamespace::WslGuest,
+            adapter_interface_id: None,
+            description: Some("non-render".into()),
+            kind: ramshared_dxg::AdapterKind::NonRender,
+            raw_type_flags: 0,
+            dedicated_video_memory_bytes: 0,
+            dedicated_system_memory_bytes: 0,
+            shared_system_memory_bytes: 0,
+            claims_physical_vram: false,
+        },
+        ramshared_dxg::AdapterTopology {
+            adapter_luid: ramshared_dxg::AdapterLuid { low: 2, high: 0 },
+            adapter_namespace: ramshared_dxg::AdapterLuidNamespace::WslGuest,
+            adapter_interface_id: None,
+            description: Some("ambiguous".into()),
+            kind: ramshared_dxg::AdapterKind::Ambiguous,
+            raw_type_flags: 0,
+            dedicated_video_memory_bytes: 0,
+            dedicated_system_memory_bytes: 0,
+            shared_system_memory_bytes: 0,
+            claims_physical_vram: false,
+        },
+        ramshared_dxg::AdapterTopology {
+            adapter_luid: ramshared_dxg::AdapterLuid { low: 3, high: 0 },
+            adapter_namespace: ramshared_dxg::AdapterLuidNamespace::WslGuest,
+            adapter_interface_id: None,
+            description: Some("hw-render".into()),
+            kind: ramshared_dxg::AdapterKind::HardwareRender,
+            raw_type_flags: 1,
+            dedicated_video_memory_bytes: 512 * 1024 * 1024,
+            dedicated_system_memory_bytes: 0,
+            shared_system_memory_bytes: 0,
+            claims_physical_vram: false,
+        },
+        ramshared_dxg::AdapterTopology {
+            adapter_luid: ramshared_dxg::AdapterLuid { low: 4, high: 0 },
+            adapter_namespace: ramshared_dxg::AdapterLuidNamespace::WslGuest,
+            adapter_interface_id: None,
+            description: Some("discrete".into()),
+            kind: ramshared_dxg::AdapterKind::Discrete,
+            raw_type_flags: 1,
+            dedicated_video_memory_bytes: 4 * 1024 * 1024 * 1024,
+            dedicated_system_memory_bytes: 0,
+            shared_system_memory_bytes: 0,
+            claims_physical_vram: false,
+        },
+    ];
+    let best_d = classify_dxg_topologies(&all_topos);
+    assert!(matches!(
+        best_d,
+        Observation::Measured(D3d12Observation {
+            adapter_kind: ObservedAdapterKind::Discrete,
+            ..
+        })
+    ));
+    let mut cuda_ok = gpu_unknown();
+    cuda_ok.status = Status::Ok;
+    assert_eq!(
+        classify_with_d3d12(cuda_ok.clone(), Observation::Unknown, best_d.clone()).kind,
+        Observation::Measured(GpuProviderKind::Cuda)
+    );
+    assert_eq!(
+        classify_with_d3d12(
+            gpu_unknown(),
+            Observation::Measured(GpuProviderKind::Vulkan),
+            best_d
+        )
+        .kind,
+        Observation::Measured(GpuProviderKind::Vulkan)
+    );
+    assert_eq!(
+        classify_with_d3d12(
+            gpu_unknown(),
+            Observation::Measured(GpuProviderKind::SoftwareAdapter),
+            Observation::Unknown
+        )
+        .kind,
+        Observation::Measured(GpuProviderKind::SoftwareAdapter)
+    );
+    assert_eq!(
+        classify_with_d3d12(gpu_unknown(), Observation::Unknown, Observation::Unknown).kind,
+        Observation::Unknown
+    );
+    let _ =
+        crate::readiness::d3d12_probe::probe_gpu_provider_with_d3d12(cuda_ok, Observation::Unknown);
 }
 
 #[path = "admission_and_recommendations.rs"]

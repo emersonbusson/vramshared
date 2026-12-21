@@ -12,11 +12,10 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use ramshared_block::platform::{PlatformKind, probe_platform};
-use ramshared_tier::memory_headroom::{HostSample, HostScope, MemorySample};
+use ramshared_tier::memory_headroom::{HostSample, HostScope};
 use rustix::fs::{
     AtFlags, FileType, Gid, Mode, OFlags, Uid, fchmod, fchown, fstat, openat, renameat, statat,
     unlinkat,
@@ -26,20 +25,10 @@ use rustix::process::{geteuid, getpid};
 use super::package_source::stream::MemoryObservation;
 use super::transition_custody::{open_directory_no_follow, validate_directory, validate_regular};
 use super::{CustomerError, CustomerReason, CustomerState};
-use crate::bounded_process::run_capture_command;
 use crate::installed_image::sha256_reader;
-
-const WSL_HOST_MEM_REFRESH_MS: u64 = 2_000;
-const WSL_HOST_MEM_FRESH_CAP_MS: u64 = 4_000;
-const WSL_HOST_MEM_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const WSL_HOST_MEM_MAX_STDOUT: usize = 4096;
-const POWERSHELL_BIN: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
-const WSL_HOST_MEM_PS_CMD: &str = "$os=Get-CimInstance Win32_OperatingSystem;\
-$p=Get-CimInstance Win32_PerfRawData_PerfOS_Memory;\
-[pscustomobject]@{total_bytes=[uint64]$os.TotalVisibleMemorySize*1024;\
-available_bytes=[uint64]$os.FreePhysicalMemory*1024;\
-commit_total_bytes=[uint64]$p.CommittedBytes;\
-commit_limit_bytes=[uint64]$p.CommitLimit}|ConvertTo-Json -Compress";
+use crate::runtime::host_memory::{
+    WSL_HOST_MEM_PROBE_TIMEOUT, WSL_HOST_MEM_REFRESH_MS, observe_host, unix_time_ms,
+};
 
 pub(super) type Identity = (u64, u64);
 
@@ -329,78 +318,20 @@ pub(super) fn verify_backed_up_regular(
     Ok(())
 }
 
-fn unix_time_ms() -> Option<u64> {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_millis(),
-    )
-    .ok()
-}
-
+#[cfg(test)]
 pub(super) fn parse_windows_host_memory_json(
     bytes: &[u8],
     sampled_at_unix_ms: u64,
 ) -> Option<HostSample> {
-    if sampled_at_unix_ms == 0 {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let total_bytes = val.get("total_bytes")?.as_u64()?;
-    let available_bytes = val.get("available_bytes")?.as_u64()?;
-    let commit_total_bytes = val.get("commit_total_bytes")?.as_u64()?;
-    let commit_limit_bytes = val.get("commit_limit_bytes")?.as_u64()?;
-    if total_bytes == 0
-        || available_bytes > total_bytes
-        || commit_limit_bytes == 0
-        || commit_total_bytes > commit_limit_bytes
-    {
-        return None;
-    }
-    Some(HostSample {
-        physical: MemorySample {
-            total_bytes,
-            available_bytes,
-            sampled_at_unix_ms,
-        },
-        commit_total_bytes,
-        commit_limit_bytes,
-    })
-}
-
-fn run_single_windows_host_memory_probe() -> Option<(HostSample, u64)> {
-    let started_ms = unix_time_ms()?;
-    let mut cmd = Command::new(POWERSHELL_BIN);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        WSL_HOST_MEM_PS_CMD,
-    ]);
-    let out = run_capture_command(
-        &mut cmd,
-        "wsl2 clean-install host memory probe",
-        WSL_HOST_MEM_PROBE_TIMEOUT,
-        WSL_HOST_MEM_MAX_STDOUT,
-        |_| {},
+    crate::runtime::host_memory::parse_windows_host_memory_json(
+        bytes,
+        sampled_at_unix_ms,
+        sampled_at_unix_ms,
     )
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sample = parse_windows_host_memory_json(&out.stdout, started_ms)?;
-    let elapsed_ms = unix_time_ms()?.saturating_sub(started_ms);
-    Some((sample, elapsed_ms))
 }
 
 fn probe_windows_host_memory_now() -> Option<HostSample> {
-    let (sample, elapsed_ms) = run_single_windows_host_memory_probe()?;
-    if elapsed_ms < WSL_HOST_MEM_FRESH_CAP_MS {
-        return Some(sample);
-    }
-    let (warm_sample, warm_elapsed) = run_single_windows_host_memory_probe()?;
-    (warm_elapsed < WSL_HOST_MEM_FRESH_CAP_MS).then_some(warm_sample)
+    observe_host(Instant::now() + WSL_HOST_MEM_PROBE_TIMEOUT).ok()
 }
 
 /// Bounded clean-install WSL2 host memory observer that preserves exact capture timestamps.
@@ -446,8 +377,10 @@ impl WslInstallHostMemoryCache {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::runtime::host_memory::POWERSHELL_BIN;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
+    use std::time::Duration;
 
     struct Fixture(PathBuf);
     impl Drop for Fixture {

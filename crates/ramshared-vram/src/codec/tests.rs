@@ -39,7 +39,7 @@ impl VramProvider for RawOnlyProvider {
     }
 }
 
-/// `codec_bounds_reject_overflow` — DT-4 / RF-6.
+/// `codec_bounds_reject_overflow` — contract requirement / contract requirement.
 ///
 /// Every offset-plus-length calculation is checked before any provider
 /// call. A span or reservation that overflows its allocation or its slab
@@ -80,7 +80,7 @@ fn codec_bounds_reject_overflow() {
             .is_err()
     );
 
-    // Alignments must be non-zero powers of two (DT-4).
+    // Alignments must be non-zero powers of two.
     assert!(CodecAlignments::byte().validate().is_ok());
     assert!(
         CodecAlignments {
@@ -100,7 +100,7 @@ fn codec_bounds_reject_overflow() {
     );
 }
 
-/// `unsupported_provider_is_raw_only` — RF-7 / DT-2.
+/// `unsupported_provider_is_raw_only` — contract requirement / contract requirement.
 ///
 /// A provider that does not implement the optional codec capability stays
 /// raw-only: `cache_codec` returns `None` and the raw path is what serves.
@@ -119,12 +119,12 @@ fn unsupported_provider_is_raw_only() {
     assert!(default_is_none(&provider));
 
     // A raw-only provider never allocates on demand either: the physical
-    // target of zero must not create slabs (DT-5). Here the provider
+    // target of zero must not create slabs. Here the provider
     // itself refuses allocation, which is the same fail-safe shape.
     assert!(provider.alloc(2 * 1024 * 1024).is_err());
 
     // The capability is opt-in and off by default; nothing in the codec
-    // module turns it on (DT-9).
+    // module turns it on.
     assert_eq!(CodecId::Raw.as_str(), "raw");
 }
 
@@ -223,7 +223,7 @@ impl VramMemory for HostSlab {
     }
 }
 
-/// `fake_codec_roundtrip_is_byte_exact` — ITEM-1 / DT-7.
+/// `fake_codec_roundtrip_is_byte_exact` — verification item / contract requirement.
 ///
 /// The deterministic fake codec reproduces its input exactly for both
 /// compressible and incompressible data, and the incompressible branch is
@@ -290,7 +290,7 @@ fn fake_codec_roundtrip_is_byte_exact() {
         .expect("compress call");
     assert_eq!(refused[0].status, CodecStatus::Incompressible);
 
-    // Byte-exact round trip through checksum then decode (DT-7 order).
+    // Byte-exact round trip through checksum then decode.
     let spans = [
         VramSpan::new(zeros_out.offset, results[0].encoded_len, max_zeros).expect("span0"),
         VramSpan::new(noise_out.offset, results[1].encoded_len, max_noise).expect("span1"),
@@ -316,7 +316,7 @@ fn fake_codec_roundtrip_is_byte_exact() {
     assert_eq!(decoded[1], noise);
 }
 
-/// `fake_codec_checksum_mismatch_refuses_before_decode` — DT-7.
+/// `fake_codec_checksum_mismatch_refuses_before_decode` — contract requirement.
 ///
 /// The stored-payload checksum is computed on the provider and compared
 /// before the decoder is invoked. A mismatch must leave the decode counter

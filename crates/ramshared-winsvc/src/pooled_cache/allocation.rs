@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/pooled_cache/allocation.rs
 //! Deterministic host VRAM admission, priority lending, and adapter placement custody.
-//! SPEC: the protocol specification §DT-7, §DT-8, §DT-9.
 
 use std::time::{Duration, Instant};
 
@@ -171,7 +170,7 @@ impl PoolAdmission {
         Ok(())
     }
 
-    /// Compute exact DT-7 eligible growth bytes from a fresh adapter & host sample.
+    /// Compute exact contract requirement eligible growth bytes from a fresh adapter & host sample.
     pub fn eligible_growth_bytes(
         &self,
         obs: &AdapterObservation,
@@ -213,7 +212,7 @@ impl PoolAdmission {
         Ok(cap_headroom.min(live_free))
     }
 
-    /// Charge the full requested allocation in-flight before worker submission (DT-7/DT-8).
+    /// Charge the full requested allocation in-flight before worker submission.
     pub fn try_charge(
         &mut self,
         role: CacheGuestRole,
@@ -268,7 +267,7 @@ impl PoolAdmission {
         }
     }
 
-    /// Move in-flight or committed bytes into quarantine; never freed until context exit (DT-9).
+    /// Move in-flight or committed bytes into quarantine; never freed until context exit.
     pub fn quarantine_uncertain(&mut self, in_flight: u64, wsl: u64, secondary: u64) {
         let f = in_flight.min(self.in_flight_bytes);
         let w = wsl.min(self.charged_wsl_bytes);

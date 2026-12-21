@@ -12,6 +12,114 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Portuguese display strings for the interactive menu and lifecycle panel.
+pub(crate) mod pt_br {
+    pub(crate) const TOP_TITLE: &str = "Painel ao Vivo (top)";
+    pub(crate) const TOP_SUMMARY: &str = "RAM, ZRAM, cache GPU VRAM e SSD em tempo real";
+    pub(crate) const TOP_DETAIL: &str = "Abre o painel interativo de telemetria no idioma ativo. Acompanhe em tempo real a compressão ZRAM (Tier 1), o cache GPU VRAM (Tier 2), o transbordo SSD (Tier 3) e PSI. Teclas: [p] pressão, [d] detalhes, [?] glossário, [l] idioma, [q] voltar.";
+    pub(crate) const TOP_WHEN: &str = "Mantenha aberto durante cargas pesadas, instalação ou estresse para acompanhar RAM/VRAM/SSD ao vivo.";
+    pub(crate) const STATUS_TITLE: &str = "Status da Cascata";
+    pub(crate) const STATUS_SUMMARY: &str = "Veredito de saúde, tiers ativos, daemon e tabela swap";
+    pub(crate) const STATUS_DETAIL: &str = "Exibe o resumo legível de saúde: veredito geral, fase de proteção, estado e headroom do cache GPU VRAM, os 3 tiers (ZRAM, VRAM/origin, disco fallback), bomba de spill e tabela de swap do kernel. Somente leitura; não altera o sistema.";
+    pub(crate) const STATUS_WHEN: &str = "Execute a qualquer momento para conferir a saúde geral após boot, instalação ou atualização.";
+    pub(crate) const MONITOR_COMPACT_TITLE: &str = "Captura Compacta";
+    pub(crate) const MONITOR_COMPACT_SUMMARY: &str =
+        "Amostra única de telemetria sem abrir tela cheia";
+    pub(crate) const MONITOR_COMPACT_DETAIL: &str = "Coleta uma amostra compacta em texto simples com RAM do host, uso de swap, residência no cache GPU e latência, retornando na hora. Ideal para checagem rápida ou colar em diagnósticos.";
+    pub(crate) const MONITOR_COMPACT_WHEN: &str = "Use para checagem instantânea em uma linha ou para colar telemetria em logs e diagnósticos.";
+    pub(crate) const CHECK_TITLE: &str = "Verificação Preflight";
+    pub(crate) const CHECK_SUMMARY: &str =
+        "Verifica módulos do kernel, GPU CUDA/dxg, sysctl e cota";
+    pub(crate) const CHECK_DETAIL: &str = "Audita a prontidão do Linux/WSL2 em SWAP, IO_URING, NBD, ZRAM, /dev/dxg, libcuda, nvidia-smi, parâmetros sysctl de VM e headroom de admissão VRAM. Use antes de instalar ou após atualizar kernel/driver.";
+    pub(crate) const CHECK_WHEN: &str = "Rode antes da primeira instalação ou após atualizar o kernel WSL2, driver NVIDIA ou Windows.";
+    pub(crate) const DOCTOR_TITLE: &str = "Diagnóstico (doctor)";
+    pub(crate) const DOCTOR_SUMMARY: &str = "Relatório preflight com recomendações práticas";
+    pub(crate) const DOCTOR_DETAIL: &str = "Executa a auditoria preflight completa e adiciona próximos passos priorizados para a plataforma Linux/WSL2, transporte GPU e postura de cascata detectados. Somente leitura.";
+    pub(crate) const DOCTOR_WHEN: &str = "Rode quando `status` ou `check` indicar alerta e você quiser os passos exatos de correção.";
+    pub(crate) const SERVICE_STATUS_TITLE: &str = "Política de Boot";
+    pub(crate) const SERVICE_STATUS_SUMMARY: &str =
+        "Mostra o estado de ativação no boot das units systemd";
+    pub(crate) const SERVICE_STATUS_DETAIL: &str = "Consulta se ramshared-cascade, ramshared-supervisor e ramshared-host-gate iniciam automaticamente no boot. Verificação somente leitura; nunca inicia, para ou edita units.";
+    pub(crate) const SERVICE_STATUS_WHEN: &str =
+        "Confirme se a cascata de 3 tiers está configurada para subir automaticamente no boot.";
+    pub(crate) const RECOVER_STATUS_TITLE: &str = "Estado de Recuperação";
+    pub(crate) const RECOVER_STATUS_SUMMARY: &str =
+        "Consulta workloads pausados e registro de recuperação";
+    pub(crate) const RECOVER_STATUS_DETAIL: &str = "Lê o registro do supervisor de workloads para informar se algum processo gerenciado foi pausado sob pressão severa ou aguarda retomada pelo operador. Somente leitura.";
+    pub(crate) const RECOVER_STATUS_WHEN: &str =
+        "Consulte após um pico severo de memória para ver se o supervisor pausou algum workload.";
+    pub(crate) const CONFIG_SHOW_TITLE: &str = "Ver Configuração";
+    pub(crate) const CONFIG_SHOW_SUMMARY: &str =
+        "Exibe o perfil ativo de recursos RAM, ZRAM e VRAM";
+    pub(crate) const CONFIG_SHOW_DETAIL: &str = "Exibe o perfil ativo de configuração do RamShared, limites configurados de ZRAM e cota VRAM, margens de segurança e fronteiras de hardware detectadas. Somente leitura.";
+    pub(crate) const CONFIG_SHOW_WHEN: &str =
+        "Revise o tamanho ativo do ZRAM, a reserva de VRAM e os discos SSD de origem descobertos.";
+    pub(crate) const CONFIG_PLAN_TITLE: &str = "Plano de Configuração";
+    pub(crate) const CONFIG_PLAN_SUMMARY: &str =
+        "Simula o plano de dimensionamento sem aplicar mudanças";
+    pub(crate) const CONFIG_PLAN_DETAIL: &str = "Calcula uma simulação de dimensionamento recomendado para capacidade ZRAM, cota de cache GPU VRAM e margem de segurança conforme a RAM e GPU atuais. Não grava arquivos.";
+    pub(crate) const CONFIG_PLAN_WHEN: &str =
+        "Simule tamanhos recomendados antes de mudar RAM do WSL2, GPU ou disco SSD de origem.";
+    pub(crate) const DOWN_PLAN_TITLE: &str = "Plano de Desligamento";
+    pub(crate) const DOWN_PLAN_SUMMARY: &str =
+        "Verifica headroom de swapoff antes de parar os tiers";
+    pub(crate) const DOWN_PLAN_DETAIL: &str = "Calcula RAM disponível, reserva de segurança, margem e eventual déficit para provar se `ramshared down` consegue drenar o swap sem risco de OOM ou travamento. Requer root para ler o binding.";
+    pub(crate) const DOWN_PLAN_WHEN: &str =
+        "Sempre confira antes de executar [x] Desligamento Seguro com páginas ativas em swap.";
+    pub(crate) const STRESS_DEMO_TITLE: &str = "Teste de Estresse Seguro";
+    pub(crate) const STRESS_DEMO_SUMMARY: &str =
+        "Rampa curta e limitada de memória (20%->35%, piso 512 MiB)";
+    pub(crate) const STRESS_DEMO_DETAIL: &str = "Executa uma rampa curta e limitada de memória (20% a 35% em passos de 5%, 5s de retenção, 3s de drenagem) com piso estrito de 512 MiB de RAM livre para testar a cascata com segurança. Exige confirmação [y].";
+    pub(crate) const STRESS_DEMO_WHEN: &str =
+        "Valide ao vivo a compressão ZRAM, acertos no cache VRAM e leitura bit-exata com SHA-256.";
+    pub(crate) const DOWN_TITLE: &str = "Desligamento Seguro (down)";
+    pub(crate) const DOWN_SUMMARY: &str =
+        "Parada ordenada swapoff-first de todos os tiers gerenciados";
+    pub(crate) const DOWN_DETAIL: &str = "Executa a drenagem segura swapoff-first de todos os dispositivos gerenciados antes de encerrar o ramsharedd, evitando travamento por ghost swap. Consulte [p] Plano de Desligamento antes. Requer root e [y].";
+    pub(crate) const DOWN_WHEN: &str =
+        "Pare a cascata com segurança antes de manutenção, desinstalação ou troca do disco SSD.";
+    pub(crate) const UPDATE_TITLE: &str = "ATUALIZAÇÃO";
+    pub(crate) const AUTO_UPDATE_STATUS_TITLE: &str = "Status de Auto-Update";
+    pub(crate) const AUTO_UPDATE_STATUS_SUMMARY: &str =
+        "Mostra política do atualizador assinado e versão ativa";
+    pub(crate) const AUTO_UPDATE_STATUS_DETAIL: &str = "Mostra a versão instalada, a postura do timer do atualizador de pacotes assinados com OpenPGP e eventual atualização pendente, sem baixar pacotes nem reiniciar serviços.";
+    pub(crate) const AUTO_UPDATE_STATUS_WHEN: &str = "Verifique a política OpenPGP e confira se há um novo pacote assinado aguardando instalação.";
+    pub(crate) const BUILD_INFO_TITLE: &str = "Versão e Build";
+    pub(crate) const BUILD_INFO_SUMMARY: &str =
+        "Imprime versão do binário, commit git e procedência";
+    pub(crate) const BUILD_INFO_DETAIL: &str = "Exibe a versão semântica exata, arquitetura alvo, commit git e procedência de compilação. Use para auditar BINARY_MATCH entre o binário instalado e o daemon ativo.";
+    pub(crate) const BUILD_INFO_WHEN: &str =
+        "Audite a versão exata instalada, commit git e procedência do binário após atualizar.";
+    pub(crate) const HELP_TITLE: &str = "Referência CLI Completa";
+    pub(crate) const HELP_SUMMARY: &str = "Exibe a sintaxe estática de `ramshared --help`";
+    pub(crate) const HELP_DETAIL: &str = "Exibe a referência completa e verificada de todos os subcomandos, flags e fluxos do RamShared para scripts, units systemd e automação não interativa.";
+    pub(crate) const HELP_WHEN: &str =
+        "Consulte flags exatas da CLI para scripts shell, pipelines CI ou arquivos systemd.";
+    pub(crate) const REGULAR_USER: &str = "✓ usuário comum";
+    pub(crate) const CASCADE_ARCHITECTURE: &str = "ARQUITETURA DA CASCATA";
+    pub(crate) const CONFIRM_TITLE: &str = " Confirmar Ação ";
+    pub(crate) const CONFIRM_WARNING: &str =
+        "Esta ação altera pressão de memória ou o estado ativo da cascata:";
+    #[cfg(test)]
+    pub(crate) const EXPECTED_CONFIRM: &str = "Confirmar Ação";
+    pub(crate) const NOT_INSTALLED: &str = "NÃO INSTALADO";
+    pub(crate) const SETUP_REQUIRED: &str = "configuração pendente";
+    pub(crate) const OPERATION_RUNNING: &str = "operação em execução";
+    pub(crate) const PREINSTALL_STATUS: &str =
+        "AGORA O RamShared ainda não está instalado — RAM do guest e swap base seguem ao vivo.";
+    pub(crate) const SETUP_ACTION: &str =
+        "AÇÃO Rode 'ramshared menu' ou 'sudo ramshared install --plan' para configurar.";
+    pub(crate) const START_ACTION: &str =
+        "AÇÃO Rode 'ramshared menu' ou 'sudo systemctl start ramshared-cascade' para ativar.";
+    pub(crate) const WAIT_ACTION: &str =
+        "AÇÃO Aguarde a operação terminar — pressione [q] para sair do monitor.";
+    pub(crate) const CACHE_WAITING: &str = " Cache VRAM: aguardando a operação";
+    #[cfg(test)]
+    pub(crate) const EXPECTED_PREINSTALL: &str = "NÃO INSTALADO — configuração pendente";
+    #[cfg(test)]
+    pub(crate) const EXPECTED_MISSING: &str = "não medido";
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Language {
     #[default]
@@ -518,6 +626,10 @@ pub fn pressure_label(language: Language, class: &str) -> &'static str {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DashboardPhrase {
     CheckCacheOrigin,
+    PooledCacheLabel,
+    PooledOriginOnly,
+    PooledEpoch,
+    IndependentGpuCacheLabel,
     ZeroToPeak,
     CumulativeSamples,
     CacheLegend,
@@ -556,6 +668,14 @@ pub(super) fn dashboard_phrase(language: Language, phrase: DashboardPhrase) -> &
         (Language::PtBr, DashboardPhrase::CheckCacheOrigin) => {
             "Confira os estados do cache e da origem acima."
         }
+        (Language::En, DashboardPhrase::PooledCacheLabel) => "VRAM pool",
+        (Language::PtBr, DashboardPhrase::PooledCacheLabel) => "Pool de VRAM",
+        (Language::En, DashboardPhrase::PooledOriginOnly) => "origin only",
+        (Language::PtBr, DashboardPhrase::PooledOriginOnly) => "somente origem",
+        (Language::En, DashboardPhrase::PooledEpoch) => "epoch",
+        (Language::PtBr, DashboardPhrase::PooledEpoch) => "época",
+        (Language::En, DashboardPhrase::IndependentGpuCacheLabel) => "Independent GPU cache",
+        (Language::PtBr, DashboardPhrase::IndependentGpuCacheLabel) => "Cache GPU independente",
         (Language::En, DashboardPhrase::ZeroToPeak) => "0–peak",
         (Language::PtBr, DashboardPhrase::ZeroToPeak) => "0–pico",
         (Language::En, DashboardPhrase::CumulativeSamples) => {
@@ -718,6 +838,14 @@ pub(super) fn operation_phase_label(language: Language, phase: &str) -> &str {
         (Language::PtBr, "zram_bind") => "vinculando writeback do zram",
         (Language::En, "prepare_storage") => "preparing storage backend",
         (Language::PtBr, "prepare_storage") => "preparando armazenamento",
+        (Language::En, "verify_release") => "verifying signed release",
+        (Language::PtBr, "verify_release") => "verificando release assinado",
+        (Language::En, "quiesce_runtime") => "quiescing active cascade",
+        (Language::PtBr, "quiesce_runtime") => "pausando cascata ativa com segurança",
+        (Language::En, "stage_release") => "staging binaries & systemd units",
+        (Language::PtBr, "stage_release") => "instalando binários e serviços systemd",
+        (Language::En, "activate_cascade") => "activating 3-tier cascade",
+        (Language::PtBr, "activate_cascade") => "ativando cascata de 3 tiers",
         (Language::En, "commit_config") => "committing configuration",
         (Language::PtBr, "commit_config") => "gravando configuração",
         (Language::En, "verify") => "verifying state",

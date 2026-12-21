@@ -76,7 +76,7 @@ impl BootHost for SystemBootHost {
 impl SystemBootHost {
     /// One fresh observation for [`ramshared_tier::nbd_readiness::evaluate_product`].
     ///
-    /// DT-2: the policy lives in `nbd_readiness`; this only gathers facts.
+    /// contract requirement: the policy lives in `nbd_readiness`; this only gathers facts.
     /// Anything that cannot be measured safely is `Gate::Unknown` /
     /// `CapacitySample::Unknown`, which `evaluate_product` refuses — never a
     /// silent success (invariant checksecurity checklist).
@@ -97,7 +97,7 @@ impl SystemBootHost {
         let capacity = observe_lower_tier_capacity(&current);
         let daemon_match = observe_daemon_binary_match(&current, daemon_running);
 
-        // The CLI's own identity is a boot property (RF-8) checked outside the
+        // The CLI's own identity is a boot property checked outside the
         // daemon-scoped `binary_match` field: `evaluate_product` models the
         // daemon, `boot` also has to prove the running CLI is the sealed one.
         if let Gate::Fail = cli_match {
@@ -131,7 +131,7 @@ impl SystemBootHost {
             vram_bytes: config
                 .vram_mib
                 .saturating_mul(ramshared_tier::nbd_readiness::MIB_BYTES),
-            // Read-only classification: approval is a separate later gate (RF-9)
+            // Read-only classification: approval is a separate later gate
             // and `boot` must not ask `evaluate_product` to authorize the
             // mutation it has not yet reached.
             operation: Operation::ReadOnly,
@@ -183,7 +183,7 @@ pub(super) fn sealed_digest(current: &Path, member: &str) -> Option<String> {
     use crate::release_identity::{SHA256SUMS_FILE, read_regular_text};
     // Same regular-file rule as the manifest re-verification: a symlinked
     // `SHA256SUMS` is not a sealed manifest, and following one here while
-    // `sha256_file` refuses it would be the DT-12 dual-predicate again.
+    // `sha256_file` refuses it would be the contract requirement dual-predicate again.
     let manifest = read_regular_text(&current.join(SHA256SUMS_FILE))?;
     for line in manifest.lines() {
         let mut parts = line.split_whitespace();
@@ -256,7 +256,7 @@ pub(super) fn observe_daemon_binary_match(
 /// pointing at release B is `Fail`. That is the selector half of
 /// `nbd_readiness::ProductInput::release_gate`; the manifest half is the
 /// `SHA256SUMS` seal. Binary-level equality is the separate `BINARY_MATCH`
-/// gate (RF-2/RF-8).
+/// gate.
 pub(super) fn observe_release_gate(
     current: &Path,
     running_release: &str,
@@ -264,7 +264,7 @@ pub(super) fn observe_release_gate(
     use ramshared_tier::nbd_readiness::Gate;
     // The same reader [`sealed_release_identity`] uses. A `RELEASE_VERSION` the
     // sealed reader refuses must not be laundered into a Pass by a more
-    // permissive second reader (DT-10): that is how a malformed file matched
+    // permissive second reader: that is how a malformed file matched
     // the crate-semver fallback and gated an unverified identity.
     let Some(version) = crate::release_identity::read_release_version(current) else {
         return Gate::Unknown;
@@ -275,7 +275,7 @@ pub(super) fn observe_release_gate(
     // Presence means a regular file, the same predicate `sealed_digest` and
     // `sha256_file` apply. `fs::metadata` follows symlinks, so a symlinked
     // seal would have counted as present here and been refused everywhere the
-    // manifest is actually verified (DT-12).
+    // manifest is actually verified.
     if !crate::release_identity::is_regular_file(
         &current.join(crate::release_identity::SHA256SUMS_FILE),
     ) {
@@ -298,9 +298,9 @@ pub(crate) fn observe_lower_tier_capacity(
 ) -> ramshared_tier::nbd_readiness::CapacitySample {
     use ramshared_tier::nbd_readiness::{CapacitySample, LowerTierSink};
     // The lower-tier sink binding (`NBD_LOWER_SINK*`) is owned by
-    // `nbd-product-preflight.sh` (DT-3) and lives in the sealed release's
+    // `nbd-product-preflight.sh` and lives in the sealed release's
     // `cascade.conf.example`, which is where the installer writes it and where
-    // DT-3 validates it. It is never in `/etc/ramshared/cascade.conf`: that
+    // contract requirement validates it. It is never in `/etc/ramshared/cascade.conf`: that
     // file is host sizing policy, and `parse_cascade_conf` ignores exactly
     // these keys for that reason. `boot` does not invent a sink — it consumes
     // the bound one and measures its free capacity. Without an exact binding
@@ -319,7 +319,7 @@ pub(crate) fn observe_lower_tier_capacity(
     let Some(sink) = conf_value(&raw, "NBD_LOWER_SINK") else {
         return CapacitySample::Unknown;
     };
-    // DT-3 owns the filesystem block size of the bound sink; the capacity
+    // contract requirement owns the filesystem block size of the bound sink; the capacity
     // formula's alignment must be that same number, not a second constant.
     let Some(alignment) = conf_value(&raw, "NBD_LOWER_SINK_FS_BLOCK_BYTES")
         .and_then(|value| value.parse::<u64>().ok())
@@ -389,12 +389,12 @@ pub(super) fn sha256_path(path: &Path) -> Result<String, &'static str> {
 /// --dirty --tags` into `RELEASE_VERSION`, `install-cascade-boot.sh` names
 /// `/opt/ramshared/releases/<that>` and mints `activate:<that>`, and
 /// `scripts/safety/cascade-up.sh` mints the same token from the release
-/// directory name (DT-4).
+/// directory name.
 ///
 /// This used to return `CARGO_PKG_VERSION`, so it was compared against the
 /// bundle identity as if the two namespaces were one. Every real sealed
 /// install then refused `RELEASE_GATE_FAILED` (identity gate) and
-/// `APPROVAL_STALE_VERSION` (approval gate) — the two gates RF-9 and RF-2
+/// `APPROVAL_STALE_VERSION` (approval gate) — the two gates contract requirement and contract requirement
 /// exist to protect.
 ///
 /// Outside a sealed bundle (tests, `target/`) this falls back to the crate

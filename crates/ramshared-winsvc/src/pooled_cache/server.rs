@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/pooled_cache/server.rs
 //! Live Windows `AF_HYPERV` RSCP v1 pooled cache server and dedicated GPU scheduler loop.
-//! SPEC: the protocol specification §DT-3, §DT-4, §DT-7, §DT-8, §DT-10.
 
 pub mod config;
 pub mod hyperv;

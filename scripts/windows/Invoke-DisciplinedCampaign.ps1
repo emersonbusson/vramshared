@@ -17,7 +17,7 @@
   Password: env RAMSHARED_DRILL_PASSWORD (never hardcode in git).
 
 .NOTES
-  Does NOT claim ITEM-8 PASS without DT-21 residency. Missing WDK/link.exe = SKIP.
+  Does NOT claim verification item PASS without contract requirement residency. Missing WDK/link.exe = SKIP.
 #>
 [CmdletBinding()]
 param(
@@ -103,7 +103,7 @@ $inv = Invoke-Command -Session $sess -ScriptBlock {
 }
 Rec "inventory" "INFO" ($inv | ConvertTo-Json -Compress) $inv.FreeGB
 
-# #13: DT-21 fail path must not silent-pass
+# #13: contract requirement fail path must not silent-pass
 $kpd = Invoke-Command -Session $sess -ScriptBlock {
     New-Item -ItemType Directory -Force -Path C:\ramshared\artifacts\kernel-page-drill | Out-Null
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ramshared\scripts\windows\Invoke-KernelPageDrill.ps1 `
@@ -141,7 +141,7 @@ $meas = Invoke-Command -Session $sess -ScriptBlock {
         -Runs 3 -LoadTag idle -ArtifactDir C:\ramshared\artifacts\measure 2>&1 | Out-String
     [pscustomobject]@{ Exit = $LASTEXITCODE; Out = $out }
 }
-if ($meas.Exit -eq 0) { Rec "measure-n3-idle" "PASS" "ITEM-9" $meas.Exit } else { Rec "measure-n3-idle" "FAIL" "measure" $meas.Exit }
+if ($meas.Exit -eq 0) { Rec "measure-n3-idle" "PASS" "verification item" $meas.Exit } else { Rec "measure-n3-idle" "FAIL" "measure" $meas.Exit }
 
 $rev = Invoke-Command -Session $sess -ScriptBlock {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ramshared\scripts\windows\Invoke-RevokeDrill.ps1 `

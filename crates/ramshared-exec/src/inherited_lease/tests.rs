@@ -14,18 +14,25 @@ struct Fixture(std::path::PathBuf);
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("local/tests/inherited_lease")
-            .join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::SeqCst)
-            ));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        // A 9p checkout can have writable ancestors. Keep real lease checks
+        // intact by preferring the per-user runtime directory for fixtures.
+        let uid = rustix::process::geteuid().as_raw();
+        let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+        let base = if runtime.is_dir() {
+            runtime
+        } else {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        };
+        let root = base.join(format!(
+            "ramshared-lease-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         Self(root)
     }
     fn path(&self) -> std::path::PathBuf {

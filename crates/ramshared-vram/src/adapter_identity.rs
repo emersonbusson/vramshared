@@ -85,7 +85,7 @@ impl GpuAdapterIdentity {
     /// A stable UUID or explicit Windows LUID from a supported driver backend.
     /// Shape is not proof that an adapter exists or has allocation authority.
     pub fn is_stable_driver_identity(&self) -> bool {
-        if !matches!(self.backend.as_str(), "cuda" | "vulkan")
+        if !matches!(self.backend.as_str(), "cuda" | "vulkan" | "d3d12")
             || self
                 .luid
                 .as_deref()
@@ -96,12 +96,15 @@ impl GpuAdapterIdentity {
         {
             return false;
         }
-        let uuid = self.key.len() == 32
-            && self.key.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && self.key.bytes().any(|byte| byte != b'0');
         let luid = self.luid.as_deref().is_some_and(|luid| {
             self.key.strip_prefix("luid:") == Some(luid) && canonical_luid(luid)
         });
+        if self.backend == "d3d12" {
+            return luid && self.node_mask.is_some_and(u32::is_power_of_two);
+        }
+        let uuid = self.key.len() == 32
+            && self.key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && self.key.bytes().any(|byte| byte != b'0');
         uuid || luid
     }
 
@@ -180,6 +183,21 @@ mod tests {
         let mut bad = adapter();
         bad.backend = "unknown".into();
         assert!(!bad.is_stable_driver_identity());
+
+        // D3D12 requires canonical LUID + single-bit node_mask and never claims CUDA UUID.
+        let mut d3d12 = GpuAdapterIdentity {
+            backend: "d3d12".into(),
+            key: "luid:00000000:00242adb".into(),
+            luid: Some("00000000:00242adb".into()),
+            node_mask: Some(1),
+        };
+        assert!(d3d12.is_stable_driver_identity());
+        assert!(d3d12.nvidia_uuid().is_none());
+        assert!(d3d12.resource_profile_key().is_none());
+        d3d12.node_mask = None;
+        assert!(!d3d12.is_stable_driver_identity());
+        d3d12.node_mask = Some(3);
+        assert!(!d3d12.is_stable_driver_identity());
     }
     #[test]
     fn nvidia_uuid_requires_full_cuda_identity_and_keeps_profile_format() {

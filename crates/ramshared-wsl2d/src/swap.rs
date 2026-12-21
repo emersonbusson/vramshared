@@ -5,7 +5,7 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/swap.rs
 //! Tier `swapoff` (DEMOTE path). Extracted from the daemon for reuse by both
-//! transports: NBD (`main.rs`) and the ublk worker DT-3 (`ublk_server.rs`). The
+//! transports: NBD (`main.rs`) and the ublk worker contract requirement (`ublk_server.rs`). The
 //! swapoff runs **outside** of the path serving the swap (separate thread) — Discipline 3
 //! (anti-deadlock): blocking the server during swapoff would hang the swap itself.
 #![allow(unsafe_code)]

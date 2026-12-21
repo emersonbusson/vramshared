@@ -476,7 +476,7 @@ pub(super) fn parse_cli_command(args: &[String]) -> Result<CliCommand, CliParseE
             }
         }
         "ensure-guardian" => {
-            // DT-19, the exact twin of `ensure-origin`: no options, no sizing,
+            // contract requirement, the exact twin of `ensure-origin`: no options, no sizing,
             // no approval token. The host-gate unit runs this before its proof
             // check so a guest-only restart has the sealed producer running.
             if options.is_empty() {
@@ -489,7 +489,7 @@ pub(super) fn parse_cli_command(args: &[String]) -> Result<CliCommand, CliParseE
             }
         }
         "boot" => {
-            // DT-1 / DT-7: `boot` is the single native bootstrap verb and takes
+            // contract requirement / contract requirement: `boot` is the single native bootstrap verb and takes
             // no options. Unknown flags (including deploy-shaped ones) are
             // refused by the parser before any gate runs; `parse_boot_invocation`
             // is the in-depth backstop inside `boot` itself.
@@ -517,10 +517,10 @@ pub(super) fn parse_cli_command(args: &[String]) -> Result<CliCommand, CliParseE
                 options: options.to_vec(),
             }),
         },
-        // RF-1/RF-6: one exact fallback target, attended. The parser refuses
+        // contract requirement/contract requirement: one exact fallback target, attended. The parser refuses
         // `--force`, `--all`, `--yes` and `-a` by not implementing them.
         "swap-rebalance" => parse_swap_rebalance(options),
-        // DT-3: `release-sync` is the joint-move verb and takes no options. It
+        // contract requirement: `release-sync` is the joint-move verb and takes no options. It
         // moves already-active product units onto the selected release; it is
         // not a start/stop surface and must not grow flags that would make it
         // one.

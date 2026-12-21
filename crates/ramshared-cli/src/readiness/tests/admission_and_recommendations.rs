@@ -8,7 +8,7 @@
 
 use super::*;
 
-/// RF-1 / DT-1: the production composition binds the published sample and
+/// contract requirement / contract requirement: the production composition binds the published sample and
 /// reports its trusted available bytes as headroom, with provenance.
 #[test]
 fn a_published_fresh_sample_reports_driver_reported_headroom() {
@@ -24,7 +24,7 @@ fn a_published_fresh_sample_reports_driver_reported_headroom() {
     assert_eq!(report.capacity.age_ms, Some(500));
 }
 
-/// RF-3 / DT-3: a sample that is present but aged past the freshness window
+/// contract requirement / contract requirement: a sample that is present but aged past the freshness window
 /// is `stale`, never collapsed into `absent`. That distinction is the news
 /// the operator acts on.
 #[test]
@@ -96,7 +96,7 @@ fn a_leftover_document_never_reaches_the_reduction() {
     assert_eq!(refused.capacity.effective_bytes, None);
 }
 
-/// RF-4 / DT-4: `gpu_budget: null` is the daemon's honest never-bound
+/// contract requirement / contract requirement: `gpu_budget: null` is the daemon's honest never-bound
 /// report, not a stale sample and not an alarm.
 #[test]
 fn a_never_bound_budget_reports_absent_without_a_warning() {
@@ -112,7 +112,7 @@ fn a_never_bound_budget_reports_absent_without_a_warning() {
     );
 }
 
-/// RF-7 / DT-7: the rendered line names the authority and the quantity, so
+/// contract requirement / contract requirement: the rendered line names the authority and the quantity, so
 /// it cannot be read as contradicting the adapter inventory above it.
 #[test]
 fn admission_budget_label_names_the_authority_and_headroom() {
@@ -138,7 +138,7 @@ fn admission_budget_label_names_the_authority_and_headroom() {
     );
 }
 
-/// RF-6 / DT-6: adapter inventory from the provider probe is never an
+/// contract requirement / contract requirement: adapter inventory from the provider probe is never an
 /// admission figure. The probe's `total_bytes`/`free_bytes` and the
 /// published sample's headroom are different quantities and never mix.
 #[test]
@@ -181,7 +181,7 @@ fn adapter_inventory_is_never_an_admission_figure() {
     );
 }
 
-/// RF-8 / DT-8: a physical-VRAM surface warns on a bound-but-untrusted
+/// contract requirement / contract requirement: a physical-VRAM surface warns on a bound-but-untrusted
 /// sample and stays silent on an absent one.
 #[test]
 fn physical_vram_surface_warns_on_an_untrusted_but_bound_sample() {
@@ -293,4 +293,147 @@ fn backend_env_permutations_cover_all_branches() {
     assert_eq!(probe_backends(&kernel).nbd_status, Status::Ok);
     let _ = open;
     let _ = gpu_unknown();
+}
+
+#[test]
+fn page_cluster_nonzero_warns_and_recommends_sysctl_profile() {
+    let mut non_optimal = obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::NativeLinux),
+            "6.18.0-generic",
+        ),
+        gpu_vulkan_hardware(),
+        backends_ready(),
+        Observation::Measured(Vec::new()),
+    );
+    non_optimal.sysctl.page_cluster = Some(3);
+    let warned = report_from_observations(non_optimal);
+    assert!(
+        warned
+            .warnings
+            .iter()
+            .any(|w| w.contains("vm.page-cluster")),
+        "expected page-cluster warning: {:?}",
+        warned.warnings
+    );
+    let recs = recommendations_for(&warned);
+    assert!(
+        recs.iter().any(|r| r.contains("vm.page-cluster=0")),
+        "expected sysctl recommendation: {recs:?}"
+    );
+    let json_out = render_json(&warned);
+    assert!(json_out.contains("\"page_cluster\":3"));
+
+    // Legitimate: page_cluster = 0 emits zero page-cluster warning.
+    let optimal = report_from_observations(obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::NativeLinux),
+            "6.18.0-generic",
+        ),
+        gpu_vulkan_hardware(),
+        backends_ready(),
+        Observation::Measured(Vec::new()),
+    ));
+    assert!(
+        !optimal
+            .warnings
+            .iter()
+            .any(|w| w.contains("vm.page-cluster")),
+        "page-cluster=0 must not warn: {:?}",
+        optimal.warnings
+    );
+}
+
+#[test]
+fn readiness_evaluates_sysctl_kernel_and_transport_branches() {
+    // 1. Native Linux + CUDA selects ublk when nbd is unavailable; low min_free_kbytes warns.
+    let mut linux_cuda = obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::NativeLinux),
+            "6.18.0-generic",
+        ),
+        gpu_cuda(),
+        BackendProbe {
+            nbd_status: Status::Fail,
+            nbd_detail: "nbd absent".to_string(),
+            ublk_status: Status::Ok,
+            ublk_detail: "ready".to_string(),
+        },
+        Observation::Measured(Vec::new()),
+    );
+    linux_cuda.sysctl.min_free_kbytes = Some(65_536);
+    linux_cuda.kernel.swap = Some(KernelConfig::Disabled);
+    linux_cuda.kernel.io_uring = Some(KernelConfig::Disabled);
+    let r1 = report_from_observations(linux_cuda);
+    assert_eq!(r1.surface.transport, TransportKind::Ublk);
+    assert!(
+        !r1.blockers.iter().any(|b| b.contains("WSL GPU stack")),
+        "Native Linux CUDA does not require WSL GPU stack"
+    );
+    assert!(
+        r1.blockers
+            .iter()
+            .any(|b| b.contains("CONFIG_SWAP is disabled"))
+    );
+    assert!(
+        r1.warnings
+            .iter()
+            .any(|w| w.contains("CONFIG_IO_URING is disabled"))
+    );
+    assert!(
+        r1.warnings
+            .iter()
+            .any(|w| w.contains("vm.min_free_kbytes is low"))
+    );
+
+    // 2. WSL1 + Unavailable transport + unknown kernel configs + failed CUDA.
+    let mut bad_gpu = gpu_cuda();
+    bad_gpu.status = Status::Fail;
+    bad_gpu.detail = "driver missing".to_string();
+    let mut wsl1_unavail = obs(
+        platform_probe(
+            Observation::Measured(PlatformKind::Wsl1),
+            "4.4.0-19041-Microsoft",
+        ),
+        bad_gpu,
+        BackendProbe {
+            nbd_status: Status::Fail,
+            nbd_detail: "no nbd".to_string(),
+            ublk_status: Status::Fail,
+            ublk_detail: "no ublk".to_string(),
+        },
+        Observation::Unknown,
+    );
+    wsl1_unavail.kernel.swap = None;
+    wsl1_unavail.kernel.io_uring = None;
+    let r2 = report_from_observations(wsl1_unavail);
+    assert_eq!(r2.surface.transport, TransportKind::Unavailable);
+    assert!(r2.blockers.iter().any(|b| b.contains("WSL1")));
+    assert!(r2.blockers.iter().any(|b| b.contains("no block backend")));
+    assert!(r2.blockers.iter().any(|b| b.contains("CUDA unavailable")));
+    assert!(r2.blockers.iter().any(|b| b.contains("/proc/swaps")));
+    assert!(
+        r2.warnings
+            .iter()
+            .any(|w| w.contains("could not confirm CONFIG_SWAP"))
+    );
+    assert!(
+        r2.warnings
+            .iter()
+            .any(|w| w.contains("could not confirm CONFIG_IO_URING"))
+    );
+
+    // 3. Unknown platform emits classification blocker.
+    let r3 = report_from_observations(obs(
+        platform_probe(Observation::Unknown, "unknown-release"),
+        gpu_unknown(),
+        backends_ready(),
+        Observation::Measured(Vec::new()),
+    ));
+    assert!(r3.blockers.iter().any(|b| b.contains("could not classify")));
+    assert!(r3.blockers.iter().any(|b| b.contains("no GPU provider")));
+
+    // 4. Read-only live probe pass returns a well-formed report without mutating host state.
+    let live = run_check();
+    assert!(!live.platform.release.is_empty());
 }

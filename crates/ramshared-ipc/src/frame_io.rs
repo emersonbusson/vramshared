@@ -78,7 +78,7 @@ pub fn read_frame<R: std::io::Read>(
 /// failures, so a truncated frame is never mistaken for a clean empty body.
 ///
 /// Reused by both legacy framed control I/O and fixed-buffer pooled cache I/O
-/// (SPEC: the protocol specification §DT-4).
+/// (Contract: `Documentation/architecture/three-tier-cascade.rst` §contract requirement).
 pub(crate) fn read_exact_checked<R: std::io::Read>(
     r: &mut R,
     buf: &mut [u8],

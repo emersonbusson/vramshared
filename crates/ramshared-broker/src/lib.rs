@@ -8,8 +8,8 @@
 //!
 //!
 //! **Pure library, testable without network/root/GPU**: model types ([`model`]), JSON-lines codec
-//! ([`protocol`], DT-1), and — in ITEM-4 — the slice map and the arbiter (injected clock). The
-//! plumbing (sockets, worker, IO) lives in the `ramsharedd` daemon (crate `ramshared-wsl2d`, ITEM-8).
+//! ([`protocol`], contract requirement), and — in verification item — the slice map and the arbiter (injected clock). The
+//! plumbing (sockets, worker, IO) lives in the `ramsharedd` daemon (crate `ramshared-wsl2d`, verification item).
 #![forbid(unsafe_code)]
 
 pub mod arbiter;

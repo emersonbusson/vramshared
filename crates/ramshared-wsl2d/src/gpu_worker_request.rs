@@ -250,14 +250,27 @@ pub(super) fn parse_isolated_gpu_worker_args(args: &[String]) -> Result<WorkerRe
             }
             "--reserve-floor" => {
                 // Presence is mandatory even though `0` is a legal value
-                // (DT-9 case 3). A missing flag must fail closed rather than
+                //. A missing flag must fail closed rather than
                 // fall back to `GpuWorkerConfig::default()` and silently
-                // undercut the sealed floor (RF-1, RF-5).
+                // undercut the sealed floor.
                 let raw = value()?
                     .parse::<u64>()
                     .map_err(|_| "isolated GPU worker reserve floor is invalid".to_string())?;
                 config.reserve_floor_bytes = raw;
                 reserve_floor_raw = Some(raw);
+            }
+            "--reserve-mode" => {
+                let mode = value()?;
+                match mode.as_str() {
+                    "discrete" => {}
+                    "carveout-igpu" => {
+                        return Err(
+                            "carveout-igpu reserve mode refused: no authenticated host placement authority"
+                                .into(),
+                        );
+                    }
+                    _ => return Err(format!("unknown isolated GPU worker reserve mode {mode}")),
+                }
             }
             "--compression" => {
                 config.compression_enabled = true;

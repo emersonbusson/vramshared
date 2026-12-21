@@ -161,22 +161,8 @@ fn metadata_probe_emits_explicit_absence_and_validates_serialized_geometry() {
 
 #[test]
 fn inherited_probe_lease_keeps_native_description_and_refuses_name_replacement() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("local/tests/budget_probe")
-        .join(std::process::id().to_string());
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-    let _cleanup = Cleanup(root.clone());
+    let fixture = crate::native_cache::tests::LeaseFixture::new();
+    let root = &fixture.0;
     let path = root.join("probe.lock");
     let uid = rustix::process::geteuid().as_raw();
     let parent = ramshared_exec::inherited_lease::acquire(&path, uid).unwrap();

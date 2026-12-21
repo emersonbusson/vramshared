@@ -51,15 +51,36 @@ impl From<io::Error> for InitialStartFailure {
 }
 
 pub(super) struct StartOutcome {
-    pub(super) result: Result<StartedWorker, String>,
+    pub(super) result: Result<StartedWorker, StartupFailure>,
     // Retained even when the handshake failed after creating the child.
     pub(super) creator_child: Option<ChildWorkerProcess>,
 }
 
+#[derive(Debug)]
+pub(super) enum StartupFailure {
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("worker startup cancelled"),
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<&str> for StartupFailure {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
 impl StartOutcome {
     pub(super) fn into_initial_result(self) -> InitialStartResult {
-        self.result.map_err(|message| InitialStartFailure {
-            message,
+        self.result.map_err(|error| InitialStartFailure {
+            message: error.to_string(),
             retained_child: self.creator_child.map(Box::new),
         })
     }
@@ -78,7 +99,7 @@ impl StartOutcome {
                 }
             }
             Err(failure) => Self {
-                result: Err(failure.message),
+                result: Err(StartupFailure::Failed(failure.message)),
                 creator_child: failure.retained_child.map(|child| *child),
             },
         }
@@ -122,7 +143,7 @@ impl StartupCustody {
         let mut startup = self.begin(Box::new(move || {
             if !task_authority() {
                 return StartOutcome {
-                    result: Err("startup authority revoked".into()),
+                    result: Err(StartupFailure::Cancelled),
                     creator_child: None,
                 };
             }
@@ -130,7 +151,7 @@ impl StartupCustody {
             if !task_authority() {
                 drop(outcome.result);
                 return StartOutcome {
-                    result: Err("startup authority revoked".into()),
+                    result: Err(StartupFailure::Cancelled),
                     creator_child: outcome.creator_child,
                 };
             }
@@ -218,7 +239,7 @@ fn retain_creator_until_exit(child: &mut ChildWorkerProcess, cancelled: &AtomicB
 }
 
 pub(super) struct Startup {
-    receiver: Option<Receiver<Result<StartedWorker, String>>>,
+    receiver: Option<Receiver<Result<StartedWorker, StartupFailure>>>,
     custody: Arc<StartupCustody>,
     cancelled: Arc<AtomicBool>,
     consumed: bool,
@@ -244,16 +265,16 @@ impl Startup {
         self.custody.is_quiescent()
     }
 
-    pub(super) fn poll(&mut self) -> Result<Option<StartedWorker>, String> {
+    pub(super) fn poll(&mut self) -> Result<Option<StartedWorker>, StartupFailure> {
         if self
             .authority
             .as_ref()
             .is_some_and(|authority| !authority())
         {
             self.cancel();
-            return Err("startup authority revoked".into());
+            return Err(StartupFailure::Cancelled);
         }
-        let receiver = self.receiver.as_ref().ok_or("worker startup cancelled")?;
+        let receiver = self.receiver.as_ref().ok_or(StartupFailure::Cancelled)?;
         match receiver.try_recv() {
             Ok(result) => {
                 if self
@@ -263,9 +284,13 @@ impl Startup {
                 {
                     drop(result);
                     self.cancel();
-                    return Err("startup authority revoked".into());
+                    return Err(StartupFailure::Cancelled);
                 }
-                self.consumed = true;
+                if matches!(result, Err(StartupFailure::Cancelled)) {
+                    self.cancel();
+                } else {
+                    self.consumed = true;
+                }
                 result.map(Some)
             }
             Err(TryRecvError::Empty) => Ok(None),
