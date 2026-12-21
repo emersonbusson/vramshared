@@ -393,6 +393,7 @@ mod tests {
             update_notice: None,
             release_installed: true,
             detected_gpu: None,
+            host_wddm_gpu: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(132, 36)).expect("terminal");
         terminal

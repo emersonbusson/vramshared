@@ -61,6 +61,7 @@ pub(super) fn up_args_fixture() -> UpArgs {
         accept_wsl2_nbd: false,
         zram_backing_dev: None,
         zram_writeback_tier: false,
+        coexist_foreign_zram: false,
         stack_over_legacy_zram: false,
         allow_page_cluster_zero: false,
         vram_mb: 64,
@@ -128,6 +129,7 @@ pub(super) fn lifecycle_binding_fixture(devices: Vec<BoundDeviceIdentity>) -> Li
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
         },
         devices,
+        preserved_foreign_zram: Vec::new(),
     }
 }
 

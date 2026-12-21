@@ -175,6 +175,11 @@ pub(super) struct LifecycleBinding {
     pub(super) export_socket: BoundSocketIdentity,
     pub(super) origin: BoundOriginIdentity,
     pub(super) devices: Vec<BoundDeviceIdentity>,
+    /// Immutable foreign `/dev/zram*` devices observed when `--coexist-foreign-zram`
+    /// attaches Tier 2 below a pre-existing system ZRAM. Strictly disjoint from
+    /// `devices`: never swapped off, reset, or recorded under `zram_dev_file`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) preserved_foreign_zram: Vec<BoundDeviceIdentity>,
 }
 
 pub(super) fn canonical_boot_id(value: &str) -> bool {
@@ -681,6 +686,7 @@ mod contract_tests {
                 sysfs_dev_t: "43:0".into(),
                 kernel_owner_instance_id: Some("4242:99887".into()),
             }],
+            preserved_foreign_zram: Vec::new(),
         };
 
         let wire = serde_json::to_string(&binding).unwrap();

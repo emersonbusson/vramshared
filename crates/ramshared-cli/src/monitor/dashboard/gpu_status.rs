@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 use ratatui::text::Line;
 use serde_json::Value;
 
+use super::super::classify::observation_sample_is_stale;
 use super::super::i18n::Language;
 use super::super::model::Observation;
+use super::super::render::{make_bar, make_tier_bar, tier_fill_pct};
+use super::host_wddm_gpu::HostWddmGpuSample;
 use super::{fmt_bytes, pick};
 use crate::readiness::d3d12_probe::{self, D3d12Observation, ObservedAdapterKind};
 use crate::readiness::probes::Observation as ProbeObservation;
@@ -18,13 +21,22 @@ const DETECTED_GPU_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::monitor) struct DetectedGpuSummary {
     pub(in crate::monitor) name: String,
+    pub(in crate::monitor) raw_name: String,
     pub(in crate::monitor) kind: ObservedAdapterKind,
     pub(in crate::monitor) dedicated_bytes: u64,
     pub(in crate::monitor) admitted_bytes: u64,
 }
 
 impl DetectedGpuSummary {
+    #[cfg(test)]
     pub(in crate::monitor) fn from_d3d12(obs: &D3d12Observation) -> Option<Self> {
+        Self::from_d3d12_with_cpu(obs, None)
+    }
+
+    pub(in crate::monitor) fn from_d3d12_with_cpu(
+        obs: &D3d12Observation,
+        cpu_model: Option<&str>,
+    ) -> Option<Self> {
         if !matches!(
             obs.adapter_kind,
             ObservedAdapterKind::Discrete
@@ -33,19 +45,144 @@ impl DetectedGpuSummary {
         ) {
             return None;
         }
-        let name = obs
+        let raw_name = obs
             .description
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("GPU")
             .to_string();
+        let name = enrich_amd_igpu_name(&raw_name, obs.adapter_kind, cpu_model);
         Some(Self {
             name,
+            raw_name,
             kind: obs.adapter_kind,
             dedicated_bytes: obs.dedicated_reported_bytes,
             admitted_bytes: obs.admitted_bytes,
         })
+    }
+}
+
+/// Parses the first `model name : ...` value from bounded `/proc/cpuinfo` text.
+pub(super) fn parse_cpu_model_name(cpuinfo: &str) -> Option<String> {
+    for line in cpuinfo.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("model name") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_cpu_model_once() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        static CPU_MODEL: OnceLock<Option<String>> = OnceLock::new();
+        CPU_MODEL
+            .get_or_init(|| {
+                let file = std::fs::File::open("/proc/cpuinfo").ok()?;
+                let mut buf = String::new();
+                file.take(64 * 1024).read_to_string(&mut buf).ok()?;
+                parse_cpu_model_name(&buf)
+            })
+            .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Resolves the exact AMD integrated Radeon GPU silicon name from a generic
+/// Windows DXGI string (`"AMD Radeon(TM) Graphics"`) plus the measured host
+/// `/proc/cpuinfo` APU model. Never guesses a Vega/RDNA tier when the APU is
+/// unrecognized: appends only the exact measured CPU model or returns raw text.
+pub(super) fn enrich_amd_igpu_name(
+    raw_name: &str,
+    kind: ObservedAdapterKind,
+    cpu_model: Option<&str>,
+) -> String {
+    if kind != ObservedAdapterKind::IntegratedUma {
+        return raw_name.to_string();
+    }
+    let generic_amd = raw_name.eq_ignore_ascii_case("AMD Radeon(TM) Graphics")
+        || raw_name.eq_ignore_ascii_case("AMD Radeon Graphics");
+    if !generic_amd {
+        return raw_name.to_string();
+    }
+    let Some(cpu) = cpu_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return raw_name.to_string();
+    };
+    let short_apu = cpu
+        .split(" with ")
+        .next()
+        .unwrap_or(cpu)
+        .split(" w/ ")
+        .next()
+        .unwrap_or(cpu)
+        .trim()
+        .strip_prefix("AMD ")
+        .unwrap_or(cpu)
+        .trim();
+    if short_apu.is_empty() {
+        return raw_name.to_string();
+    }
+    let upper = short_apu.to_ascii_uppercase();
+    let known_gpu = if [
+        "5600G", "5600GE", "5600GT", "5600H", "5600HS", "5600U", "5625U", "5500U", "4600G",
+        "4600GE", "4600H", "4600U", "4650G",
+    ]
+    .iter()
+    .any(|tok| upper.contains(tok))
+    {
+        Some("AMD Radeon Vega 7")
+    } else if [
+        "5700G", "5700GE", "5800H", "5800HS", "5800U", "5825U", "5700U", "4700G", "4700GE",
+        "4750G", "4800H", "4800U", "3200G", "3200GE", "2200G", "2200GE",
+    ]
+    .iter()
+    .any(|tok| upper.contains(tok))
+    {
+        Some("AMD Radeon Vega 8")
+    } else if [
+        "5300G", "5300GE", "5300U", "5425U", "4300G", "4300GE", "4300U", "4350G",
+    ]
+    .iter()
+    .any(|tok| upper.contains(tok))
+    {
+        Some("AMD Radeon Vega 6")
+    } else if ["3400G", "3400GE", "2400G", "2400GE"]
+        .iter()
+        .any(|tok| upper.contains(tok))
+    {
+        Some("AMD Radeon RX Vega 11")
+    } else if ["8700G", "7840U", "7840HS", "8840U", "8845HS"]
+        .iter()
+        .any(|tok| upper.contains(tok))
+    {
+        Some("AMD Radeon 780M")
+    } else if ["8600G", "7640U", "7640HS", "8640U", "8645HS"]
+        .iter()
+        .any(|tok| upper.contains(tok))
+    {
+        Some("AMD Radeon 760M")
+    } else if ["8500G", "7540U", "8540U"]
+        .iter()
+        .any(|tok| upper.contains(tok))
+    {
+        Some("AMD Radeon 740M")
+    } else {
+        None
+    };
+    match known_gpu {
+        Some(gpu) => format!("{gpu} ({short_apu})"),
+        None => format!("{raw_name} ({short_apu})"),
     }
 }
 
@@ -55,7 +192,9 @@ pub(in crate::monitor) fn observe_detected_gpu_once() -> Option<DetectedGpuSumma
     DETECTED
         .get_or_init(
             || match d3d12_probe::probe(Instant::now() + DETECTED_GPU_PROBE_TIMEOUT) {
-                ProbeObservation::Measured(obs) => DetectedGpuSummary::from_d3d12(&obs),
+                ProbeObservation::Measured(obs) => {
+                    DetectedGpuSummary::from_d3d12_with_cpu(&obs, read_cpu_model_once().as_deref())
+                }
                 ProbeObservation::Unknown => None,
             },
         )
@@ -97,6 +236,111 @@ pub(super) fn detected_gpu_lines(
         },
     };
     vec![Line::from(adapter_line), Line::from(mode_detail)]
+}
+
+/// True only when status explicitly proves the daemon is stopped and both
+/// Tier 2 origin and GPU cache are `OFF`. Uncertain or missing status returns `false`.
+pub(super) fn is_daemon_cleanly_stopped(observation: &Observation) -> bool {
+    observation.daemon_alive() == Some(false)
+        && observation.string("cache_state") == "OFF"
+        && observation.string("origin_state") == "OFF"
+}
+
+/// Fail-closed predicate for a host running standalone ZRAM swap while the
+/// RamShared cascade daemon is cleanly stopped (`activation.active == false`,
+/// `daemon.alive == false`, no ghost/order/runtime fault, no active VRAM tier).
+pub(super) fn is_standalone_zram_daemon_off(observation: &Observation) -> bool {
+    if !is_daemon_cleanly_stopped(observation) || observation_sample_is_stale(observation) {
+        return false;
+    }
+    let activation_off = observation
+        .value("activation")
+        .and_then(|v| v.get("active"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    if !activation_off {
+        return false;
+    }
+    if observation.bool_value("ghost") == Some(true)
+        || observation.value("order_ok").and_then(Value::as_bool) == Some(false)
+    {
+        return false;
+    }
+    if observation
+        .value("reasons")
+        .and_then(Value::as_array)
+        .is_some_and(|reasons| !reasons.is_empty())
+    {
+        return false;
+    }
+    if observation
+        .value("tiers")
+        .and_then(|t| t.get("vram"))
+        .and_then(|v| v.get("present"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    // When running unprivileged with the daemon stopped, root-only `/run/ramshared/*`
+    // health tokens report `Permission denied`; any other health error stays fail-closed.
+    observation
+        .value("health_errors")
+        .and_then(Value::as_array)
+        .is_none_or(|errors| {
+            errors.iter().all(|err| {
+                err.as_str().is_some_and(|msg| {
+                    msg.contains("Permission denied") || msg.contains("os error 13")
+                })
+            })
+        })
+}
+
+/// Renders live read-only Windows host WDDM VRAM and busiest-engine rows.
+pub(super) fn host_wddm_gpu_lines(
+    sample: &HostWddmGpuSample,
+    detected: Option<&DetectedGpuSummary>,
+    language: Language,
+    inner_width: usize,
+) -> Vec<Line<'static>> {
+    let bar_len = if inner_width >= 54 { 12 } else { 8 };
+    let used = fmt_bytes(sample.dedicated_used_bytes, language);
+    let vram_line = match detected.map(|d| d.dedicated_bytes).filter(|&cap| cap > 0) {
+        Some(cap) => {
+            let total = fmt_bytes(cap, language);
+            let bar = make_tier_bar(sample.dedicated_used_bytes, cap, bar_len);
+            let pct = tier_fill_pct(sample.dedicated_used_bytes, cap)
+                .map_or_else(|| "n/a".to_string(), |p| format!("{p}%"));
+            format!(
+                " {} {} {pct}  {used} / {total}",
+                pick(language, "Host VRAM", "VRAM host"),
+                bar,
+            )
+        }
+        None => format!(
+            " {} {used} {}",
+            pick(language, "Host VRAM", "VRAM host"),
+            pick(language, "dedicated", "dedicada"),
+        ),
+    };
+    let busy_bar = make_bar(u64::from(sample.busy_pct), bar_len);
+    let busy_line = format!(
+        " {} {} {busy_bar} {}%",
+        pick(language, "Host GPU", "GPU host"),
+        sample.engine_kind,
+        sample.busy_pct,
+    );
+    let mut lines = Vec::with_capacity(3);
+    if let Some(ids) = sample.hardware_ids {
+        lines.push(Line::from(format!(
+            " {}: {}",
+            pick(language, "Board", "Placa"),
+            ids.format_board_summary()
+        )));
+    }
+    lines.push(Line::from(vram_line));
+    lines.push(Line::from(busy_line));
+    lines
 }
 
 pub(super) enum GpuPanelDelay {

@@ -281,6 +281,7 @@ fn dashboard_renders_notices_and_risk_states() {
         update_notice: Some("update notice".into()),
         release_installed: true,
         detected_gpu: None,
+        host_wddm_gpu: None,
     };
     // Each case pins the product verdict and the protection claim
     // separately. Folding them into one match is what printed

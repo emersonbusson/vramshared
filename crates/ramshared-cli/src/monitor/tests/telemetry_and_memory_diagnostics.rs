@@ -41,6 +41,7 @@ fn dashboard_displays_build_revision_and_host_install_time_separately() {
         update_notice: None,
         release_installed: false,
         detected_gpu: None,
+        host_wddm_gpu: None,
     };
     let backend = TestBackend::new(120, 40);
     let mut terminal = Terminal::new(backend).expect("test terminal");

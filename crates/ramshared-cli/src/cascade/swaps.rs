@@ -434,8 +434,12 @@ pub fn active_vram_block_swap(entries: &[SwapEntry]) -> bool {
 ///
 /// A1 is a capacity invariant: presence of a sink is not enough, so this reports
 /// how much a total VRAM evacuation can actually land in.
+#[cfg(test)]
 pub(super) fn lower_tier_free_bytes() -> Result<u64, CascadeError> {
-    let vram_prio = TierPriorities::default().vram;
+    lower_tier_free_bytes_below(TierPriorities::default().vram)
+}
+
+pub(super) fn lower_tier_free_bytes_below(vram_prio: i32) -> Result<u64, CascadeError> {
     Ok(read_swaps()?
         .iter()
         .filter(|e| {
@@ -447,6 +451,79 @@ pub(super) fn lower_tier_free_bytes() -> Result<u64, CascadeError> {
         })
         .map(|e| e.size_kb.saturating_sub(e.used_kb).saturating_mul(1024))
         .sum())
+}
+
+/// Validates and plans `--coexist-foreign-zram` Tier 2 priority placement below
+/// pre-existing foreign `/dev/zram*` swaps and above the baseline fallback sink.
+///
+/// Refuses ghost swaps, any existing `nbd`/`ublk`/logical device, absence of
+/// foreign zram, `min_zram_prio < 2`, or a non-negative fallback priority.
+/// Returns `(vram_prio, min_zram_prio, canonical_foreign_zram_paths)`.
+pub(super) fn plan_foreign_zram_coexistence(
+    entries: &[SwapEntry],
+) -> Result<(i32, i32, Vec<String>), CascadeError> {
+    if entries
+        .iter()
+        .any(|entry| entry.is_ghost() && entry.is_managed_or_orphan_vram_tier())
+    {
+        return Err(CascadeError::Precondition(
+            "--coexist-foreign-zram refused: managed ghost swap is present".into(),
+        ));
+    }
+    if entries.iter().any(|entry| {
+        !entry.is_ghost()
+            && (is_nbd_device_path(&entry.filename)
+                || is_ublk_device_path(&entry.filename)
+                || is_ramshared_logical_path(&entry.filename))
+    }) {
+        return Err(CascadeError::Precondition(
+            "--coexist-foreign-zram refused: an nbd/ublk/logical swap is already active".into(),
+        ));
+    }
+    let foreign_zrams: Vec<&SwapEntry> = entries
+        .iter()
+        .filter(|entry| !entry.is_ghost() && is_zram_device_path(&entry.filename))
+        .collect();
+    if foreign_zrams.is_empty() {
+        return Err(CascadeError::Precondition(
+            "--coexist-foreign-zram requires at least one active foreign /dev/zram* swap".into(),
+        ));
+    }
+    let min_zram_prio = foreign_zrams
+        .iter()
+        .map(|entry| entry.priority)
+        .min()
+        .unwrap_or(0);
+    if min_zram_prio < 2 {
+        return Err(CascadeError::Precondition(format!(
+            "--coexist-foreign-zram requires foreign zram priority >= 2 (observed {min_zram_prio})"
+        )));
+    }
+    let max_fallback_prio = entries
+        .iter()
+        .filter(|entry| is_fallback_swap_entry(entry))
+        .map(|entry| entry.priority)
+        .max()
+        .unwrap_or(-2);
+    if max_fallback_prio >= 0 {
+        return Err(CascadeError::Precondition(format!(
+            "--coexist-foreign-zram requires baseline fallback priority < 0 (observed {max_fallback_prio})"
+        )));
+    }
+    let vram_prio = (min_zram_prio - 1).min(50).max(max_fallback_prio + 1);
+    if !(vram_prio > max_fallback_prio && vram_prio < min_zram_prio) {
+        return Err(CascadeError::Precondition(
+            "--coexist-foreign-zram could not place Tier 2 strictly between foreign zram and fallback"
+                .into(),
+        ));
+    }
+    let mut paths: Vec<String> = foreign_zrams
+        .iter()
+        .map(|entry| entry.canonical_path())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok((vram_prio, min_zram_prio, paths))
 }
 
 pub(super) fn default_daemon() -> String {

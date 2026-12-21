@@ -514,9 +514,9 @@ pub(super) fn compute_zram_cpu_rate(
         core_cpu_pct,
         read_mib_per_s: (d_read_bytes as f64 / BYTES_PER_MIB_F64) / dt_secs,
         write_mib_per_s: (d_write_bytes as f64 / BYTES_PER_MIB_F64) / dt_secs,
-        read_avg_us: (d_read_ios > 0)
+        read_avg_us: (d_read_ios > 0 && d_read_ms > 0)
             .then(|| (d_read_ms as f64 * US_PER_MS_F64) / d_read_ios as f64),
-        write_avg_us: (d_write_ios > 0)
+        write_avg_us: (d_write_ios > 0 && d_write_ms > 0)
             .then(|| (d_write_ms as f64 * US_PER_MS_F64) / d_write_ios as f64),
     })
 }
@@ -679,6 +679,7 @@ pub(super) fn format_grouped_number(value: u64) -> String {
 }
 
 use super::dashboard::gpu_status::{DetectedGpuSummary, observe_detected_gpu_once};
+use super::dashboard::host_wddm_gpu::HostWddmGpuSample;
 
 /// Renders the dashboard header identity, preferring the installed sealed release
 /// tag (e.g. `v1.0.9-rc.3`) over the workspace crate semver when running an
@@ -711,6 +712,8 @@ pub(super) struct DashboardMetadata {
     pub(super) release_installed: bool,
     /// Read-only hardware GPU adapter summary shown when worker telemetry is absent.
     pub(super) detected_gpu: Option<DetectedGpuSummary>,
+    /// Live read-only Windows host WDDM GPU sample polled asynchronously by `ramshared top`.
+    pub(super) host_wddm_gpu: Option<HostWddmGpuSample>,
 }
 
 impl DashboardMetadata {
@@ -778,6 +781,7 @@ impl DashboardMetadata {
             update_notice,
             release_installed: active_install.is_some(),
             detected_gpu: observe_detected_gpu_once(),
+            host_wddm_gpu: None,
         }
     }
 }

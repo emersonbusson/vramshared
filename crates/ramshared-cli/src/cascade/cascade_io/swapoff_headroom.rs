@@ -314,11 +314,52 @@ pub(super) fn verified_live_host_memory(
     daemon_instance_id: &str,
     now_unix_ms: Option<u64>,
 ) -> Option<ramshared_tier::HostDrainMemory> {
-    let host = super::host_memory_admission::sample_from_lease(
+    verified_live_host_memory_with(status_path, daemon_instance_id, now_unix_ms, || {
+        #[cfg(test)]
+        {
+            None
+        }
+        #[cfg(not(test))]
+        {
+            crate::runtime::host_memory::observe_host(
+                std::time::Instant::now() + crate::runtime::host_memory::WSL_HOST_MEM_PROBE_TIMEOUT,
+            )
+            .ok()
+        }
+    })
+}
+
+fn verified_live_host_memory_with(
+    status_path: &std::path::Path,
+    daemon_instance_id: &str,
+    now_unix_ms: Option<u64>,
+    fallback_probe: impl FnOnce() -> Option<ramshared_tier::memory_headroom::HostSample>,
+) -> Option<ramshared_tier::HostDrainMemory> {
+    if let Some(host) = super::host_memory_admission::sample_from_lease(
         status_path,
         daemon_instance_id,
         now_unix_ms,
-    )?;
+    ) {
+        return Some(ramshared_tier::HostDrainMemory {
+            total_bytes: host.physical.total_bytes,
+            available_bytes: host.physical.available_bytes,
+            commit_total_bytes: host.commit_total_bytes,
+            commit_limit_bytes: host.commit_limit_bytes,
+        });
+    }
+    // Backward-compatible fallback for an authenticated live `vsock_leased`
+    // Windows host service whose heartbeat omits `host_memory` (null/absent).
+    // Never fires when the lease is absent/expired, belongs to another daemon,
+    // or carries a non-null stale/malformed `host_memory` payload.
+    let now_unix_ms = now_unix_ms?;
+    let status = read_leased_cache_status(status_path, daemon_instance_id, now_unix_ms)?;
+    if !matches!(
+        status.get("host_memory"),
+        None | Some(serde_json::Value::Null)
+    ) {
+        return None;
+    }
+    let host = fallback_probe()?;
     Some(ramshared_tier::HostDrainMemory {
         total_bytes: host.physical.total_bytes,
         available_bytes: host.physical.available_bytes,
@@ -772,6 +813,61 @@ mod tests {
         );
         assert!(!blocked.is_safe());
         assert_eq!(blocked.reason, "host_mem_available_below_reserve");
+
+        // Live `vsock_leased` daemon whose older Windows host omits `host_memory` (null)
+        // invokes the custody-checked fallback probe; stale non-null or unleased states never do.
+        let sample = ramshared_tier::memory_headroom::HostSample {
+            physical: ramshared_tier::memory_headroom::MemorySample {
+                total_bytes: 32 * GIB,
+                available_bytes: 10 * GIB,
+                sampled_at_unix_ms: now_ms,
+            },
+            commit_total_bytes: 32 * GIB,
+            commit_limit_bytes: 60 * GIB,
+        };
+        let null_doc = serde_json::json!({
+            "schema_version": 1,
+            "daemon_instance_id": "42-99",
+            "written_at_unix_ms": now_ms,
+            "ok": true,
+            "origin_state": "READY",
+            "cache_state": "ACTIVE",
+            "control_plane_state": "vsock_leased",
+            "control_plane_lease_deadline_ms": now_ms + 10_000,
+            "host_memory": serde_json::Value::Null
+        });
+        fs::write(&status_path, serde_json::to_vec(&null_doc).unwrap()).unwrap();
+        let fallback_hit =
+            verified_live_host_memory_with(&status_path, "42-99", Some(now_ms), || Some(sample))
+                .expect("leased null host_memory uses custody-checked fallback");
+        assert_eq!(fallback_hit.available_bytes, 10 * GIB);
+
+        // Stale non-null host_memory must still fail closed without calling fallback.
+        write_doc(
+            "vsock_leased",
+            now_ms + 10_000,
+            now_ms - 5_000,
+            10 * GIB,
+            "42-99",
+        );
+        assert!(
+            verified_live_host_memory_with(&status_path, "42-99", Some(now_ms), || {
+                panic!("stale non-null host_memory must not invoke fallback")
+            })
+            .is_none()
+        );
+
+        // Unleased status must fail closed without calling fallback.
+        let mut unleased = null_doc.clone();
+        unleased["control_plane_state"] = serde_json::json!("origin_only");
+        fs::write(&status_path, serde_json::to_vec(&unleased).unwrap()).unwrap();
+        assert!(
+            verified_live_host_memory_with(&status_path, "42-99", Some(now_ms), || {
+                panic!("unleased daemon must not invoke fallback")
+            })
+            .is_none()
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

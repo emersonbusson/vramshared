@@ -15,6 +15,7 @@ use ramshared_vram::{HostPlacementAuthority, VramError};
 
 use crate::AdapterLuid;
 
+pub mod carveout_provider;
 pub mod codec;
 pub mod com_abi;
 pub mod com_runtime;
@@ -23,8 +24,15 @@ pub mod ffi;
 pub mod host_placement;
 pub mod provider;
 
+pub use carveout_provider::{
+    CARVEOUT_CODEC_DEADLINE, CARVEOUT_RUNTIME_CUSHION_BYTES, D3d12CarveoutMemory,
+    D3d12CarveoutVramProvider, SharedLiveD3d12Ops, canonical_d3d12_adapter_identity,
+    carveout_display_floor_bytes, carveout_reserve_policy, clamp_carveout_budget_snapshot,
+    validate_carveout_admission,
+};
+
 pub use codec::D3d12VramLz4Codec;
-pub use com_runtime::{LiveCanaryOutcome, LiveD3d12Backend};
+pub use com_runtime::{LiveCanaryOutcome, LiveD3d12Backend, run_default_placement_canary};
 pub use compute_lz4::{
     ComputeDispatchOps, ComputePageMeta, D3d12ComputeLz4Codec, EMBEDDED_LZ4_COMPRESS_DXBC,
     EMBEDDED_LZ4_DECOMPRESS_DXBC, validate_embedded_dxbc_image,

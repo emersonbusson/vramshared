@@ -161,6 +161,7 @@ const SURFACES: &[Surface] = &[
             "--zram",
             "--zram-backing-dev",
             "--zram-writeback-tier",
+            "--coexist-foreign-zram",
             "--stack-over-legacy-zram",
             "--allow-page-cluster-zero",
             "--accept-wsl2-nbd",
@@ -438,6 +439,10 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     line(
         stderr,
         "                              overflow reaches the fallback). Off by default.",
+    );
+    line(
+        stderr,
+        "      --coexist-foreign-zram  attach Tier 2 VRAM/NBD below existing foreign ZRAM without modifying it (requires --zram 0 --accept-wsl2-nbd)",
     );
     line(
         stderr,

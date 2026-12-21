@@ -38,6 +38,9 @@ trait GpuWorkerHardware {
     fn cuda_device(&self, ordinal: u32) -> Option<(Self::CudaDevice, Option<GpuAdapterIdentity>)>;
     fn cuda_budget(&self, device: &Self::CudaDevice) -> Option<GpuBudgetSnapshot>;
     fn visit_vulkan(&self, visit: impl FnMut(VulkanDeviceObservation));
+    fn discover_d3d12_carveout(&mut self, _request: &WorkerRequest) -> Option<GpuAdapterCandidate> {
+        None
+    }
     fn run_cuda(&self, worker: WorkerLaunch<'_>) -> Result<(), String>;
     fn run_vulkan(&self, worker: WorkerLaunch<'_>) -> Result<(), String>;
     fn run_d3d12(&self, _worker: WorkerLaunch<'_>) -> Result<(), String> {
@@ -183,6 +186,14 @@ fn discover_candidates(
                 ),
             );
         });
+    }
+    // Fallback-only D3D12 carve-out discovery: CUDA and Vulkan always retain
+    // strict priority whenever any hardware discrete/Vulkan adapter passes.
+    if candidates.is_empty()
+        && request.allows_backend("d3d12")
+        && let Some(candidate) = hardware.discover_d3d12_carveout(request)
+    {
+        candidates.push(candidate);
     }
     candidates
 }

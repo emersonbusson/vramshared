@@ -91,6 +91,7 @@ fn the_banner_distinguishes_an_unreadable_uptime_from_a_real_zero() {
             update_notice: None,
             release_installed: true,
             detected_gpu: None,
+            host_wddm_gpu: None,
         };
         let backend = TestBackend::new(180, 40);
         let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -133,6 +134,7 @@ fn dashboard_labels_wsl2_guest_memory_and_formats_kib_as_mib() {
         update_notice: None,
         release_installed: false,
         detected_gpu: None,
+        host_wddm_gpu: None,
     };
     let backend = TestBackend::new(180, 40);
     let mut terminal = Terminal::new(backend).expect("test terminal");

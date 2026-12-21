@@ -38,7 +38,10 @@ pub(super) struct UpArgs {
     /// fallback. Off by default; the swap posture stays the product's
     /// default until the pump's evidence qualifies it.
     pub(super) zram_writeback_tier: bool,
-    /// Explicit opt-in to stack a managed writeback ZRAM above a verified legacy ZRAM predecessor (`contract requirement`).
+    /// Explicit opt-in to attach Tier 2 VRAM/NBD strictly below existing foreign
+    /// `/dev/zram*` without mutating or swapping off the foreign ZRAM.
+    pub(super) coexist_foreign_zram: bool,
+    /// Explicit opt-in to stack a managed writeback ZRAM above a verified legacy ZRAM predecessor.
     pub(super) stack_over_legacy_zram: bool,
     /// Explicit attended consent to set `vm.page-cluster = 0` with a durable boot-bound receipt (`contract requirement`).
     pub(super) allow_page_cluster_zero: bool,
@@ -298,6 +301,7 @@ pub(super) fn parse_up_args_from(args: &[String], daemon: String) -> Result<UpAr
     let mut a = UpArgs {
         zram_backing_dev: None,
         zram_writeback_tier: false,
+        coexist_foreign_zram: false,
         stack_over_legacy_zram: false,
         allow_page_cluster_zero: false,
         accept_wsl2_nbd: false,
@@ -357,6 +361,7 @@ pub(super) fn parse_up_args_from(args: &[String], daemon: String) -> Result<UpAr
             // design contract contract requirement: the mode is a flag and
             // reversible. The default stays the swap posture.
             "--zram-writeback-tier" => a.zram_writeback_tier = true,
+            "--coexist-foreign-zram" => a.coexist_foreign_zram = true,
             "--stack-over-legacy-zram" => a.stack_over_legacy_zram = true,
             "--allow-page-cluster-zero" => a.allow_page_cluster_zero = true,
             "--daemon" => {
@@ -443,6 +448,12 @@ pub(super) fn parse_up_args_from(args: &[String], daemon: String) -> Result<UpAr
              so this is refused before any device is touched",
             a.vram_mb, sealed_capacity_mib
         )));
+    }
+    if a.coexist_foreign_zram && (a.zram_mb != 0 || a.zram_writeback_tier || !a.accept_wsl2_nbd) {
+        return Err(CascadeError::Arg(
+            "--coexist-foreign-zram requires --zram 0, --accept-wsl2-nbd, and swap posture (not --zram-writeback-tier)"
+                .into(),
+        ));
     }
     if a.stack_over_legacy_zram && (!a.zram_writeback_tier || a.zram_mb == 0) {
         return Err(CascadeError::Arg(

@@ -11,6 +11,25 @@ File: CHANGELOG.md
 All notable changes to RamShared are documented in this file.
 The project adheres to Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.9] - 2026-12-21
+
+### Added
+
+- Live AMD/WSL2 DirectX 12 carve-out Tier 2 VRAM cache activation in `ramsharedd`'s isolated GPU worker (`D3d12CarveoutVramProvider`, `SharedLiveD3d12Ops`, reconciled `max(768 MiB, 40%) + 32 MiB` carve-out reserve floor capped at `<= 512 MiB`, eager HLSL `cs_6_0` DXIL compute LZ4 pipeline initialization, and `250 ms` compute codec deadline) as a strict fallback below CUDA and Vulkan (#59).
+- Explicit opt-in `ramshared up --coexist-foreign-zram` (requiring `--zram 0 --accept-wsl2-nbd` in swap posture) pinning pre-existing foreign `/dev/zram*` devices as immutable `preserved_foreign_zram` in `LifecycleBinding` so Tier 2 `/dev/nbd0` activates strictly between foreign ZRAM and fallback swap and `ramshared down` detaches only `/dev/nbd0` and `ramsharedd` without touching foreign ZRAM (#59).
+- Isolated AMD/WSL2 DirectX 12 carve-out placement verification (`HostPlacementAuthority::from_verified_probe`, `PlacementVerificationEvidence`, 5-tuple DXGI host LUID correspondence, and locale-invariant Windows WDDM `Dedicated Usage` / `Shared Usage` segment observation) gated behind `d3d12::open_verified` while keeping legacy `d3d12::open` permanently fail-closed (#58).
+- Signed HLSL `cs_6_0` DXIL GPU compute shaders (`ramshared_lz4_compress_cs`, `ramshared_lz4_decompress_cs`) and `D3d12ComputeLz4Codec` (`d3d12-compute-lz4`) with bit-exact CPU LZ4 + IEEE CRC32 interoperability and isolated non-swap-mutating `ramshared bench --gpu-d3d12 [--mib 64..=512] [--mode compute|copy|both] [--json]` qualification (#58).
+- Live foreign standalone ZRAM predecessor observation and pre-publication revalidation inside `CustomerTransitionGuard`, enabling zero-feel inactive upgrades (`--allow-legacy-zram-predecessor --no-enroll --no-activate`) and unattended `--auto-update` runs on inactive hosts without running `swapoff` on occupied foreign `/dev/zram0` (#55).
+- Installed release version display, exact AMD Radeon Vega APU model + PCI GPU/board identification (`Adapter:` / `Board:`), live read-only Windows host WDDM VRAM/engine bars, accurate `carveout-igpu` safety floor (`~845 MiB` on `2.0 GiB` carve-out), and `RamShared D3D12 worker` labeling in `ramshared top` in English and Portuguese (Brazil) (#57, #59).
+
+### Fixed
+
+- Fixed `ramshared top` standalone-ZRAM standby presentation (calm yellow `STANDBY` header with honest `inactive (daemon off)` status while keeping red `BLOCKED` with explicit `blocked_cause` for real faults), width-responsive `ZRAM & CASCADE ENGINE` rows eliminating orphan text wraps, and sub-millisecond `0.0µs/op` ZRAM latency guards (#59).
+- Added backward-compatible custody-checked WSL host-memory fallback in `swapoff_headroom` strictly when an authenticated `vsock_leased` daemon's older Windows host service omits `host_memory` (`null`), unblocking `down --plan`, `down`, and `--auto-update` without weakening stale or unleased refusals (#59).
+- Initialized `D3D12VramProvider::from_ops` strictly above the underlying fence's already-completed value (poisoning immediately on `FENCE_DEVICE_REMOVED_SENTINEL`), eliminating premature DMA fence completions after placement canary probes (#58).
+- Added bounded transient network retries in `scripts/ci/check-kernel-checkpatch.sh` and normalized all public `Source:` header URLs across the repository to `https://github.com/emersonbusson/vramshared` (#55, #58).
+- Refreshed `README.md` with a problem-first introduction, explicit GPU-to-GPU pooling disambiguation, read-only pre-flight quickstart, and candid hardware fit matrix (#56).
+
 ## [1.0.8] - 2026-12-07
 
 ### Added

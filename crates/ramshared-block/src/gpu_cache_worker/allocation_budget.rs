@@ -64,7 +64,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 && budget.available_bytes()
                     >= needed.saturating_add(budget.required_free_bytes(
                         self.config.reserve_floor_bytes,
-                        RUNTIME_FREE_BUFFER_BYTES,
+                        self.runtime_buffer_bytes,
                     ))
         });
         if !admissible {
@@ -186,7 +186,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             let admissible = budget.can_admit(0);
             let free = if admissible { reported_free } else { 0 };
             let required_free = budget
-                .required_free_bytes(self.config.reserve_floor_bytes, RUNTIME_FREE_BUFFER_BYTES);
+                .required_free_bytes(self.config.reserve_floor_bytes, self.runtime_buffer_bytes);
             let recovery_free = required_free.max(RUNTIME_RECOVERY_BUFFER_BYTES);
             if free >= recovery_free {
                 self.pressure_constrained = false;

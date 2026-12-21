@@ -13,7 +13,7 @@ use super::super::i18n::{
 };
 use super::super::model::{MemoryScope, Observation};
 use super::super::render::{DashboardMetadata, format_uptime_seconds};
-use super::gpu_status::{GpuPanelDelay, gpu_panel_delay};
+use super::gpu_status::{GpuPanelDelay, gpu_panel_delay, is_standalone_zram_daemon_off};
 use super::lifecycle::{classify_lifecycle, header_verdict};
 use super::{GIB, KIB, cache_snapshot, pick};
 
@@ -37,6 +37,8 @@ pub(super) fn draw_header(
     let overall_label = status_label(language, &overall);
     let gpu_delay = gpu_panel_delay(observation);
     let stale_sample = observation_sample_is_stale(observation);
+    let standalone_zram =
+        gpu_delay.is_none() && !stale_sample && is_standalone_zram_daemon_off(observation);
     let cause = match gpu_delay {
         Some(GpuPanelDelay::Telemetry) => Some(
             pick(
@@ -55,7 +57,9 @@ pub(super) fn draw_header(
             .to_string(),
         ),
         None if stale_sample => Some(text.stale.to_string()),
-        None => degraded_cause(observation, language),
+        None => {
+            degraded_cause(observation, language).or_else(|| blocked_cause(observation, language))
+        }
     };
     let lifecycle_verdict = header_verdict(
         observation,
@@ -64,10 +68,32 @@ pub(super) fn draw_header(
     );
     let (overall_label, cause) = match lifecycle_verdict {
         Some((word, why, _)) => (word.to_string(), Some(why.to_string())),
+        None if standalone_zram => (
+            pick(language, "STANDBY", "EM ESPERA").to_string(),
+            Some(
+                pick(
+                    language,
+                    "standalone ZRAM (daemon off)",
+                    "ZRAM autônomo (daemon parado)",
+                )
+                .to_string(),
+            ),
+        ),
         None => (overall_label, cause),
     };
     let cause = cause.map(|cause| format!(" — {cause}")).unwrap_or_default();
     let swap = status_label(language, observation.string("protection_state"));
+    let swap_segment = if standalone_zram {
+        format!(
+            "Swap: {}",
+            pick(language, "ZRAM (standalone)", "ZRAM (autônomo)")
+        )
+    } else {
+        format!(
+            "{}: {swap}",
+            pick(language, "RamShared swap", "Swap RamShared")
+        )
+    };
     let origin = status_label(language, observation.string("origin_state"));
     let cache_label = match cache.state.as_str() {
         "ACTIVE" => {
@@ -116,9 +142,8 @@ pub(super) fn draw_header(
     let lines = vec![
         Line::from(format!("{title}{}{right_header}", " ".repeat(header_gap))),
         Line::from(format!(
-            "{}: {overall_label}{cause}   {}: {swap}   {}: {cache_label}",
+            "{}: {overall_label}{cause}   {swap_segment}   {}: {cache_label}",
             text.overall,
-            pick(language, "RamShared swap", "Swap RamShared"),
             if cache.pooled.is_some() {
                 dashboard_phrase(language, DashboardPhrase::IndependentGpuCacheLabel)
             } else {
@@ -132,6 +157,7 @@ pub(super) fn draw_header(
     ];
     let color = match overall.as_str() {
         _ if lifecycle_verdict.is_some() => lifecycle_verdict.map_or(Color::Red, |(_, _, c)| c),
+        _ if standalone_zram => Color::Yellow,
         "HEALTHY" if !stale_sample => Color::Green,
         "HEALTHY" | "DEGRADED" | "UNKNOWN" => Color::Yellow,
         "BLOCKED" if gpu_delay.is_some() && !stale_sample => Color::Yellow,
@@ -186,5 +212,54 @@ pub(super) fn degraded_cause(observation: &Observation, language: Language) -> O
     // reserve shortage. This used to fall back to "control reserve" for every
     // GUARDED verdict, which turned a fail-closed boot (no daemon, or the
     // supervisor's recovery window) into a false memory-pressure claim.
+    None
+}
+
+pub(super) fn blocked_cause(observation: &Observation, language: Language) -> Option<String> {
+    if !observation
+        .string("overall_state")
+        .eq_ignore_ascii_case("BLOCKED")
+    {
+        return None;
+    }
+    if observation.bool_value("ghost") == Some(true) {
+        return Some(pick(language, "ghost swap detected", "swap fantasma detectado").to_string());
+    }
+    if observation
+        .value("order_ok")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return Some(
+            pick(
+                language,
+                "swap priority order",
+                "ordem de prioridade de swap",
+            )
+            .to_string(),
+        );
+    }
+    if let Some(first_reason) = observation
+        .value("reasons")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|reasons| {
+            reasons
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .find(|reason| !reason.is_empty())
+        })
+    {
+        return Some(reason_label(language, first_reason));
+    }
+    if observation.daemon_alive() == Some(false) {
+        return Some(pick(language, "daemon off", "daemon parado").to_string());
+    }
+    if observation
+        .string("guardian_state")
+        .eq_ignore_ascii_case("BLOCKED")
+    {
+        return Some(pick(language, "guardian blocked", "guardião bloqueado").to_string());
+    }
     None
 }

@@ -196,6 +196,25 @@ pub(super) fn validate_lifecycle_binding(binding: &LifecycleBinding) -> Result<(
             "lifecycle binding device cardinality or identity is invalid".into(),
         ));
     }
+    if !binding.preserved_foreign_zram.is_empty() {
+        let mut preserved_paths = std::collections::BTreeSet::new();
+        let invalid_preserved = zram_count != 0
+            || binding.preserved_foreign_zram.iter().any(|device| {
+                device.kind != ManagedDeviceKind::Zram
+                    || device_kind_for_path(&device.path) != Some(ManagedDeviceKind::Zram)
+                    || device.dev_t != device.sysfs_dev_t
+                    || !canonical_device_number(&device.dev_t)
+                    || device.sysfs_path.is_empty()
+                    || unique.contains(device.path.as_str())
+                    || !preserved_paths.insert(device.path.as_str())
+            });
+        if invalid_preserved {
+            return Err(CascadeError::Precondition(
+                "lifecycle binding preserved foreign zram cardinality or identity is invalid"
+                    .into(),
+            ));
+        }
+    }
     Ok(())
 }
 

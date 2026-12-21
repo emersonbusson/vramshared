@@ -50,7 +50,7 @@ pub(in crate::cascade::cascade_io) use std::time::{Duration, Instant};
 pub(in crate::cascade::cascade_io) const SHORT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(in crate::cascade::cascade_io) const SWAPOFF_TIMEOUT: Duration = Duration::from_secs(120);
 pub(in crate::cascade::cascade_io) const ORIGIN_DAEMON_READINESS_TIMEOUT: Duration =
-    Duration::from_secs(15);
+    Duration::from_secs(35);
 pub(in crate::cascade::cascade_io) const COMMAND_OUTPUT_LIMIT: usize = 64 * 1024;
 pub(in crate::cascade::cascade_io) const LIFECYCLE_BINDING_SCHEMA: u32 = 1;
 pub(in crate::cascade::cascade_io) const LIFECYCLE_BINDING_MAX_BYTES: u64 = 64 * 1024;
@@ -205,10 +205,13 @@ use host_origin::*;
 pub use host_origin::{ensure_sealed_guardian_running, ensure_sealed_origin_attached};
 
 mod setup;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(in crate::cascade::cascade_io) use setup::setup_new_cascade;
 #[allow(unused_imports)]
 pub(in crate::cascade::cascade_io) use setup::{
-    build_daemon_command, check_safety_net, open_bounded_daemon_log, setup_new_cascade,
-    spawn_daemon_with_deadline, stop_daemon_bounded, up_with_config,
+    build_daemon_command, check_safety_net, open_bounded_daemon_log, spawn_daemon_with_deadline,
+    stop_daemon_bounded, up_with_config,
 };
 
 // Legacy-cascade migration lives in `cascade/legacy_migration.rs`.

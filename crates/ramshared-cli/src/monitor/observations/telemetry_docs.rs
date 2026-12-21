@@ -15,7 +15,7 @@ use ramshared_vram::{GpuBudgetTelemetry, WorkerCacheTelemetry};
 use serde_json::{Map, Value};
 
 use super::super::model::GpuObservation;
-use super::super::vram_reserve_fields;
+use super::super::vram_reserve_fields_for_backend;
 use crate::workload;
 
 const BENCHMARK_EVIDENCE_SCHEMA_V1: &str = "ramshared-evidence/v1";
@@ -236,7 +236,11 @@ pub(in crate::monitor) fn gpu_observation_from_status(
         vram_reserve_sealed_min_mib,
         vram_reserve_sealed_percent,
         vram_reserve_runtime_buffer_mib,
-    ) = vram_reserve_fields(telemetry.total_bytes, telemetry.budget_bytes);
+    ) = vram_reserve_fields_for_backend(
+        &adapter.backend,
+        telemetry.total_bytes,
+        telemetry.budget_bytes,
+    );
 
     Some(GpuObservation {
         adapter: adapter.clone(),

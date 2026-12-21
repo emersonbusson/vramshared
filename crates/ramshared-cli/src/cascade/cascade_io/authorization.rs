@@ -101,17 +101,27 @@ pub(super) fn prove_exact_live_device_set(
     live_devices: &[BoundDeviceIdentity],
     expected_live_devices: &[BoundDeviceIdentity],
 ) -> Result<(), CascadeError> {
-    let mut expected = expected_live_devices.to_vec();
-    expected.sort();
-    if expected.windows(2).any(|pair| pair[0] == pair[1])
-        || expected
-            .iter()
-            .any(|device| !binding.devices.contains(device))
+    let mut expected_input = expected_live_devices.to_vec();
+    expected_input.sort();
+    if expected_input.windows(2).any(|pair| pair[0] == pair[1])
+        || expected_input.iter().any(|device| {
+            !binding.devices.contains(device) && !binding.preserved_foreign_zram.contains(device)
+        })
     {
         return Err(CascadeError::Precondition(
             "expected live-device set is not an exact subset of the lifecycle binding".into(),
         ));
     }
+
+    // Any immutable `preserved_foreign_zram` pinned at attach time must remain
+    // live with exact identity at every lifecycle stage and after NBD detach.
+    let mut expected = expected_input;
+    for preserved in &binding.preserved_foreign_zram {
+        if !expected.contains(preserved) {
+            expected.push(preserved.clone());
+        }
+    }
+    expected.sort();
 
     let mut observed = live_devices.to_vec();
     observed.sort();
@@ -177,6 +187,7 @@ pub(super) fn prove_live_devices_are_bound(
     let bound_by_path = binding
         .devices
         .iter()
+        .chain(binding.preserved_foreign_zram.iter())
         .map(|device| (device.path.as_str(), device))
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut seen_live = std::collections::BTreeSet::new();
@@ -303,6 +314,7 @@ pub(super) fn authorize_bound_environment_for(
     let bound_by_path = binding
         .devices
         .iter()
+        .chain(binding.preserved_foreign_zram.iter())
         .map(|device| (device.path.as_str(), device))
         .collect::<std::collections::BTreeMap<_, _>>();
     if paths.swap_dev_file.exists() {

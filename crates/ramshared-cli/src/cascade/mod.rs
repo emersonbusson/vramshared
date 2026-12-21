@@ -20,6 +20,7 @@
 mod supervisor_status;
 pub(crate) use supervisor_status::supervisor_status_shape_is_valid;
 
+#[allow(unused_imports)]
 pub(in crate::cascade) use ramshared_tier::TierPriorities;
 #[allow(unused_imports)]
 pub(in crate::cascade) use std::collections::{BTreeMap, BTreeSet};
@@ -219,13 +220,17 @@ pub(crate) mod boot_policy_host;
 mod swaps;
 #[allow(unused_imports)]
 pub use swaps::is_ramshared_logical_path;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(in crate::cascade) use swaps::lower_tier_free_bytes;
 #[allow(unused_imports)]
 pub(in crate::cascade) use swaps::{
     LegacyMigrationPlan, OrphanPlan, active_vram_block_swap, chrono_like_now, default_daemon,
     disk_swap_used_kib, diskstats_name_for_swap_path, has_device_path_shape,
     is_allowlisted_managed_path, is_fallback_swap_entry, is_ramshared_mapper_path,
-    lower_tier_free_bytes, numbered_device_basename, plan_legacy_migration, plan_orphan_action,
-    read_swaps, refuse_ghost_swap_state, refuse_unbound_managed_devices,
+    lower_tier_free_bytes_below, numbered_device_basename, plan_foreign_zram_coexistence,
+    plan_legacy_migration, plan_orphan_action, read_swaps, refuse_ghost_swap_state,
+    refuse_unbound_managed_devices,
 };
 pub use swaps::{
     SwapEntry, SwapTierRole, canonicalize_swap_path, daemon_kill_allowed, diskstats_role_name,

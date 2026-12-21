@@ -72,6 +72,7 @@ fn meta(release_installed: bool) -> DashboardMetadata {
         update_notice: None,
         release_installed,
         detected_gpu: None,
+        host_wddm_gpu: None,
     }
 }
 

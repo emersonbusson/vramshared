@@ -6,7 +6,7 @@
 # File: packaging/arch/PKGBUILD
 # Maintainer: Emerson Busson
 pkgname=ramshared
-pkgver=1.0.8
+pkgver=1.0.9
 pkgrel=1
 pkgdesc="Hardware-accelerated VRAM memory tiering & low-level kernel block drivers"
 # Only advertise architectures the release has qualified, so users never
@@ -90,7 +90,7 @@ package() {
     cd "$srcdir/$pkgname-$pkgver" 2>/dev/null || cd "$srcdir"
     local root="$PWD"
 
-    # One declaration, one inclusion list (customer-installation DT-8). This
+    # One declaration, one inclusion list. This
     # PKGBUILD maps each member's `kind` onto the Arch layout; it never
     # re-derives *which* product members exist. The table is the same one the
     # Debian, bundle and RPM builders stage from.

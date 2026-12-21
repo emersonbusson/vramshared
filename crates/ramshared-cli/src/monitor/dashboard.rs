@@ -11,6 +11,7 @@ mod compression;
 pub(super) mod gpu_status;
 mod header;
 mod host_memory;
+pub(super) mod host_wddm_gpu;
 mod lifecycle;
 mod operation_banner;
 mod views;
@@ -144,13 +145,38 @@ fn draw_main(
             top[1],
             lifecycle,
             metadata.detected_gpu.as_ref(),
+            metadata.host_wddm_gpu.as_ref(),
             language,
         );
         draw_calm_cache(frame, rows[2 + offset], lifecycle, language);
     } else {
         let gpu_width = usize::from(top[1].width.saturating_sub(2));
+        let fresh_host_wddm = metadata
+            .host_wddm_gpu
+            .as_ref()
+            .filter(|sample| sample.is_fresh_at(std::time::Instant::now()));
         let busy_line = gpu_sample.map_or_else(
-            || nvml_busy_line(observation, language, gpu_width),
+            || {
+                let sample_stale = observation_sample_is_stale(observation);
+                match classify_utilization(
+                    observation.value("gpu_utilization"),
+                    sample_stale,
+                    observation.epoch_ms,
+                ) {
+                    UtilizationStatus::NotMeasured if fresh_host_wddm.is_some() => String::new(),
+                    UtilizationStatus::NotMeasured
+                        if gpu_status::is_daemon_cleanly_stopped(observation) =>
+                    {
+                        pick(
+                            language,
+                            " GPU busy: inactive (daemon off)",
+                            " GPU ocupada: inativo (daemon parado)",
+                        )
+                        .to_string()
+                    }
+                    _ => nvml_busy_line(observation, language, gpu_width),
+                }
+            },
             |sample| sample.busy_line(language, gpu_width),
         );
         draw_gpu(
@@ -158,6 +184,7 @@ fn draw_main(
             top[1],
             observation,
             metadata.detected_gpu.as_ref(),
+            fresh_host_wddm,
             language,
             busy_line,
             gpu_process_rows,
@@ -207,6 +234,15 @@ fn draw_memory(
         lines.push(Line::from(
             if calm && host_memory_snapshot(observation).is_none() {
                 idle_memory_row(language, IdleRow::HostBridge).to_string()
+            } else if host_memory_snapshot(observation).is_none()
+                && gpu_status::is_standalone_zram_daemon_off(observation)
+            {
+                pick(
+                    language,
+                    " HOST WINDOWS: inactive (host bridge off)",
+                    " WINDOWS (host): inativo (ponte do host parada)",
+                )
+                .to_string()
             } else {
                 host_memory_line(observation, language)
             },
@@ -320,18 +356,35 @@ fn draw_memory(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_gpu(
     frame: &mut Frame<'_>,
     area: Rect,
     observation: &Observation,
     detected_gpu: Option<&gpu_status::DetectedGpuSummary>,
+    host_wddm_gpu: Option<&host_wddm_gpu::HostWddmGpuSample>,
     language: Language,
     busy_line: String,
     process_rows: Vec<String>,
 ) {
     let text = text(language);
+    let inner_width = usize::from(area.width.saturating_sub(2));
     let mut lines = Vec::new();
     if let Some(gpu) = observation.gpu.as_ref() {
+        if let Some(detected) = detected_gpu {
+            lines.push(Line::from(format!(
+                " {}: {}",
+                pick(language, "Adapter", "Adaptador"),
+                detected.name
+            )));
+        }
+        if let Some(ids) = host_wddm_gpu.and_then(|sample| sample.hardware_ids) {
+            lines.push(Line::from(format!(
+                " {}: {}",
+                pick(language, "Board", "Placa"),
+                ids.format_board_summary()
+            )));
+        }
         lines.push(Line::from(format!(
             " {} {} · {} {}",
             text.total,
@@ -362,13 +415,33 @@ fn draw_gpu(
         if let Some(detected) = detected_gpu {
             lines.extend(gpu_status::detected_gpu_lines(detected, language));
         }
-        lines.push(Line::from(pick(
-            language,
-            " Worker VRAM budget: not measured",
-            " Orçamento de VRAM do worker: não medido",
-        )));
+        if let Some(sample) = host_wddm_gpu {
+            lines.extend(gpu_status::host_wddm_gpu_lines(
+                sample,
+                detected_gpu,
+                language,
+                inner_width,
+            ));
+        }
+        lines.push(Line::from(
+            if gpu_status::is_daemon_cleanly_stopped(observation) {
+                pick(
+                    language,
+                    " Worker VRAM cache: inactive (daemon off)",
+                    " Cache VRAM do worker: inativo (daemon parado)",
+                )
+            } else {
+                pick(
+                    language,
+                    " Worker VRAM budget: not measured",
+                    " Orçamento de VRAM do worker: não medido",
+                )
+            },
+        ));
     }
-    lines.push(Line::from(busy_line));
+    if !busy_line.is_empty() {
+        lines.push(Line::from(busy_line));
+    }
     if let Some(gpu) = observation.gpu.as_ref()
         && !gpu.is_fresh_at(observation.epoch_ms, ramshared_vram::GPU_BUDGET_MAX_AGE_MS)
     {
@@ -378,7 +451,7 @@ fn draw_gpu(
     frame.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(Borders::ALL).title(text.gpu))
-            .wrap(Wrap { trim: true }),
+            .wrap(Wrap { trim: false }),
         area,
     );
 }
@@ -493,6 +566,32 @@ fn draw_action(
         return;
     }
     let text = text(language);
+    if gpu_status::is_standalone_zram_daemon_off(observation) {
+        let ratio = zram_ratio_line(observation, language);
+        let now = format!(
+            "{} {} ({ratio}).",
+            text.now.to_uppercase(),
+            pick(
+                language,
+                "Daemon off — monitoring standalone ZRAM and baseline swap live",
+                "Daemon parado — monitorando ZRAM autônomo e swap base ao vivo",
+            )
+        );
+        let action = format!(
+            "{}  {}",
+            text.action,
+            pick(
+                language,
+                "Run 'ramshared menu' or 'sudo ramshared install --plan' to activate.",
+                "Execute 'ramshared menu' ou 'sudo ramshared install --plan' para ativar.",
+            )
+        );
+        frame.render_widget(
+            Paragraph::new(vec![Line::from(now), Line::from(action)]).wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
     let now = action_now_line(observation, language);
     let disk_pct = tier_bytes(observation, "disk")
         .and_then(|(used, size)| tier_fill_pct(used, size))
