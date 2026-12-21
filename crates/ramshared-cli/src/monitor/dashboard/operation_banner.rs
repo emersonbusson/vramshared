@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/dashboard/operation_banner.rs
 //! Dynamic live progress banner for drains, startup/teardown, installs, and benchmarks.
 
@@ -393,6 +392,7 @@ mod tests {
             runtime_notice: None,
             update_notice: None,
             release_installed: true,
+            detected_gpu: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(132, 36)).expect("terminal");
         terminal

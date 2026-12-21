@@ -1,7 +1,7 @@
 // Author: Emerson Busson
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/tests/telemetry_and_memory_diagnostics.rs
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -40,6 +40,7 @@ fn dashboard_displays_build_revision_and_host_install_time_separately() {
         runtime_notice: None,
         update_notice: None,
         release_installed: false,
+        detected_gpu: None,
     };
     let backend = TestBackend::new(120, 40);
     let mut terminal = Terminal::new(backend).expect("test terminal");
