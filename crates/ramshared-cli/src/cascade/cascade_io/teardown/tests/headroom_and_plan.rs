@@ -205,8 +205,10 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
     use crate::cascade::cascade_io::absorber_record::AbsorberRecordStore;
     use crate::cascade::cascade_io::emergency_swap::create_in;
 
-    #[derive(Default)]
-    struct AbsorberRunner(RefCell<Vec<String>>);
+    struct AbsorberRunner {
+        commands: RefCell<Vec<String>>,
+        after_swapoff: String,
+    }
 
     impl CommandRunner for AbsorberRunner {
         fn run(&self, command: &str, args: &[&str]) -> Result<String, CascadeError> {
@@ -219,14 +221,20 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
                     .unwrap();
             }
             if command == "swapoff" {
-                TEST_SWAPS.with(|cell| *cell.borrow_mut() = Some(FALLBACK_SWAPS.into()));
+                TEST_SWAPS.with(|cell| *cell.borrow_mut() = Some(self.after_swapoff.clone()));
             }
-            self.0.borrow_mut().push(command.to_owned());
+            self.commands.borrow_mut().push(command.to_owned());
             Ok(String::new())
         }
     }
 
     let fixture = RecoveryFixture::new();
+    let fallback_swap = fixture.root.join("fallback.swap");
+    fs::write(&fallback_swap, b"fallback").unwrap();
+    let fallback_swaps = format!(
+        "Filename Type Size Used Priority\n{} file 4194304 1024 -2\n",
+        fallback_swap.display()
+    );
     let paths = &fixture.paths;
     let mut binding = fixture.binding.clone();
     binding.daemon_pid = std::process::id();
@@ -255,7 +263,10 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
         Ok(None)
     ));
 
-    let runner = AbsorberRunner::default();
+    let runner = AbsorberRunner {
+        commands: RefCell::new(Vec::new()),
+        after_swapoff: fallback_swaps.clone(),
+    };
     let absorber = create_in(
         &runner,
         1024 * 1024,
@@ -263,11 +274,11 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
         &|_| Some(GIB),
     )
     .unwrap();
-    assert_eq!(*runner.0.borrow(), ["fallocate", "mkswap", "swapon"]);
-    runner.0.borrow_mut().clear();
+    assert_eq!(*runner.commands.borrow(), ["fallocate", "mkswap", "swapon"]);
+    runner.commands.borrow_mut().clear();
     TEST_SWAPS.with(|cell| {
         *cell.borrow_mut() = Some(format!(
-            "{FALLBACK_SWAPS}{} file 1024 1 0\n",
+            "{fallback_swaps}{} file 1024 1 0\n",
             absorber.path.display()
         ));
     });
@@ -292,15 +303,15 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
             let error = authorize_peer_for_cleanup(paths, invalid).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
             retire_emergency_swap(&runner, paths, invalid, &absorber);
-            assert!(runner.0.borrow().is_empty());
+            assert!(runner.commands.borrow().is_empty());
             let retained = fs::metadata(&absorber.path).unwrap();
             assert_eq!(retained.ino(), original_backing.ino());
             assert_eq!(retained.len(), original_backing.len());
         }
     }
-    TEST_SWAPS.with(|cell| *cell.borrow_mut() = Some(FALLBACK_SWAPS.into()));
+    TEST_SWAPS.with(|cell| *cell.borrow_mut() = Some(fallback_swaps.clone()));
     retire_emergency_swap(&runner, paths, &binding, &absorber);
-    assert!(runner.0.borrow().is_empty());
+    assert!(runner.commands.borrow().is_empty());
     assert!(absorber.path.exists());
 
     TEST_SWAPS.with(|cell| *cell.borrow_mut() = active_swaps);
@@ -325,14 +336,15 @@ fn emergency_cleanup_revalidates_native_peer_without_windows_memory() {
         .is_safe()
     };
     retire_emergency_swap_with_budget(&runner, paths, &binding, &absorber, budget);
-    assert!(runner.0.borrow().is_empty());
+    assert!(runner.commands.borrow().is_empty());
     assert!(absorber.path.exists());
 
     let store = AbsorberRecordStore::open(paths).unwrap();
     store.publish(absorber.backing()).unwrap();
     retire_emergency_swap_with_budget(&runner, paths, &binding, &absorber, budget);
-    assert_eq!(*runner.0.borrow(), ["swapoff"]);
+    assert_eq!(*runner.commands.borrow(), ["swapoff"]);
     assert!(!absorber.path.exists());
+    assert!(fallback_swap.exists());
     assert!(store.load().unwrap().is_none());
 
     assert_eq!(fs::read(&paths.cache_status_file).unwrap(), evidence);
