@@ -2,7 +2,7 @@
 // Author: Emerson Busson
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/ramshared
+// Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/cascade/cascade_io/predecessor_swap.rs
 //! Exact disjoint swap role partition (`M`, `L`, `F`) and strict v3 schema.
 //!

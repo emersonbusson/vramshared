@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -260,6 +259,9 @@ const SURFACES: &[Surface] = &[
             "--max-latency-ms",
             "--min-order-7-chunks",
             "--log",
+            "--gpu-d3d12",
+            "--mib",
+            "--mode",
             "--json",
         ],
         refuses: &[],
@@ -447,7 +449,7 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
-        "      --accept-wsl2-nbd       arm NBD-backed swap on WSL2 (a peer failure can SIGBUS pages on the tier)",
+        "      --accept-wsl2-nbd       arm NBD-backed swap on WSL2 (opt-in; a peer failure can SIGBUS pages on the tier)",
     );
     line(
         stderr,
@@ -504,6 +506,10 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     line(
         stderr,
         "                         [--min-order-7-chunks N] [--log PATH] [--json]",
+    );
+    line(
+        stderr,
+        "  ramshared bench --gpu-d3d12 [--mib <64..=512>] [--mode <compute|copy|both>] [--json]",
     );
     line(
         stderr,

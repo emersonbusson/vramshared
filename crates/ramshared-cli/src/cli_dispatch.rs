@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -350,9 +349,12 @@ impl CliActionRunner for SystemCliActions {
     fn stress(
         &mut self,
         args: &[String],
-        _stdout: &mut dyn Write,
+        stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> ExitCode {
+        if stress::gpu_d3d12_bench::wants_gpu_d3d12(args) {
+            return stress::gpu_d3d12_bench::dispatch(args, stdout, stderr);
+        }
         match stress::parse_stress_args(args) {
             Ok(opts) => to_exit(stress::run(&opts), stderr),
             Err(error) => parse_refusal_exit(error, stderr),

@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -27,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod campaign;
 mod classify;
+pub(crate) mod gpu_d3d12_bench;
 
 pub const WSL2_MIN_PHYSICAL_HEADROOM_MB: u64 = 600;
 pub const MIN_ORDER_7_BUDDY_CHUNKS: u64 = 8;
@@ -526,7 +526,7 @@ pub fn parse_stress_args(args: &[String]) -> Result<StressOptions, String> {
         // budget: `SupervisorState::Critical` starts at `psi_full_avg10 >= 5.0`
         // for five consecutive samples, and Continuation refuses `Critical`.
         // Raising this clamp cannot make `--full-three-tier` reachable while
-        // that streak rule holds. Two contracts, not one — see verified test case.
+        // that streak rule holds. Two contracts, not one.
         opts.max_psi_full = opts.max_psi_full.min(10.0);
     }
     Ok(opts)

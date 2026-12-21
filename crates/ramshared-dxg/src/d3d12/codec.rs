@@ -1,10 +1,9 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-dxg/src/d3d12/codec.rs
-//! Single-thread D3D12 VRAM storage + CPU LZ4 `GpuDeviceCodec` (`contract requirement`).
+//! Single-thread D3D12 VRAM storage + CPU LZ4 `GpuDeviceCodec`.
 //!
 //! Stores compressed or raw payloads strictly inside the allocated D3D12
 //! default buffer (no host shadow payload), using preallocated fixed scratch
@@ -41,7 +40,7 @@ pub struct D3d12VramLz4Codec<'p> {
 }
 
 impl<'p> D3d12VramLz4Codec<'p> {
-    /// Allocates the device slab backing and fixed scratch tables under `grant` (`contract requirement`).
+    /// Allocates the device slab backing and fixed scratch tables under `grant`.
     pub fn new(provider: &'p D3D12VramProvider, grant: Grant) -> Result<Self, CodecError> {
         if grant.max_frames == 0 || grant.max_slab_bytes == 0 {
             return Err(CodecError::BackendFailure(
@@ -1151,5 +1150,21 @@ mod tests {
             assert!(!e.to_string().is_empty());
             let _ = VramError::from(e);
         }
+
+        // Regression test: pre-advanced completed fence (e.g. after a 16 MiB canary) must start
+        // strictly above `completed_fence`, and a device-removed sentinel must poison immediately.
+        let (ops_adv, state_adv) = MockD3d12Ops::new();
+        state_adv.borrow_mut().completed_fence = 64;
+        let provider_adv = D3D12VramProvider::from_ops(test_node(), Box::new(ops_adv));
+        assert!(!provider_adv.is_poisoned());
+        {
+            let mut mem_adv = provider_adv.alloc(MIN_ALLOC_ALIGNMENT_BYTES).unwrap();
+            mem_adv.write_at(0, &[0xAB; 16]).unwrap();
+            assert_eq!(state_adv.borrow().completed_fence, 65);
+        }
+        let (ops_rem, state_rem) = MockD3d12Ops::new();
+        state_rem.borrow_mut().fault = FaultMode::DeviceRemovedSentinel;
+        let provider_rem = D3D12VramProvider::from_ops(test_node(), Box::new(ops_rem));
+        assert!(provider_rem.is_poisoned());
     }
 }
