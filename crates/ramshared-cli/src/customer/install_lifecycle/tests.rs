@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_lifecycle/tests.rs
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,6 +14,39 @@ use crate::customer::install_args::{InstallMode, InstallRequest};
 use crate::customer::install_units::UnitRuntimeStatus;
 
 mod native_observation;
+
+pub(in crate::customer) struct NoopLifecycleHost;
+
+impl LifecycleHost for NoopLifecycleHost {
+    fn observe_live_state(
+        &self,
+        _unit_host: &dyn UnitHost,
+        _boot_host: &dyn BootPolicyHost,
+    ) -> Result<LiveRuntimeState, CustomerError> {
+        Ok(LiveRuntimeState::default())
+    }
+    fn evaluate_drain_safety(&self) -> Result<DrainSafetyVerdict, CustomerError> {
+        Ok(DrainSafetyVerdict {
+            safe: true,
+            reason: "noop".to_owned(),
+        })
+    }
+    fn stop_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
+        Ok(())
+    }
+    fn start_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
+        Ok(())
+    }
+    fn disable_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
+        Ok(())
+    }
+    fn enable_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
+        Ok(())
+    }
+    fn run_ordered_down(&mut self) -> Result<(), CustomerError> {
+        Ok(())
+    }
+}
 
 struct FakeUnits {
     states: BTreeMap<String, UnitRuntimeStatus>,
@@ -54,6 +86,7 @@ impl BootPolicyHost for FakeBoot {
 #[derive(Default)]
 struct FakeLifecycle {
     live: LiveRuntimeState,
+    predecessor: Option<Result<Option<PinnedBaseline>, CustomerError>>,
     drain: Option<DrainSafetyVerdict>,
     fail_start_on: Option<&'static str>,
     fail_stop_on: Option<&'static str>,
@@ -70,6 +103,15 @@ impl LifecycleHost for FakeLifecycle {
         _boot_host: &dyn BootPolicyHost,
     ) -> Result<LiveRuntimeState, CustomerError> {
         Ok(self.live.clone())
+    }
+    fn observe_foreign_predecessor_baseline(
+        &self,
+    ) -> Result<Option<PinnedBaseline>, CustomerError> {
+        match &self.predecessor {
+            Some(Ok(opt)) => Ok(opt.clone()),
+            Some(Err(err)) => Err(err.clone()),
+            None => Ok(None),
+        }
     }
     fn evaluate_drain_safety(&self) -> Result<DrainSafetyVerdict, CustomerError> {
         Ok(self.drain.clone().unwrap_or(DrainSafetyVerdict {
@@ -829,9 +871,8 @@ fn prepare_upgrade_stops_and_restores_supervisor_even_when_cascade_is_inactive()
     );
 }
 
-/// design contract contract requirement: attended install publishes live 4-step
-/// `OperationProgressV1` phases and cleans up the progress file on both success
-/// and failure.
+/// Attended install publishes live 4-step `OperationProgressV1` phases and cleans
+/// up the progress file on both success and failure.
 #[test]
 fn attended_apply_publishes_install_progress_phases_and_cleans_up_on_finish_and_error() {
     let dir =
@@ -921,7 +962,7 @@ fn attended_apply_publishes_install_progress_phases_and_cleans_up_on_finish_and_
         &boot,
         &mut lifecycle,
         &mut out,
-        |_, _, _| {
+        |_, _, _, _| {
             let raw = std::fs::read_to_string(&progress_path).unwrap();
             let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
             *seen_stage.borrow_mut() = Some((
@@ -961,7 +1002,7 @@ fn attended_apply_publishes_install_progress_phases_and_cleans_up_on_finish_and_
         &boot,
         &mut lifecycle,
         &mut out,
-        |_, _, _| {
+        |_, _, _, _| {
             assert!(progress_path.exists());
             Err(fs_error(
                 CustomerReason::IdentityChanged,
@@ -976,4 +1017,238 @@ fn attended_apply_publishes_install_progress_phases_and_cleans_up_on_finish_and_
         "progress file must be cleaned up when apply fails"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sample_foreign_baseline() -> PinnedBaseline {
+    use crate::cascade::cascade_io::predecessor_swap::{PinnedFallbackSwap, PinnedPredecessorSwap};
+    let boot = "11111111-2222-4333-8444-555555555555".to_string();
+    PinnedBaseline {
+        boot_id: boot.clone(),
+        managed: Vec::new(),
+        legacy_predecessor_swaps: vec![PinnedPredecessorSwap {
+            path: "/dev/zram0".into(),
+            dev_t: "252:0".into(),
+            sysfs_target: "/sys/devices/virtual/block/zram0".into(),
+            sysfs_dev_t: "252:0".into(),
+            boot_id: boot,
+            disk_generation: 31,
+            size_kib: 10_485_756,
+            priority: 100,
+        }],
+        preserved_fallbacks: vec![PinnedFallbackSwap {
+            path: "/dev/sdc".into(),
+            dev_t: Some("8:32".into()),
+            fs_dev: None,
+            inode: None,
+            mount_id: None,
+            size_kib: 8_388_608,
+            priority: -2,
+        }],
+    }
+}
+
+#[test]
+fn attended_predecessor_apply_and_inactive_auto_update_preserve_foreign_zram() {
+    let dir = tempfile::tempdir().unwrap();
+    let selector = dir.path().join("current");
+    let prior = dir.path().join("v1.0.8");
+    std::fs::create_dir_all(&prior).unwrap();
+    std::os::unix::fs::symlink(&prior, &selector).unwrap();
+    let baseline = sample_foreign_baseline();
+
+    // 1. Attended inactive upgrade with --allow-legacy-zram-predecessor passes with zero drain/stop.
+    let mut req = base_req(false, true);
+    req.allow_legacy_zram_predecessor = true;
+    req.approved_version = Some("v1.0.9-rc.1".into());
+    let mut units = FakeUnits {
+        states: BTreeMap::new(),
+    };
+    let boot = FakeBoot {
+        enabled: BTreeMap::new(),
+    };
+    let mut lifecycle = FakeLifecycle {
+        live: LiveRuntimeState {
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        predecessor: Some(Ok(Some(baseline.clone()))),
+        drain: Some(DrainSafetyVerdict {
+            safe: false,
+            reason: "unbound_zram".into(),
+        }),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut seen_baseline = None;
+    run_attended_apply_with(
+        &req,
+        &selector,
+        None,
+        &mut units,
+        &boot,
+        &mut lifecycle,
+        &mut out,
+        |_, _, pred, _| {
+            seen_baseline = pred.cloned();
+            Ok(CommittedInstall {
+                release: "v1.0.9-rc.1".into(),
+                selector: selector.clone(),
+                posture: crate::cascade::posture::Posture::Swap,
+                enroll_outcome: None,
+            })
+        },
+    )
+    .expect("inactive predecessor upgrade must succeed without swapoff");
+    assert_eq!(seen_baseline.as_ref(), Some(&baseline));
+    assert!(
+        lifecycle.events.is_empty(),
+        "must never touch systemd or swap"
+    );
+    assert!(String::from_utf8_lossy(&out).contains("NBD_INSTALL_ACTIVATION=OFF"));
+
+    // 2. Adverse: attended predecessor apply refuses when any unit is active or enrolled.
+    let mut active_lc = FakeLifecycle {
+        live: LiveRuntimeState {
+            cascade_active: true,
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        predecessor: Some(Ok(Some(baseline.clone()))),
+        ..Default::default()
+    };
+    let err = run_attended_apply_with(
+        &req,
+        &selector,
+        None,
+        &mut units,
+        &boot,
+        &mut active_lc,
+        &mut Vec::new(),
+        |_, _, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert_eq!(err.reason, CustomerReason::ActiveSession);
+
+    // 3. Adverse: attended predecessor apply refuses when foreign baseline is absent/unproved.
+    let mut unproved_lc = FakeLifecycle {
+        live: LiveRuntimeState {
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        predecessor: Some(Ok(None)),
+        ..Default::default()
+    };
+    let err = run_attended_apply_with(
+        &req,
+        &selector,
+        None,
+        &mut units,
+        &boot,
+        &mut unproved_lc,
+        &mut Vec::new(),
+        |_, _, _, _| unreachable!(),
+    )
+    .unwrap_err();
+    assert_eq!(err.reason, CustomerReason::ObservationUnavailable);
+
+    // 4. Unattended auto-update admits verified foreign predecessor when all units are OFF/disabled.
+    let outcome = prepare_auto_update_quiescence(
+        LiveRuntimeState {
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        &mut lifecycle,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        AutoUpdateQuiescence::Ready {
+            quiescence: UpgradeQuiescenceState::default(),
+            predecessor: Some(baseline.clone()),
+        }
+    );
+    let mut auto_req = base_req(false, false);
+    assert!(configure_auto_update_apply_request(
+        &mut auto_req,
+        &UpgradeQuiescenceState::default(),
+        false,
+        true
+    ));
+    assert!(auto_req.allow_legacy_zram_predecessor && auto_req.no_enroll && auto_req.no_activate);
+
+    // 5. Adverse: auto-update MUST defer when cascade is active or boot-enrolled even if baseline exists.
+    let deferred_active = prepare_auto_update_quiescence(
+        LiveRuntimeState {
+            cascade_active: true,
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        &mut lifecycle,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(deferred_active, AutoUpdateQuiescence::Deferred(_)));
+
+    // 6. Adverse: auto-update MUST defer when foreign predecessor observation fails (e.g., orphan ZRAM).
+    let mut failing_lc = FakeLifecycle {
+        live: LiveRuntimeState {
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        predecessor: Some(Err(fs_error(
+            CustomerReason::ActiveSession,
+            "orphan zram",
+            CustomerState::Active,
+        ))),
+        drain: Some(DrainSafetyVerdict {
+            safe: false,
+            reason: "orphan_zram".into(),
+        }),
+        ..Default::default()
+    };
+    let deferred_err = prepare_auto_update_quiescence(
+        LiveRuntimeState {
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        &mut failing_lc,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        deferred_err,
+        AutoUpdateQuiescence::Deferred("orphan_zram".into())
+    );
+
+    // 7. Fresh install with --allow-legacy-zram-predecessor and live read-only adapter call.
+    let fresh_selector = dir.path().join("fresh-current");
+    let mut fresh_lc = FakeLifecycle {
+        live: LiveRuntimeState {
+            active_managed_swap: true,
+            ..Default::default()
+        },
+        predecessor: Some(Ok(Some(baseline.clone()))),
+        ..Default::default()
+    };
+    run_attended_apply_with(
+        &req,
+        &fresh_selector,
+        None,
+        &mut units,
+        &boot,
+        &mut fresh_lc,
+        &mut Vec::new(),
+        |_, _, pred, _| {
+            assert_eq!(pred, Some(&baseline));
+            Ok(CommittedInstall {
+                release: "v1.0.9-rc.1".into(),
+                selector: fresh_selector.clone(),
+                posture: crate::cascade::posture::Posture::Swap,
+                enroll_outcome: None,
+            })
+        },
+    )
+    .expect("fresh predecessor install must pass");
+    let _ = SystemLifecycleHost::production(false).observe_foreign_predecessor_baseline();
 }

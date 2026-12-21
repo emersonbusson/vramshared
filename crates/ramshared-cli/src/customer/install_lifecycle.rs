@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_lifecycle.rs
 //! Fail-closed post-install activation and seamless active-tier auto-update lifecycle.
 
@@ -24,6 +23,7 @@ use super::{CustomerError, CustomerReason, CustomerState};
 use crate::cascade::boot_policy_effect::{
     BootPolicyHost, CASCADE_UNIT, HEALTH_UNIT, HOST_GATE_UNIT, SUPERVISOR_UNIT, observe_boot_policy,
 };
+use crate::cascade::cascade_io::predecessor_swap::PinnedBaseline;
 use crate::operation_progress::{OperationProgressGuard, ProgressUpdate};
 
 const ENABLE_ORDER: [&str; 3] = [HOST_GATE_UNIT, SUPERVISOR_UNIT, CASCADE_UNIT];
@@ -57,6 +57,15 @@ pub(super) struct LiveRuntimeState {
 }
 
 impl LiveRuntimeState {
+    pub(super) fn all_units_inactive_and_unenrolled(&self) -> bool {
+        !self.cascade_active
+            && !self.supervisor_active
+            && !self.host_gate_active
+            && !self.health_active
+            && !self.health_enabled
+            && !self.boot_enrolled
+    }
+
     pub(super) fn needs_upgrade_quiescence(&self) -> bool {
         self.cascade_active
             || self.supervisor_active
@@ -91,12 +100,26 @@ pub(super) enum PrepareUpgradeOutcome {
     Deferred(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum AutoUpdateQuiescence {
+    Ready {
+        quiescence: UpgradeQuiescenceState,
+        predecessor: Option<PinnedBaseline>,
+    },
+    Deferred(String),
+}
+
 pub(super) trait LifecycleHost {
     fn observe_live_state(
         &self,
         unit_host: &dyn UnitHost,
         boot_host: &dyn BootPolicyHost,
     ) -> Result<LiveRuntimeState, CustomerError>;
+    fn observe_foreign_predecessor_baseline(
+        &self,
+    ) -> Result<Option<PinnedBaseline>, CustomerError> {
+        Ok(None)
+    }
     fn evaluate_drain_safety(&self) -> Result<DrainSafetyVerdict, CustomerError>;
     fn stop_unit(&mut self, unit: &str) -> Result<(), CustomerError>;
     fn start_unit(&mut self, unit: &str) -> Result<(), CustomerError>;
@@ -253,6 +276,34 @@ pub(super) fn prepare_upgrade_with_custody(
     prepare_upgrade_from_state(live, lifecycle, false)
 }
 
+pub(super) fn prepare_auto_update_quiescence(
+    live: LiveRuntimeState,
+    lifecycle: &mut dyn LifecycleHost,
+    custody: Option<(&InstallerLock, Option<&DrainInputs>)>,
+) -> Result<AutoUpdateQuiescence, CustomerError> {
+    let has_pending_drain = match custody {
+        Some((lock, _)) => lock.active_inputs()?.is_some(),
+        None => false,
+    };
+    if !has_pending_drain
+        && live.active_managed_swap
+        && live.all_units_inactive_and_unenrolled()
+        && let Ok(Some(baseline)) = lifecycle.observe_foreign_predecessor_baseline()
+    {
+        return Ok(AutoUpdateQuiescence::Ready {
+            quiescence: UpgradeQuiescenceState::default(),
+            predecessor: Some(baseline),
+        });
+    }
+    match prepare_upgrade_with_custody(live, lifecycle, custody)? {
+        PrepareUpgradeOutcome::Ready(quiescence) => Ok(AutoUpdateQuiescence::Ready {
+            quiescence,
+            predecessor: None,
+        }),
+        PrepareUpgradeOutcome::Deferred(reason) => Ok(AutoUpdateQuiescence::Deferred(reason)),
+    }
+}
+
 fn prepare_upgrade_from_state(
     state: LiveRuntimeState,
     lifecycle: &mut dyn LifecycleHost,
@@ -341,6 +392,7 @@ pub(super) fn run_attended_apply_with(
     apply_fn: impl FnOnce(
         &InstallRequest,
         &mut dyn UnitHost,
+        Option<&PinnedBaseline>,
         &mut dyn Write,
     ) -> Result<CommittedInstall, CustomerError>,
 ) -> Result<(), CustomerError> {
@@ -361,6 +413,43 @@ pub(super) fn run_attended_apply_with(
             ));
         }
     };
+    if req.allow_legacy_zram_predecessor {
+        if let Some((lock, _)) = custody {
+            if !installed {
+                lock.validate_no_prior_install()?;
+            } else if lock.active_inputs()?.is_some() {
+                return Err(super::transition::recovery_refusal(
+                    "an owned installer drain must settle before predecessor install",
+                ));
+            }
+        }
+        let live = lifecycle.observe_live_state(unit_host, boot_host)?;
+        if !live.all_units_inactive_and_unenrolled() {
+            return Err(fs_error(
+                CustomerReason::ActiveSession,
+                "NBD_INSTALL_REASON=LEGACY_PREDECESSOR_REQUIRES_INACTIVE_RUNTIME",
+                CustomerState::Active,
+            ));
+        }
+        let baseline = lifecycle
+            .observe_foreign_predecessor_baseline()?
+            .ok_or_else(|| {
+                fs_error(
+                    CustomerReason::ObservationUnavailable,
+                    "NBD_INSTALL_REASON=FOREIGN_BASELINE_UNPROVED",
+                    CustomerState::UnknownBlocked,
+                )
+            })?;
+        update_install_phase(progress.as_ref(), PHASE_STAGE_RELEASE, 3, release_target);
+        let outcome = apply_fn(req, unit_host, Some(&baseline), stdout)
+            .map(|committed| (committed, ActivationOutcome::Off));
+        if installed {
+            complete_drain_custody(custody, &outcome, unit_host)?;
+        }
+        let (committed, activation) = outcome?;
+        emit_committed_install(&committed, &activation, req.json, stdout);
+        return Ok(());
+    }
     if installed {
         let live = lifecycle.observe_live_state(unit_host, boot_host)?;
         if live.needs_upgrade_quiescence() || custody.is_some() {
@@ -389,7 +478,7 @@ pub(super) fn run_attended_apply_with(
                 apply_req.enroll_default = true;
             }
             update_install_phase(progress.as_ref(), PHASE_STAGE_RELEASE, 3, release_target);
-            let apply_res = apply_fn(&apply_req, unit_host, stdout);
+            let apply_res = apply_fn(&apply_req, unit_host, None, stdout);
             update_install_phase(progress.as_ref(), PHASE_ACTIVATE_CASCADE, 4, release_target);
             let outcome = finish_upgrade_lifecycle(
                 &quiescence,
@@ -408,7 +497,7 @@ pub(super) fn run_attended_apply_with(
         lock.validate_no_prior_install()?;
     }
     update_install_phase(progress.as_ref(), PHASE_STAGE_RELEASE, 3, release_target);
-    let committed = apply_fn(req, unit_host, stdout)?;
+    let committed = apply_fn(req, unit_host, None, stdout)?;
     let activation = if should_activate_after_install(req, committed.enroll_outcome.as_ref()) {
         update_install_phase(progress.as_ref(), PHASE_ACTIVATE_CASCADE, 4, release_target);
         lifecycle.ensure_recommended_config(stdout);
@@ -664,48 +753,26 @@ pub(super) fn finalize_auto_update_outcome(
     }
 }
 
+pub(super) fn configure_auto_update_apply_request(
+    apply_req: &mut InstallRequest,
+    quiescence: &UpgradeQuiescenceState,
+    base_no_activate: bool,
+    has_predecessor: bool,
+) -> bool {
+    apply_req.enroll_default = quiescence.was_boot_enrolled;
+    apply_req.no_enroll = !quiescence.was_boot_enrolled;
+    if has_predecessor {
+        apply_req.allow_legacy_zram_predecessor = true;
+        apply_req.no_activate = true;
+    }
+    base_no_activate || has_predecessor
+}
+
 pub(super) fn activation_log_suffix(activation: &ActivationOutcome) -> &'static str {
     match activation {
         ActivationOutcome::Active => " activation=ACTIVE",
         ActivationOutcome::Off => "",
         ActivationOutcome::Refused { .. } => " activation=REFUSED",
-    }
-}
-
-/// No-op lifecycle adapter used by isolated package-transaction unit tests that
-/// do not touch live systemd or swap.
-#[cfg(test)]
-pub(super) struct NoopLifecycleHost;
-
-#[cfg(test)]
-impl LifecycleHost for NoopLifecycleHost {
-    fn observe_live_state(
-        &self,
-        _unit_host: &dyn UnitHost,
-        _boot_host: &dyn BootPolicyHost,
-    ) -> Result<LiveRuntimeState, CustomerError> {
-        Ok(LiveRuntimeState::default())
-    }
-    fn evaluate_drain_safety(&self) -> Result<DrainSafetyVerdict, CustomerError> {
-        Ok(DrainSafetyVerdict {
-            safe: true,
-            reason: "noop".to_owned(),
-        })
-    }
-    fn stop_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
-        Ok(())
-    }
-    fn start_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
-        Ok(())
-    }
-    fn disable_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
-        Ok(())
-    }
-    fn enable_unit(&mut self, _unit: &str) -> Result<(), CustomerError> {
-        Ok(())
-    }
-    fn run_ordered_down(&mut self) -> Result<(), CustomerError> {
-        Ok(())
     }
 }
 
@@ -716,3 +783,5 @@ use system::{map_drain_plan_verdict, map_ordered_down_error};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::NoopLifecycleHost;

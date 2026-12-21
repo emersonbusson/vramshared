@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_apply.rs
 //! Verified package apply, sealing, selector publication, and rollback custody.
 
@@ -24,9 +23,7 @@ use super::install_transaction::{INSTALL_RESERVE_BYTES, InstallEnvironment, reso
 use super::install_units::{
     SystemUnitHost, UnitHost, UnitInstallCustody, check_install_units, inspect_and_stage_units,
 };
-use super::package::{
-    MAX_PAYLOAD_MANIFEST_BYTES, PayloadIdentity, PayloadManifest, RETIRED_LIFECYCLE_UNIT,
-};
+use super::package::{MAX_PAYLOAD_MANIFEST_BYTES, RETIRED_LIFECYCLE_UNIT};
 use super::package_admission::{LifecycleOwnership, LifecycleSnapshot};
 use super::package_prepare::{PreparePaths, prepare_admitted};
 use super::package_publish::clear_publication_journal;
@@ -36,7 +33,7 @@ use super::package_selector::{
     publish_sealed_selector, reconcile_selector, record_prepared_intent,
     remove_owned_unselected_release,
 };
-use super::package_source::stream::{MemoryObservation, MemoryRequirement};
+use super::package_source::stream::MemoryObservation;
 use super::package_source::{DeclaredBundle, MEMBER_LIMIT, StreamVerifiedBundle};
 use super::package_stage_journal::{cleanup_staged_members, clear_stage_journal};
 use super::package_transition::{PackageObservation, begin_verified_package_held};
@@ -49,21 +46,23 @@ use super::release_ordering::{ReleaseOrder, find_previous_bundle, release_is_new
 use super::transition::{CustomerTransitionGuard, PackageAction, PackagePending, clear_pending};
 use super::{CustomerError, CustomerReason, CustomerState};
 use crate::cascade::boot_policy_effect::{BootPolicyHost, CASCADE_UNIT};
+use crate::cascade::cascade_io::predecessor_swap::PinnedBaseline;
 use crate::cascade::posture::Posture;
-use crate::installed_image::{observe_installed_input_bundle_digest, sha256_reader};
+use crate::installed_image::observe_installed_input_bundle_digest;
 use crate::operation_progress::PACKAGE_COMMIT;
 use crate::release_identity::{MAX_SEALED_TEXT_BYTES, read_release_version};
 
 mod drain_verification;
 pub(crate) mod priority;
-use drain_verification::{read_prior_sink, resolve_prior_identity, verify_quiesced_install};
-pub(super) use drain_verification::{verify_committed_request, verify_install};
+pub(super) use drain_verification::{
+    map_predecessor_observation_error, verify_committed_request, verify_declared_payload_identity,
+    verify_install,
+};
+use drain_verification::{
+    memory_policy, read_prior_sink, resolve_prior_identity, verify_quiesced_install,
+};
 
 const MAX_TOTAL_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
-const STREAM_WORK_BYTES: u64 = 1024 * 1024;
-const STREAM_GUEST_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
-const STREAM_HOST_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
-const STREAM_MAX_AGE_MS: u64 = 5_000;
 
 struct ApplyInputs<'a> {
     approved_ver: &'a str,
@@ -144,44 +143,6 @@ pub(super) fn verify_candidate_trust(
     })
 }
 
-pub(super) fn verify_declared_payload_identity(
-    bundle_dir: &Path,
-    manifest_bytes: &[u8],
-) -> Result<(), CustomerError> {
-    let manifest = PayloadManifest::parse(manifest_bytes)?;
-    let cli_bytes = std::fs::read(bundle_dir.join("bin/ramshared")).map_err(|_| {
-        install_err(
-            CustomerReason::IdentityChanged,
-            "NBD_INSTALL_REASON=PAYLOAD_BINARY_UNREADABLE (bin/ramshared)",
-        )
-    })?;
-    let daemon_bytes = std::fs::read(bundle_dir.join("bin/ramsharedd")).map_err(|_| {
-        install_err(
-            CustomerReason::IdentityChanged,
-            "NBD_INSTALL_REASON=PAYLOAD_BINARY_UNREADABLE (bin/ramsharedd)",
-        )
-    })?;
-    let cli_sha256 = sha256_reader(&mut cli_bytes.as_slice()).unwrap_or_default();
-    let daemon_sha256 = sha256_reader(&mut daemon_bytes.as_slice()).unwrap_or_default();
-    manifest.verify_member_bytes("ramshared", &cli_bytes)?;
-    manifest.verify_member_bytes("ramsharedd", &daemon_bytes)?;
-    manifest.verify_identity(&PayloadIdentity {
-        architecture: manifest.architecture,
-        product_version: manifest.product.version.clone(),
-        cli_sha256,
-        daemon_sha256,
-    })
-}
-
-fn memory_policy() -> MemoryRequirement {
-    MemoryRequirement {
-        work_bytes: STREAM_WORK_BYTES,
-        guest_reserve_bytes: STREAM_GUEST_RESERVE_BYTES,
-        host_reserve_bytes: STREAM_HOST_RESERVE_BYTES,
-        max_age_ms: STREAM_MAX_AGE_MS,
-    }
-}
-
 fn resolve_previous_evidence(
     req: &InstallRequest,
     env: &InstallEnvironment,
@@ -233,7 +194,6 @@ fn resolve_previous_evidence(
 }
 
 fn validate_apply_inputs(req: &InstallRequest) -> Result<ApplyInputs<'_>, CustomerError> {
-    req.check_predecessor_custody()?;
     let approved_ver = req.approved_version.as_deref().ok_or_else(|| {
         install_err(
             CustomerReason::UnsupportedSurface,
@@ -493,6 +453,7 @@ fn admit_apply_transaction<'a>(
     candidate: &'a VerifiedCandidate,
     streamed: &'a StreamVerifiedBundle<'a>,
     prior: &PriorInstallState,
+    predecessor_baseline: Option<&PinnedBaseline>,
     unit_host: &mut dyn UnitHost,
     memory_obs: &mut dyn FnMut() -> Option<MemoryObservation>,
 ) -> Result<
@@ -557,7 +518,7 @@ fn admit_apply_transaction<'a>(
     };
     let mut observe = || {
         if env.require_root {
-            verify_quiesced_install(env, prior, || check_units(unit_host))?;
+            verify_quiesced_install(env, prior, predecessor_baseline, || check_units(unit_host))?;
         }
         Ok(PackageObservation {
             snapshot: LifecycleSnapshot {
@@ -593,6 +554,7 @@ pub(super) fn execute_verified_apply(
     installer_lock: Option<&InstallerLock>,
     unit_host: &mut dyn UnitHost,
     boot_host: &impl BootPolicyHost,
+    predecessor_baseline: Option<&PinnedBaseline>,
     memory_obs: &mut dyn FnMut() -> Option<MemoryObservation>,
     stdout: &mut dyn Write,
 ) -> Result<CommittedInstall, CustomerError> {
@@ -629,7 +591,15 @@ pub(super) fn execute_verified_apply(
         lock.record_package_plan(req.enroll_default)?;
     }
     let (admitted, pending, releases_id) = admit_apply_transaction(
-        req, env, &inputs, &candidate, &streamed, &prior, unit_host, memory_obs,
+        req,
+        env,
+        &inputs,
+        &candidate,
+        &streamed,
+        &prior,
+        predecessor_baseline,
+        unit_host,
+        memory_obs,
     )?;
 
     let stage_root = env.stage_dir();

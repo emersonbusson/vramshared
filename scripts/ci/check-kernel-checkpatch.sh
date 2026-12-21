@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Author: Emerson Busson
-# Email: emersonbusson@gmail.com
 # GitHub: https://github.com/emersonbusson
 # LinkedIn: https://www.linkedin.com/in/emersonbusson
-# Source: https://github.com/emersonbusson/vramshared
+# Source: https://github.com/emersonbusson/ramshared
 # File: scripts/ci/check-kernel-checkpatch.sh
 # checkpatch.pl validation of the kernel driver files.
 #
@@ -65,7 +64,7 @@ provision_checkpatch() {
   local staged_checkpatch="$stage_dir/checkpatch.pl"
   local staged_spelling="$stage_dir/spelling.txt"
   local staged_const_structs="$stage_dir/const_structs.checkpatch"
-  local -a download=(curl -sSfL --connect-timeout 10 --max-time 15)
+  local -a download=(curl -sSfL --retry 3 --retry-max-time 25 --connect-timeout 10 --max-time 15)
   echo "  Downloading checkpatch.pl from $CHECKPATCH_URL ..."
   if ! "${download[@]}" "$CHECKPATCH_URL" -o "$staged_checkpatch" ||
       [[ ! -s "$staged_checkpatch" ]] || ! grep -q 'use strict' "$staged_checkpatch"; then

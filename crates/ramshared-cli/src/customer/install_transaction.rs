@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_transaction.rs
 //! Complete native sealed installation, auto-update, rollback, and recovery coordinator.
 
@@ -17,18 +16,18 @@ use super::install_apply::{
     execute_verified_apply, verify_declared_payload_identity, verify_install,
 };
 use super::install_args::{
-    AutoUpdateMode, InstallMode, InstallRequest, parse_install_args, write_auto_update_status,
-    write_plan_output,
+    AutoUpdateMode, InstallMode, InstallRequest, emit_auto_update_check, parse_install_args,
+    write_auto_update_status, write_plan_output,
 };
 use super::install_drain::{DrainInputs, InstallerLock};
 use super::install_fs::{WslInstallHostMemoryCache, fs_error};
 #[cfg(test)]
 use super::install_lifecycle::NoopLifecycleHost;
 use super::install_lifecycle::{
-    LifecycleHost, PrepareUpgradeOutcome, SystemLifecycleHost, append_auto_update_log,
-    complete_drain_custody, emit_committed_install, finalize_auto_update_outcome,
-    finish_upgrade_lifecycle, prepare_upgrade_with_custody, run_attended_apply_with,
-    write_deferred_output, write_up_to_date_output,
+    AutoUpdateQuiescence, LifecycleHost, SystemLifecycleHost, append_auto_update_log,
+    complete_drain_custody, configure_auto_update_apply_request, emit_committed_install,
+    finalize_auto_update_outcome, finish_upgrade_lifecycle, prepare_auto_update_quiescence,
+    run_attended_apply_with, write_deferred_output, write_up_to_date_output,
 };
 use super::install_units::{SystemUnitHost, UnitHost, validate_unit_plan};
 use super::package_selector::{SelectorRecoveryAction, SinkWitness};
@@ -261,7 +260,7 @@ fn execute_request(
                 boot_host,
                 lifecycle,
                 stdout,
-                |apply_req, u_host, out| {
+                |apply_req, u_host, predecessor, out| {
                     execute_verified_apply(
                         apply_req,
                         env,
@@ -269,6 +268,7 @@ fn execute_request(
                         lock.as_ref(),
                         u_host,
                         boot_host,
+                        predecessor,
                         memory_obs,
                         out,
                     )
@@ -522,25 +522,6 @@ fn validate_auto_update_candidate<'a>(
     })
 }
 
-fn emit_auto_update_check(
-    env: &InstallEnvironment,
-    running: Option<&str>,
-    candidate: &str,
-    json: bool,
-    stdout: &mut dyn Write,
-) {
-    let order = running.map_or(ReleaseOrder::Newer, |cur| release_is_newer(candidate, cur));
-    append_auto_update_log(
-        &env.auto_update_log,
-        &format!(
-            "CHECK trust=verified order={} running={} candidate={candidate}",
-            order.as_str(),
-            running.unwrap_or("none")
-        ),
-    );
-    super::install_args::write_auto_update_check(running, candidate, order, json, stdout);
-}
-
 enum AutoUpdateDecision {
     UpToDate(String),
     Upgrade(String, Posture),
@@ -678,26 +659,34 @@ fn run_auto_update_apply<B: BootPolicyHost>(
     let live = runtime
         .lifecycle
         .observe_live_state(runtime.unit_host, runtime.boot_host)?;
-    let quiescence = match prepare_upgrade_with_custody(live, runtime.lifecycle, custody)? {
-        PrepareUpgradeOutcome::Deferred(reason) => {
-            append_auto_update_log(
-                &env.auto_update_log,
-                &format!(
-                    "DEFERRED reason={reason} running={current} candidate={}",
-                    validated.candidate
-                ),
-            );
-            write_deferred_output(&validated.candidate, &reason, req.json, stdout);
-            return Ok(());
-        }
-        PrepareUpgradeOutcome::Ready(q) => q,
-    };
+    let (quiescence, predecessor) =
+        match prepare_auto_update_quiescence(live, runtime.lifecycle, custody)? {
+            AutoUpdateQuiescence::Deferred(reason) => {
+                append_auto_update_log(
+                    &env.auto_update_log,
+                    &format!(
+                        "DEFERRED reason={reason} running={current} candidate={}",
+                        validated.candidate
+                    ),
+                );
+                write_deferred_output(&validated.candidate, &reason, req.json, stdout);
+                return Ok(());
+            }
+            AutoUpdateQuiescence::Ready {
+                quiescence,
+                predecessor,
+            } => (quiescence, predecessor),
+        };
     append_auto_update_log(
         &env.auto_update_log,
         &format!("UPDATE from={current} to={}", validated.candidate),
     );
-    apply_req.enroll_default = quiescence.was_boot_enrolled;
-    apply_req.no_enroll = !quiescence.was_boot_enrolled;
+    let no_activate = configure_auto_update_apply_request(
+        &mut apply_req,
+        &quiescence,
+        req.no_activate,
+        predecessor.is_some(),
+    );
     let apply_res = execute_verified_apply(
         &apply_req,
         env,
@@ -705,6 +694,7 @@ fn run_auto_update_apply<B: BootPolicyHost>(
         lock,
         runtime.unit_host,
         runtime.boot_host,
+        predecessor.as_ref(),
         runtime.memory_obs,
         stdout,
     );
@@ -713,7 +703,7 @@ fn run_auto_update_apply<B: BootPolicyHost>(
         runtime.lifecycle,
         apply_res,
         |_| false,
-        req.no_activate,
+        no_activate,
         stdout,
     );
     complete_drain_custody(custody, &outcome, runtime.unit_host)?;
@@ -775,7 +765,7 @@ fn run_auto_update(
     let validated = validate_auto_update_candidate(ctx, env)?;
     if mode == AutoUpdateMode::Check {
         emit_auto_update_check(
-            env,
+            &env.auto_update_log,
             running.as_deref(),
             &validated.candidate,
             req.json,

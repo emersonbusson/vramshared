@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_args.rs
 //! Strict argv parser and structured status/plan formatters for `ramshared install`.
 
@@ -14,11 +13,11 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::install_fs::fs_error;
-use super::install_lifecycle::ActivationOutcome;
+use super::install_lifecycle::{ActivationOutcome, append_auto_update_log};
 use super::install_tokens::{EnrollmentOutcome, valid_release_token_segment};
 use super::install_units::{LegacyUnitApproval, parse_legacy_unit_approval};
 use super::package_selector::{SelectorRecoveryAction, SinkWitness};
-use super::release_ordering::{AutoUpdatePolicy, ReleaseOrder};
+use super::release_ordering::{AutoUpdatePolicy, ReleaseOrder, release_is_newer};
 use super::{CustomerError, CustomerReason, CustomerState};
 use crate::cascade::posture::{Posture, parse_binding};
 use crate::installed_image::valid_sha256;
@@ -57,17 +56,6 @@ pub(super) struct InstallRequest {
     pub(super) policy: Option<PathBuf>,
     pub(super) legacy_unit_approvals: Vec<LegacyUnitApproval>,
     pub(super) json: bool,
-}
-
-impl InstallRequest {
-    pub(super) fn check_predecessor_custody(&self) -> Result<(), CustomerError> {
-        if self.allow_legacy_zram_predecessor {
-            return Err(bad_arg(
-                "NBD_INSTALL_REASON=LEGACY_PREDECESSOR_CUSTODY_UNAVAILABLE",
-            ));
-        }
-        Ok(())
-    }
 }
 
 fn bad_arg(detail: impl Into<String>) -> CustomerError {
@@ -388,6 +376,25 @@ pub(super) fn write_plan_output(
     let _ = writeln!(stdout, "NBD_INSTALL_RELEASE={release}");
     let _ = writeln!(stdout, "NBD_INSTALL_TARGET={}", target.display());
     let _ = writeln!(stdout, "NBD_INSTALL_SELECTOR={}", selector.display());
+}
+
+pub(super) fn emit_auto_update_check(
+    auto_update_log: &Path,
+    running: Option<&str>,
+    candidate: &str,
+    json: bool,
+    stdout: &mut dyn Write,
+) {
+    let order = running.map_or(ReleaseOrder::Newer, |cur| release_is_newer(candidate, cur));
+    append_auto_update_log(
+        auto_update_log,
+        &format!(
+            "CHECK trust=verified order={} running={} candidate={candidate}",
+            order.as_str(),
+            running.unwrap_or("none")
+        ),
+    );
+    write_auto_update_check(running, candidate, order, json, stdout);
 }
 
 pub(super) fn write_auto_update_check(

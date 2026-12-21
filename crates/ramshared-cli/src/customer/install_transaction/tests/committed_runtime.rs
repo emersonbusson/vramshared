@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/customer/install_transaction/tests/committed_runtime.rs
 
 use super::*;
@@ -126,6 +125,7 @@ fn committed_drain_replays_runtime_without_reinstalling() {
         Some(&lock),
         &mut units,
         &boot,
+        None,
         &mut mem,
         &mut Vec::new(),
     )
