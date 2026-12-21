@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Author: Emerson Busson
 // Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
@@ -8,11 +7,11 @@
 //! Installed product image identity — one predicate for "is this process the
 //! installed binary?".
 //!
-//! **Why this module exists (DT-2 of release-coherence-and-live-refresh).**
+//! **Why this module exists.**
 //! `monitor.rs` answered "is the process I am talking to the binary that is
 //! installed?" for one process, while nothing answered it for the fleet. A
 //! second comparison written for the fleet would be a second definition of one
-//! number — the exact failure DT-10 forbids. The predicate lives here so the
+//! number — the exact failure contract requirement forbids. The predicate lives here so the
 //! monitor, the fleet observation and the joint move all ask one question one
 //! way.
 //!
@@ -130,22 +129,6 @@ pub(crate) fn format_build_identity(version: &str, commit: &str, tree_state: &st
         "RamShared CLI {}",
         format_identity(version, commit, tree_state)
     )
-}
-
-/// Name the sealed release in Top when it differs from the product version.
-pub(crate) fn format_top_build_identity(
-    version: &str,
-    commit: &str,
-    tree_state: &str,
-    release: Option<&str>,
-) -> String {
-    let title = format_build_identity(version, commit, tree_state);
-    match release {
-        Some(release) if release.strip_prefix('v').unwrap_or(release) != version => {
-            format!("{title} · release {release}")
-        }
-        _ => title,
-    }
 }
 
 pub(crate) fn build_info_lines() -> String {

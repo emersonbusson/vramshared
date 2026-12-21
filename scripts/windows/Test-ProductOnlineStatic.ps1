@@ -17,8 +17,8 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 
 $path = Join-Path $RepoRoot "crates\ramshared-winsvc\src\product_online.rs"
 $text = Get-Content -LiteralPath $path -Raw
-$mainPath = Join-Path $RepoRoot "crates\ramshared-winsvc\src\main.rs"
-$mainText = Get-Content -LiteralPath $mainPath -Raw
+$mainOpsPath = Join-Path $RepoRoot "crates\ramshared-winsvc\src\main_ops.rs"
+$mainOpsText = Get-Content -LiteralPath $mainOpsPath -Raw
 $hostPath = Join-Path $RepoRoot "crates\ramshared-winsvc\src\windows_host.rs"
 $hostText = Get-Content -LiteralPath $hostPath -Raw
 $driverPath = Join-Path $RepoRoot "crates\ramshared-winsvc\src\windows_driver.rs"
@@ -83,12 +83,12 @@ Write-Output "PASS powershell_dynamic_values_use_environment_only"
 if ($hostText.Contains('IOCTL_DISK_GET_LENGTH_INFO')) {
     throw "volume_identity_query: product stop must not depend on PhysicalDrive length IOCTL"
 }
-if ($mainText -notmatch 'set_service_status\(ServiceStatus\s*\{[\s\S]{0,500}current_state:\s*ServiceState::StopPending[\s\S]{0,1000}SCM StopPending status failed') {
+if ($mainOpsText -notmatch 'set_service_status\(ServiceStatus\s*\{[\s\S]{0,500}current_state:\s*ServiceState::StopPending[\s\S]{0,1000}SCM StopPending status failed') {
     throw "scm_stop_pending_status_error_is_logged failed"
 }
 Write-Output "PASS scm_stop_pending_status_error_is_logged"
 
-# DT-4 / DT-5 / DT-6 `windows_driver.rs` adapter contract: the mapped queue is
+# contract requirement / contract requirement / contract requirement `windows_driver.rs` adapter contract: the mapped queue is
 # Windows-only and isolates every unsafe block; IOCTL codes derive from the
 # shared ABI constants; one pending COMMIT_AND_FETCH is cancelled and drained
 # through a single OVERLAPPED; ring indices publish with Release and observe

@@ -29,15 +29,19 @@ pub(super) struct UpArgs {
     pub(super) accept_wsl2_nbd: bool,
     /// The lower-tier block device a zram tier is backed by. Bound **before**
     /// the tier is sized (SPEC `tier-ownership-orphan-page-elimination`
-    /// DT-2): a zram tier with no backing device holds the only copy of its
+    /// contract requirement): a zram tier with no backing device holds the only copy of its
     /// pages and can lose them.
     pub(super) zram_backing_dev: Option<String>,
-    /// The writeback topology (SPEC zram-writeback-vram-tier DT-1): the
+    /// The writeback topology: the
     /// VRAM tier becomes zram's `backing_dev` instead of a swap device, so
     /// the compressed spill lands on the tier and the overflow reaches the
     /// fallback. Off by default; the swap posture stays the product's
     /// default until the pump's evidence qualifies it.
     pub(super) zram_writeback_tier: bool,
+    /// Explicit opt-in to stack a managed writeback ZRAM above a verified legacy ZRAM predecessor (`contract requirement`).
+    pub(super) stack_over_legacy_zram: bool,
+    /// Explicit attended consent to set `vm.page-cluster = 0` with a durable boot-bound receipt (`contract requirement`).
+    pub(super) allow_page_cluster_zero: bool,
     pub(super) daemon: String,
     pub(super) force: bool,
     pub(super) connections: u32,
@@ -173,7 +177,7 @@ pub(super) fn ensure_single_ring_ublk(
 /// Env reader for attended-`up` sizing.
 ///
 /// Production is `std::env`. The test build routes `TEST_ENV_MB` through the
-/// same [`boot::Env`] trait the boot path uses, so one DT-3 chain serves both
+/// same [`boot::Env`] trait the boot path uses, so one contract requirement chain serves both
 /// and the test seam cannot drift from the operator-facing resolver.
 pub(super) struct UpEnv;
 
@@ -189,7 +193,7 @@ impl boot::Env for UpEnv {
     }
 }
 
-/// Attended-`up` zram default, resolved through the DT-3 chain.
+/// Attended-`up` zram default, resolved through the contract requirement chain.
 ///
 /// `/etc/ramshared/cascade.conf` → `RAMSHARED_ZRAM_MIB` → 1024 MiB. This is the
 /// same authority `boot` resolves, so a bare `up` no longer starts half the
@@ -220,7 +224,7 @@ pub(super) fn default_zram_mb() -> Result<u64, CascadeError> {
 }
 
 /// True when a healthy Day-1 cascade is already mounted (idempotent `up`).
-/// SPEC ITEM-5 — pure over `/proc/swaps` + run files + optional pid/socket.
+/// SPEC verification item — pure over `/proc/swaps` + run files + optional pid/socket.
 pub fn cascade_already_healthy(entries: &[SwapEntry]) -> bool {
     if !ghost_vram_swaps(entries).is_empty() {
         return false;
@@ -294,6 +298,8 @@ pub(super) fn parse_up_args_from(args: &[String], daemon: String) -> Result<UpAr
     let mut a = UpArgs {
         zram_backing_dev: None,
         zram_writeback_tier: false,
+        stack_over_legacy_zram: false,
+        allow_page_cluster_zero: false,
         accept_wsl2_nbd: false,
         vram_mb: sealed.logical_capacity_mib,
         zram_mb: default_zram_mb()?,
@@ -333,7 +339,7 @@ pub(super) fn parse_up_args_from(args: &[String], daemon: String) -> Result<UpAr
                     .parse()
                     .map_err(|_| CascadeError::Arg("invalid zram value".into()))?;
             }
-            // SPEC tier-ownership-orphan-page-elimination DT-2: the backing
+            // design contract contract requirement: the backing
             // device is bound before the tier is sized. A tier with no
             // backing device holds the only copy of its pages.
             "--zram-backing-dev" => {
@@ -348,9 +354,11 @@ pub(super) fn parse_up_args_from(args: &[String], daemon: String) -> Result<UpAr
                 }
                 a.zram_backing_dev = Some(path.clone());
             }
-            // SPEC zram-writeback-vram-tier DT-2: the mode is a flag and
+            // design contract contract requirement: the mode is a flag and
             // reversible. The default stays the swap posture.
             "--zram-writeback-tier" => a.zram_writeback_tier = true,
+            "--stack-over-legacy-zram" => a.stack_over_legacy_zram = true,
+            "--allow-page-cluster-zero" => a.allow_page_cluster_zero = true,
             "--daemon" => {
                 i += 1;
                 a.daemon = args
@@ -435,6 +443,16 @@ pub(super) fn parse_up_args_from(args: &[String], daemon: String) -> Result<UpAr
              so this is refused before any device is touched",
             a.vram_mb, sealed_capacity_mib
         )));
+    }
+    if a.stack_over_legacy_zram && (!a.zram_writeback_tier || a.zram_mb == 0) {
+        return Err(CascadeError::Arg(
+            "--stack-over-legacy-zram requires --zram-writeback-tier and non-zero --zram".into(),
+        ));
+    }
+    if a.allow_page_cluster_zero && a.zram_mb == 0 {
+        return Err(CascadeError::Arg(
+            "--allow-page-cluster-zero requires active ZRAM activation (--zram > 0)".into(),
+        ));
     }
     if !canonical_origin_uuid(&a.expected_swap_uuid) {
         return Err(CascadeError::Precondition(

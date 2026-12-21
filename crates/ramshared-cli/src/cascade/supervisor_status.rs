@@ -144,14 +144,19 @@ fn ordered_actions(status: &Status) -> Option<Vec<&str>> {
 
 fn valid_state_actions(state: &str, actions: &[&str]) -> bool {
     match state {
-        "HEALTHY" | "SAFE_MODE" => actions.is_empty(),
+        "HEALTHY" => matches!(actions, [] | ["thaw_discardable"]),
+        "SAFE_MODE" => actions.is_empty(),
         "GUARDED" => matches!(
             actions,
-            ["close_admission"] | ["thaw_discardable", "close_admission"]
+            ["close_admission"]
+                | ["close_admission", "thaw_discardable"]
+                | ["thaw_discardable", "close_admission"]
         ),
         "CRITICAL" => matches!(
             actions,
-            ["close_admission", "freeze_discardable", "request_reclaim"]
+            ["close_admission"]
+                | ["close_admission", "thaw_discardable"]
+                | ["close_admission", "freeze_discardable", "request_reclaim"]
                 | ["close_admission", "request_reclaim"]
                 | [
                     "close_admission",
@@ -163,7 +168,9 @@ fn valid_state_actions(state: &str, actions: &[&str]) -> bool {
         ),
         "EMERGENCY" => matches!(
             actions,
-            ["close_admission", "reduce_vram_cache", "request_reclaim"]
+            ["close_admission"]
+                | ["close_admission", "thaw_discardable"]
+                | ["close_admission", "reduce_vram_cache", "request_reclaim"]
                 | [
                     "close_admission",
                     "reduce_vram_cache",
@@ -229,9 +236,15 @@ mod tests {
     fn all_supported_state_sequences_remain_valid_and_ordered() {
         for (state, actions) in [
             ("HEALTHY", vec![]),
+            ("HEALTHY", vec!["thaw_discardable"]),
             ("SAFE_MODE", vec![]),
             ("GUARDED", vec!["close_admission"]),
+            ("GUARDED", vec!["close_admission", "thaw_discardable"]),
             ("GUARDED", vec!["thaw_discardable", "close_admission"]),
+            ("CRITICAL", vec!["close_admission"]),
+            ("CRITICAL", vec!["close_admission", "thaw_discardable"]),
+            ("EMERGENCY", vec!["close_admission"]),
+            ("EMERGENCY", vec!["close_admission", "thaw_discardable"]),
             (
                 "CRITICAL",
                 vec![

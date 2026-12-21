@@ -26,7 +26,7 @@ param(
     [string]$Distro = "Ubuntu-24.04",
     [ValidatePattern('^S-1-[0-9-]+$')]
     [string]$UserSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value),
-    # DT-19: bindable so a guest start can name the task its sealed identity
+    # contract requirement: bindable so a guest start can name the task its sealed identity
     # authorized.  The default is the registration constant -- one home here --
     # and `Test-SealedGuardianIdentity` refuses any value the sealed document
     # does not also name, so a start site never invents a name.
@@ -43,7 +43,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "SharedWslHostMemoryGate.psm1") -Force
 
-# $TaskName is a parameter (DT-19): a guest start names the task its sealed
+# $TaskName is a parameter: a guest start names the task its sealed
 # identity authorized, and the registration default lives only in the param
 # block above.  Re-assigning it here would silently drop the caller's name.
 $ProgramDataRoot = "C:\ProgramData\RamShared"
@@ -58,7 +58,7 @@ $GuardianPayloadModuleName = "SharedWslHostMemoryGate.psm1"
 $GuardianPayloadScriptPath = Join-Path $GuardianPayloadRoot $GuardianPayloadScriptName
 $GuardianPayloadModulePath = Join-Path $GuardianPayloadRoot $GuardianPayloadModuleName
 $GuardianPayloadSealPath = Join-Path $GuardianPayloadRoot "payload.seal.json"
-# SPEC DT-11/DT-12: the one windowless launcher and the absolute interpreter.
+# SPEC contract requirement/contract requirement: the one windowless launcher and the absolute interpreter.
 # The task action names both; `PowerShell.exe` through PATH is a hijack
 # surface and an unsealed identity.
 $HostLauncherRoot = Join-Path $ProgramDataRoot "bin"
@@ -390,7 +390,7 @@ function Publish-GuardianState {
 
 function Protect-GuardianConsoleLifetime {
     <#
-      DT-17: a console-control event aimed at a probe child is delivered to
+      contract requirement: a console-control event aimed at a probe child is delivered to
       every process attached to that console. PowerShell's default handler
       turns CTRL_C into STATUS_CONTROL_C_EXIT (0xC000013A), which is exactly
       the exit that left the task `Ready` and the product down after a guest
@@ -1496,7 +1496,7 @@ function Get-GuestBootId {
 
 function Test-GuestDistroRunning {
     <#
-      DT-5: the guardian must never launch `wsl.exe` as a guest command. Any
+      contract requirement: the guardian must never launch `wsl.exe` as a guest command. Any
       `wsl.exe -d <distro> ...` invocation starts a stopped distro, which is
       how a deliberate `wsl.exe --shutdown` used to be undone by the stale
       heartbeat probe (the heartbeat stays fresh for StaleAfterSec, then the
@@ -1573,7 +1573,7 @@ function Get-SealedGuardianTaskArguments {
     # install, activate, status, the staging shape test — must agree on one
     # authority, and that authority cannot be a property of who is asking.
     $scriptPath = $GuardianPayloadScriptPath
-    # DT-12: the launcher is the action program; its arguments name the
+    # contract requirement: the launcher is the action program; its arguments name the
     # absolute PowerShell, the no-deadline bound, and then the sealed payload.
     # `--` keeps every following token a child argument the launcher never
     # re-parses as its own option.
@@ -1585,11 +1585,11 @@ function Get-SealedGuardianTaskArguments {
 function New-GuardianTask {
     param([switch]$ActivationAuthorized)
     $taskArguments = Get-SealedGuardianTaskArguments -ActivationAuthorized:$ActivationAuthorized
-    # DT-12: the action names the sealed launcher and the absolute PowerShell.
+    # contract requirement: the action names the sealed launcher and the absolute PowerShell.
     # The launcher owns the console decision; `PowerShell.exe` through PATH is
     # a hijack surface and an unsealed identity.
     $taskAction = New-ScheduledTaskAction -Execute $HostLauncherPath -Argument $taskArguments
-    # DT-17: both trigger classes. A single -AtLogOn cannot fire when Windows
+    # contract requirement: both trigger classes. A single -AtLogOn cannot fire when Windows
     # stayed up and only the guest restarted — the observed case. -AtStartup
     # covers the Windows reboot class, and StartWhenAvailable covers a trigger
     # that was missed while the machine was off or the account was not on.
@@ -1622,7 +1622,14 @@ function Activate-GuardianTask {
     # Stop any instance that loaded bytes older than the deployed payload
     # before the registration is re-sealed around them.
     $activationIdentity = Get-GuardianPayloadIdentity
-    $activationScriptWriteUtc = (Get-Item -LiteralPath $GuardianPayloadScriptPath -ErrorAction Stop).LastWriteTimeUtc
+    # The test action runs from the checkout without a deployed ProgramData
+    # payload. Production activation always observes the product-owned path.
+    $activationScriptPath = if ($Action -eq "test") {
+        Join-Path $PSScriptRoot $GuardianPayloadScriptName
+    } else {
+        $GuardianPayloadScriptPath
+    }
+    $activationScriptWriteUtc = (Get-Item -LiteralPath $activationScriptPath -ErrorAction Stop).LastWriteTimeUtc
     Invoke-GuardianWatchInstanceOwner -Operation "activate" `
         -IncomingScriptSha256 ([string]$activationIdentity.deployed_script_sha256) `
         -IncomingModuleSha256 ([string]$activationIdentity.deployed_module_sha256) `
@@ -1666,7 +1673,7 @@ function Activate-GuardianTask {
 }
 
 function Get-GuardianEnsureDecision {
-    # Pure decision (DT-19): given what Task Scheduler reports about the sealed
+    # Pure decision: given what Task Scheduler reports about the sealed
     # named task, what may the guest boot path do?  Kept free of filesystem and
     # of side effects so the manufactured cases can drive every branch without
     # touching the host, the same shape as Get-GuardianTerminationDecision.
@@ -1693,12 +1700,12 @@ function Get-GuardianEnsureDecision {
 }
 
 function Ensure-GuardianTaskRunning {
-    # DT-19.  The guest starts the sealed named producer before its gate
+    # contract requirement.  The guest starts the sealed named producer before its gate
     # demands a proof, and never writes a proof itself -- this is a start, not
     # a registration and not a verification.  Authority before effects: the
     # sealed identity, the payload bytes, and an elevated token are checked
     # before Task Scheduler is touched.  Proof freshness stays the host-gate's
-    # job (DT-18): preparation never outranks verification.
+    # job: preparation never outranks verification.
     Assert-GuardianProcessElevated -Operation "ensure"
     Test-SealedGuardianIdentity
     Assert-GuardianPayloadIdentity
@@ -1843,7 +1850,7 @@ function Invoke-GuardianWatch {
         # published. Never let a boot probe race ahead of stale-heartbeat
         # detection and advertise health during a watchdog incident.
         $heartbeat = Get-HeartbeatState
-        # DT-5: ask whether the distro is running without starting it. A stopped
+        # contract requirement: ask whether the distro is running without starting it. A stopped
         # distro (an operator `wsl.exe --shutdown`) is not a watchdog incident;
         # probing it with a guest command would boot it again and consume RAM.
         $guestRunning = Test-GuestDistroRunning
@@ -2318,7 +2325,7 @@ function Invoke-ManufacturedGuardianWatchIterationTests {
     }
     if ($fresh.action -ne "WAIT" -or $freshState.calls -ne 0) { throw "guardian watch checked guest before fresh heartbeat" }
 
-    # DT-5: a fresh heartbeat can outlive `wsl.exe --shutdown` by StaleAfterSec.
+    # contract requirement: a fresh heartbeat can outlive `wsl.exe --shutdown` by StaleAfterSec.
     # The running check must be reached before the boot probe in both branches,
     # so a deliberately stopped distro is never booted by a guest command.
     $stoppedFresh = Get-GuardianWatchGate -HeartbeatStale $false -GuestRunning $false
@@ -2603,10 +2610,10 @@ function Invoke-ManufacturedGuardianRegistrationRollbackTests {
         throw "guardian uninstall failure did not retain sealed state"
     }
     # Exercise the real activation transaction with an in-process scheduler
-    # fixture.  Registration succeeds, its first post-register export fails,
-    # and the catch path must restore the exact prior XML/seal without changing
-    # the operator config.
-    $script:activationFixture = [ordered]@{ task = "prior-disabled-xml"; seal = "prior-disabled-xml"; config = "operator-config"; exports = 0 }
+    # fixture. Registration succeeds, the post-enable export fails after the
+    # transaction has recorded its task fingerprint, and rollback must verify
+    # ownership before restoring the exact prior XML/seal and operator config.
+    $script:activationFixture = [ordered]@{ task = "prior-disabled-xml"; seal = "prior-disabled-xml"; config = "operator-config"; enabled = $false; exports = 0 }
     # The elevation gate is real authority, not fixture state: this case is
     # about the export-failure rollback, so the observation is answered as if
     # the token were elevated and the real effect path runs.
@@ -2614,6 +2621,16 @@ function Invoke-ManufacturedGuardianRegistrationRollbackTests {
     function Test-SealedGuardianIdentity { }
     function Assert-GuardianPayloadIdentity { }
     function Assert-GuardianTaskXmlSeal { }
+    # Activation still observes the deployed payload identity and the script
+    # timestamp after these guards. Keep those host inputs inside this fixture
+    # so the test reaches the scheduler mutation/rollback path on a clean runner.
+    function Get-GuardianPayloadIdentity {
+        return [ordered]@{
+            deployed_script_sha256 = "A" * 64
+            deployed_module_sha256 = "B" * 64
+            deployed_launcher_sha256 = "C" * 64
+        }
+    }
     function Invoke-GuardianWatchInstanceOwner {
         param($Operation, $IncomingScriptSha256, $IncomingModuleSha256, $IncomingLauncherSha256, $PayloadChanged, $ScriptWriteUtc)
         return [ordered]@{ action = "NONE"; reason = "manufactured_activation_owner" }
@@ -2621,32 +2638,49 @@ function Invoke-ManufacturedGuardianRegistrationRollbackTests {
     # The staged shape is the real one: a disabled definition under a prior
     # instance that is still finishing.  A fixture that answers Disabled here
     # is kinder than an attended reinstall and hides the production gate.
-    function Get-ScheduledTask { param([string]$TaskName) [pscustomobject]@{ State = "Running"; Settings = [pscustomobject]@{ Enabled = $false } } }
+    function Get-ScheduledTask { param([string]$TaskName) [pscustomobject]@{ State = "Running"; Settings = [pscustomobject]@{ Enabled = $script:activationFixture.enabled } } }
     function New-GuardianTask { param([switch]$ActivationAuthorized) return "activated-task-xml" }
     function Export-ScheduledTask {
         param([string]$TaskName)
         $script:activationFixture.exports++
-        if ($script:activationFixture.exports -eq 1) { return "prior-disabled-xml" }
-        throw "fixture_activation_export_failure"
+        if ($script:activationFixture.exports -eq 3) { throw "fixture_activation_export_failure" }
+        return [string]$script:activationFixture.task
     }
     function Register-ScheduledTask {
         param([string]$TaskName, [object]$InputObject, [string]$Xml, [switch]$Force)
         $script:activationFixture.task = if ($PSBoundParameters.ContainsKey("Xml")) { $Xml } else { [string]$InputObject }
+        # Every registration in this rollback fixture models disabled staging.
+        $script:activationFixture.enabled = $false
     }
-    function Enable-ScheduledTask { param([string]$TaskName) }
+    function Enable-ScheduledTask { param([string]$TaskName) $script:activationFixture.enabled = $true }
     function Write-GuardianTaskSeal { param([string]$Xml, [string]$Phase) $script:activationFixture.seal = $Xml }
     $priorActivationApproval = $ApproveGuardianActivation
     try {
         $ApproveGuardianActivation = $GuardianActivationApproval
         $activationFailed = $false
-        try { Activate-GuardianTask } catch { $activationFailed = $_.Exception.Message -like "guardian activation failed; disabled staging restored:*" }
-        if (-not $activationFailed -or $script:activationFixture.task -cne "prior-disabled-xml" -or
-            $script:activationFixture.seal -cne "prior-disabled-xml" -or $script:activationFixture.config -cne "operator-config") {
-            throw "guardian activation export failure did not restore exact task seal and operator config"
+        $activationError = ""
+        try { Activate-GuardianTask } catch {
+            $activationError = $_.Exception.Message
+            $activationFailed = $activationError -like "guardian activation failed; disabled staging restored:*"
+        }
+        $activationState = [ordered]@{
+            activation_failed = $activationFailed
+            activation_error = $activationError
+            task_restored = ($script:activationFixture.task -ceq "prior-disabled-xml")
+            seal_restored = ($script:activationFixture.seal -ceq "prior-disabled-xml")
+            config_restored = ($script:activationFixture.config -ceq "operator-config")
+            task_disabled = (-not [bool]$script:activationFixture.enabled)
+            export_count = [int]$script:activationFixture.exports
+        }
+        if (-not $activationState.activation_failed -or -not $activationState.task_restored -or
+            -not $activationState.seal_restored -or -not $activationState.config_restored -or
+            -not $activationState.task_disabled -or $activationState.export_count -ne 4) {
+            throw ("guardian activation export failure did not restore exact task seal and operator config: " +
+                ($activationState | ConvertTo-Json -Compress))
         }
     } finally {
         $ApproveGuardianActivation = $priorActivationApproval
-        foreach ($mock in @("Test-GuardianProcessElevated", "Test-SealedGuardianIdentity", "Assert-GuardianPayloadIdentity", "Assert-GuardianTaskXmlSeal", "Invoke-GuardianWatchInstanceOwner", "Get-ScheduledTask", "New-GuardianTask", "Export-ScheduledTask", "Register-ScheduledTask", "Enable-ScheduledTask", "Write-GuardianTaskSeal")) {
+        foreach ($mock in @("Test-GuardianProcessElevated", "Test-SealedGuardianIdentity", "Assert-GuardianPayloadIdentity", "Assert-GuardianTaskXmlSeal", "Get-GuardianPayloadIdentity", "Invoke-GuardianWatchInstanceOwner", "Get-ScheduledTask", "New-GuardianTask", "Export-ScheduledTask", "Register-ScheduledTask", "Enable-ScheduledTask", "Write-GuardianTaskSeal")) {
             Remove-Item -Path ("Function:\" + $mock) -Force -ErrorAction SilentlyContinue
         }
     }
@@ -2842,7 +2876,7 @@ function Invoke-ManufacturedGuardianTaskSealTests {
 $plan = [ordered]@{ state = "PLAN"; action = $Action; distro = $Distro; user_sid = $UserSid; heartbeat = $HeartbeatPath; stale_after_seconds = $StaleAfterSec; task_name = $TaskName; task_disabled_by_default = $true; staging_capture_only = $true; activation_requires_exact_approval = $GuardianActivationApproval; scheduled_task_action = "watch"; guardian_policy = [ordered]@{ artifact_root = $ArtifactRoot; poll_seconds = $PollSec; guest_command_timeout_seconds = $GuestCommandTimeoutSec }; resume_lease_path = $ResumeLeasePath; no_windows_reboot = $true; no_wsl_shutdown = $true }
 if (-not $Run -and $Action -ne "test") { $plan | ConvertTo-Json -Depth 5; exit 0 }
 # Attended mutations name themselves here.  `ensure` is deliberately absent: it
-# is the unattended guest-boot start (DT-19), authorized by the sealed identity
+# is the unattended guest-boot start, authorized by the sealed identity
 # and an elevated token rather than by an operator token typed into argv.
 if (($Action -eq "install" -or $Action -eq "uninstall" -or $Action -eq "watch") -and $ApproveGuardianAction -cne $GuardianActionApproval) { throw "guardian action requires exact attended approval" }
 
@@ -2950,7 +2984,7 @@ switch ($Action) {
             throw "guardian boot ID canonical parser accepted malformed or rejected canonical ID"
         }
         Write-Output "PASS guardian_boot_id_rejects_noncanonical_guid"
-        # DT-17: the durable gate's lifetime must not be a side effect of its
+        # contract requirement: the durable gate's lifetime must not be a side effect of its
         # own probe children's console group, and its task must be able to come
         # back after every restart class that has actually been observed.
         $lifetimeMode = Protect-GuardianConsoleLifetime
@@ -2992,7 +3026,7 @@ switch ($Action) {
             throw "guardian task is stopped by a power-source change"
         }
         Write-Output "PASS guardian_task_is_never_stopped_by_a_power_source_change"
-        # DT-19: the guest boot path may start the sealed named producer and
+        # contract requirement: the guest boot path may start the sealed named producer and
         # nothing else.  Every branch is driven through the pure decision so
         # the live task is never touched by a test.
         $ensureEnabledReady = [pscustomobject]@{ State = "Ready"; Settings = [pscustomobject]@{ Enabled = $true } }
@@ -3064,7 +3098,7 @@ switch ($Action) {
             throw "manufactured guardian task action is bound to a caller launch directory"
         }
         Write-Output "PASS guardian_task_action_binds_the_product_payload_path"
-        # DT-12: the action program is the sealed launcher and the interpreter
+        # contract requirement: the action program is the sealed launcher and the interpreter
         # is an absolute path. A `PowerShell.exe` through PATH would be both a
         # hijack surface and an unsealed identity.
         if (-not $stagedTaskArguments.StartsWith(('--timeout-ms {0} -- "{1}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{2}"' -f $GuardianLauncherTimeoutMs, $WindowsPowerShellPath, $GuardianPayloadScriptPath))) {

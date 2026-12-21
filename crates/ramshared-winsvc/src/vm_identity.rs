@@ -84,6 +84,7 @@ struct Properties {
     id: Option<String>,
     runtime_id: Option<String>,
     system_type: String,
+    owner: Option<String>,
     runtime_os_type: Option<String>,
     state: Option<String>,
     stopped: Option<bool>,
@@ -102,9 +103,18 @@ pub fn project_systems(bytes: &[u8]) -> Result<Vec<VmIdentity>, String> {
         if row.system_type != "VirtualMachine" {
             continue;
         }
-        // HCS omits State for some created VMs. A route always requires
-        // an explicit Running state, including for an unclassified guest.
-        if row.state.as_deref() != Some("Running") {
+        let state = match row.state {
+            Some(state) => state,
+            // Hyper-V VMMS-owned partitions omit HCS `State` and `RuntimeOsType`
+            // on Windows 11; skip them so a co-resident Hyper-V VM never poisons
+            // enumeration of HCS-managed running VMs (e.g. WSL2). Never admit
+            // them as running candidates without explicit HCS `State == "Running"`.
+            None if row.owner.as_deref() == Some("VMMS") && row.runtime_os_type.is_none() => {
+                continue;
+            }
+            None => return Err("native VM state is unavailable".into()),
+        };
+        if state != "Running" {
             continue;
         }
         if row.stopped == Some(true) {

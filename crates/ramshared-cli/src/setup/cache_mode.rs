@@ -7,7 +7,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/setup/cache_mode.rs
 //! Stage-only next-boot cache profile custody (`independent` | `pooled`).
-//! SPEC: the protocol specification §DT-1, §DT-10, §DT-11.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

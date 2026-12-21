@@ -34,7 +34,7 @@ enum Phase {
     InactiveVerified,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     schema: u32,
@@ -116,6 +116,49 @@ impl AbsorberRecordStore {
         self.persist(&record, None)
     }
 
+    /// Release a newly prepared backing when publication fails before swapon.
+    /// A matching receipt is first advanced to an inactive cleanup state so a
+    /// crash during unlink can be replayed without losing custody.
+    pub(super) fn cancel_unactivated(
+        &self,
+        backing: &SwapAbsorber,
+        inactive: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let Some(held) = self.load_any_boot()? else {
+            return backing.remove_inactive(&inactive);
+        };
+        if held.record.backing.path() != backing.path() {
+            return backing.remove_inactive(&inactive);
+        }
+        if !held.current_boot()? {
+            return Err(refusal("absorber cancellation crosses a boot boundary"));
+        }
+        let observed = backing.retained_identity()?;
+        if held.record.backing != observed {
+            return Err(refusal("absorber cancellation identity changed"));
+        }
+        if held.record.phase != Phase::Prepared {
+            return Err(refusal("only a prepared absorber can be cancelled"));
+        }
+        if !inactive() {
+            return Err(refusal("prepared absorber inactivity is unproven"));
+        }
+
+        let mut next = held.record.clone();
+        next.phase = Phase::InactiveVerified;
+        self.persist(&next, Some(&held))?;
+
+        let held = self
+            .load()?
+            .ok_or_else(|| refusal("cancelled absorber record is missing"))?;
+        if held.record != next {
+            return Err(refusal("cancelled absorber receipt changed"));
+        }
+        backing.remove_inactive(inactive)?;
+        observed.sync_absence()?;
+        held.clear(self)
+    }
+
     pub(super) fn mark_active_observed(&self, backing: &SwapAbsorber) -> io::Result<()> {
         let held = self
             .load()?
@@ -142,7 +185,7 @@ impl AbsorberRecordStore {
         if held.record.backing != backing.retained_identity()? {
             return Err(refusal("retained absorber record names different backing"));
         }
-        if held.inactive_verified() {
+        if held.record.phase == Phase::InactiveVerified {
             return Ok(());
         }
         if held.record.phase != Phase::ActiveObserved {
@@ -294,18 +337,11 @@ impl HeldRecord {
         self.record.phase != Phase::Prepared
     }
 
-    /// Retire the receipt only after unlink and a fresh alias-aware absence proof.
-    pub(super) fn clear(
-        &self,
-        store: &AbsorberRecordStore,
-        swaps: &[crate::cascade::SwapEntry],
-    ) -> io::Result<()> {
-        if !self.inactive_verified() || !self.current_boot()? {
+    /// Called only after a fresh proof of inactive cleanup.
+    pub(super) fn clear(&self, store: &AbsorberRecordStore) -> io::Result<()> {
+        if !self.can_finish_cleanup() || !self.current_boot()? {
             return Err(refusal("activation or current boot is unproven"));
         }
-        self.record
-            .backing
-            .prove_absent_and_inactive(swaps.iter().map(|row| row.filename.as_str()))?;
         self.remove_record(store)
     }
 

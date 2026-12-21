@@ -505,7 +505,7 @@ pub(super) fn down_with_runtime<R: CommandRunner>(
     authorize_bound_environment(&binding, paths, &current_entries, &live_devices)?;
     let plan = plan_nbd_lifecycle(&binding, &current_entries, &live_devices)?;
 
-    // SPEC swap-drain-safety RF-2/DT-3: the strict gate first. When the drain
+    // design contract contract requirement/contract requirement: the strict gate first. When the drain
     // cannot fit in RAM, create the transient absorber, credit only its free
     // space, and re-evaluate. The read-only `--plan` never creates one.
     let progress_guard = paths.start_operation_progress(
@@ -628,9 +628,9 @@ pub(super) fn down_with_runtime<R: CommandRunner>(
     Ok(())
 }
 
-/// One cascade teardown (RF-5's inverse).
+/// One cascade teardown.
 ///
-/// Custody (ITEM-6): `down` is the activation lifecycle's own reverse, so it
+/// Custody: `down` is the activation lifecycle's own reverse, so it
 /// takes the same [`crate::customer::transition::OperationOwner::Up`] custody
 /// `up` does and is refused while another mutation or a package transaction is
 /// in flight. Device and daemon effects stay with the existing executor.

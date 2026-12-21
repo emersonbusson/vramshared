@@ -185,7 +185,7 @@ pub(crate) struct GpuInfo {
 /// A GPU provider observation. `kind` separates CUDA from Vulkan from a
 /// software rasterizer so an absent CUDA provider is not read as a Vulkan
 /// failure (AUD-39), and a software adapter is never a physical-VRAM claim
-/// (DT-7).
+///.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GpuProviderProbe {
     pub(crate) kind: Observation<GpuProviderKind>,
@@ -201,11 +201,9 @@ pub(crate) struct GpuProviderProbe {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GpuProviderKind {
-    /// Physical VRAM through the CUDA driver.
     Cuda,
-    /// Physical VRAM through a hardware Vulkan ICD.
     Vulkan,
-    /// lavapipe/llvmpipe class rasterizer. Never a physical-VRAM claim.
+    D3d12,
     SoftwareAdapter,
 }
 
@@ -214,11 +212,11 @@ impl GpuProviderKind {
         match self {
             GpuProviderKind::Cuda => "cuda",
             GpuProviderKind::Vulkan => "vulkan",
+            GpuProviderKind::D3d12 => "d3d12",
             GpuProviderKind::SoftwareAdapter => "software-adapter",
         }
     }
 
-    /// True when this provider may back a physical-VRAM claim.
     pub(crate) fn claims_physical_vram(self) -> bool {
         matches!(self, GpuProviderKind::Cuda | GpuProviderKind::Vulkan)
     }
@@ -232,6 +230,7 @@ pub(crate) struct SysctlTuning {
     pub(crate) watermark_boost_factor: Option<u32>,
     pub(crate) watermark_scale_factor: Option<u32>,
     pub(crate) page_lock_unfairness: Option<u32>,
+    pub(crate) page_cluster: Option<u32>,
 }
 
 pub(crate) use super::platform::probe_platform;
@@ -462,17 +461,18 @@ pub(crate) fn has_dev_prefix(prefix: &str) -> bool {
 }
 
 /// Observe the GPU provider that is actually present. CUDA and Vulkan are
-/// separate observations: an absent CUDA provider says nothing about Vulkan
-/// (AUD-39). A software rasterizer is classified as such and never as
-/// physical VRAM (DT-7).
+/// separate observations: an absent CUDA provider says nothing about Vulkan.
+/// A software rasterizer is classified as such and never as physical VRAM.
 pub(crate) fn probe_gpu_provider() -> GpuProviderProbe {
     let cuda = probe_cuda();
-    classify_gpu_provider(cuda, probe_vulkan_ics())
+    let vulkan = probe_vulkan_ics_for_host(cuda.dxg_present);
+    super::d3d12_probe::probe_gpu_provider_with_d3d12(cuda, vulkan)
 }
 
 /// Reduce a CUDA probe plus a Vulkan ICD observation to the one provider
 /// readiness is allowed to name. CUDA wins only when it is actually ready;
-/// a software rasterizer is never promoted to physical VRAM (DT-7).
+/// a software rasterizer is never promoted to physical VRAM.
+#[cfg(test)]
 pub(crate) fn classify_gpu_provider(
     cuda: GpuProviderProbe,
     vulkan: Observation<GpuProviderKind>,
@@ -568,29 +568,72 @@ pub(crate) fn classify_cuda(
     }
 }
 
-/// Classify installed Vulkan ICDs from their manifests. A software
-/// rasterizer is reported as [`GpuProviderKind::SoftwareAdapter`] so it can
-/// never be mistaken for physical VRAM. No ICD, or an unreadable ICD set, is
-/// [`Observation::Unknown`] — not a zero-capacity Vulkan.
-pub(crate) fn probe_vulkan_ics() -> Observation<GpuProviderKind> {
+const PCI_VENDOR_AMD: u16 = 0x1002;
+const PCI_VENDOR_NVIDIA: u16 = 0x10de;
+const PCI_VENDOR_INTEL: u16 = 0x8086;
+
+/// Read PCI vendor IDs exposed by real DRM cards under `drm_root` (e.g.
+/// `/sys/class/drm/card*/device/vendor`). Virtual devices such as `vgem`
+/// (`faux_driver`) have no PCI vendor file and contribute nothing. Returns
+/// `None` only when `drm_root` itself is unreadable.
+pub(crate) fn probe_drm_pci_vendors_in(drm_root: &Path) -> Option<Vec<u16>> {
+    let entries = fs::read_dir(drm_root).ok()?;
+    let mut vendors = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let vendor_path = entry.path().join("device").join("vendor");
+        if let Ok(raw) = fs::read_to_string(vendor_path) {
+            let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+            if let Ok(id) = u16::from_str_radix(trimmed, 16)
+                && !vendors.contains(&id)
+            {
+                vendors.push(id);
+            }
+        }
+    }
+    Some(vendors)
+}
+
+/// Classify installed Vulkan ICDs cross-checked against live DRM PCI vendors
+/// and WSL2 `/dev/dxg` availability so stock distro ICD manifests (such as
+/// `intel_icd.json` / `radeon_icd.json` from `mesa-vulkan-drivers`) never
+/// claim physical VRAM on GPU-less or software-only guests.
+pub(crate) fn probe_vulkan_ics_for_host(dxg_present: bool) -> Observation<GpuProviderKind> {
     let Ok(entries) = fs::read_dir("/usr/share/vulkan/icd.d") else {
         return Observation::Unknown;
     };
-
     let manifests = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
         .filter_map(|path| fs::read_to_string(path).ok())
         .collect::<Vec<_>>();
-
-    classify_vulkan_ics(&manifests)
+    let drm_vendors = probe_drm_pci_vendors_in(Path::new("/sys/class/drm"));
+    classify_vulkan_ics_with_drm(&manifests, drm_vendors.as_deref(), dxg_present)
 }
 
-/// Reduce readable Vulkan ICD manifests to the provider they jointly admit.
-/// Hardware wins over software; a software-only set is never physical VRAM;
-/// an empty or unrecognised set is Unknown, not a measured zero.
+/// Reduce readable Vulkan ICD manifests to the provider they jointly admit
+/// without live DRM filtering. Hardware wins over software; a software-only
+/// set is never physical VRAM; an empty or unrecognised set is Unknown.
+#[cfg(test)]
 pub(crate) fn classify_vulkan_ics(manifests: &[String]) -> Observation<GpuProviderKind> {
+    classify_vulkan_ics_with_drm(manifests, None, false)
+}
+
+/// Reduce readable Vulkan ICD manifests against observed DRM PCI vendor IDs
+/// (`Some(&[])` means DRM is readable and exposes zero PCI GPUs, e.g. WSL2
+/// `vgem` only) and `/dev/dxg` presence (required for Mesa Dozen `dzn`).
+pub(crate) fn classify_vulkan_ics_with_drm(
+    manifests: &[String],
+    drm_vendors: Option<&[u16]>,
+    dxg_present: bool,
+) -> Observation<GpuProviderKind> {
+    let has_vendor = |vendor: u16| drm_vendors.is_none_or(|list| list.contains(&vendor));
     let mut saw_software = false;
     let mut saw_hardware = false;
     let mut saw_any = false;
@@ -600,10 +643,11 @@ pub(crate) fn classify_vulkan_ics(manifests: &[String]) -> Observation<GpuProvid
         let lowered = text.to_lowercase();
         if lowered.contains("lavapipe") || lowered.contains("llvmpipe") || lowered.contains("lvp") {
             saw_software = true;
-        } else if lowered.contains("nvidia")
-            || lowered.contains("amdvlk")
-            || lowered.contains("radeon")
-            || lowered.contains("intel")
+        } else if (lowered.contains("dzn") && dxg_present)
+            || (lowered.contains("nvidia") && has_vendor(PCI_VENDOR_NVIDIA))
+            || ((lowered.contains("amdvlk") || lowered.contains("radeon"))
+                && has_vendor(PCI_VENDOR_AMD))
+            || (lowered.contains("intel") && has_vendor(PCI_VENDOR_INTEL))
         {
             saw_hardware = true;
         }
@@ -702,6 +746,7 @@ pub(crate) fn probe_sysctl_tuning() -> SysctlTuning {
         watermark_boost_factor: parse_u32("/proc/sys/vm/watermark_boost_factor"),
         watermark_scale_factor: parse_u32("/proc/sys/vm/watermark_scale_factor"),
         page_lock_unfairness: parse_u32("/proc/sys/vm/page_lock_unfairness"),
+        page_cluster: parse_u32("/proc/sys/vm/page-cluster"),
     }
 }
 

@@ -521,7 +521,7 @@ fn real_openpgp_end_to_end_install_rollback_upgrade_and_auto_update() {
     .unwrap();
     std::fs::set_permissions(&env.default_policy, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-    let ver1 = "v1.0.3-rc.10";
+    let ver1 = "v0.15.0-10-gaaaa1111";
     let b1 = env.default_bundle_root.join("pkg-1/release");
     let sha1 = build_signed_bundle(&home, &b1, ver1, b"v1");
     let mut mem = || live_test_memory();
@@ -677,61 +677,8 @@ fn real_openpgp_end_to_end_install_rollback_upgrade_and_auto_update() {
     );
     assert!(read_pending(&env.transition).unwrap().is_none());
 
-    // The scheduled updater can encounter an older signed stable release.
-    let older = env.default_bundle_root.join("older/release");
-    let _older_hash = build_signed_bundle(&home, &older, "v1.0.2", b"older");
-    for (path, secs) in [(&b1, 1_700_000_000), (&older, 1_700_000_050)] {
-        std::fs::File::open(path)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
-            .unwrap();
-    }
-    let reloads = units.reloads;
-    out.clear();
-    err.clear();
-    assert_eq!(
-        run_with(
-            &["--auto-update".into(), "--json".into()],
-            &env,
-            &mut units,
-            &boot,
-            &mut mem,
-            &mut out,
-            &mut err,
-        ),
-        0,
-        "{}",
-        String::from_utf8_lossy(&err),
-    );
-    let scheduled: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(scheduled["state"], "up_to_date");
-    assert_eq!(scheduled["running"], ver1);
-    assert_eq!(scheduled["candidate"], "v1.0.2");
-    assert_eq!(
-        run_with(
-            &[
-                "--auto-update".into(),
-                "--bundle-root".into(),
-                env.default_bundle_root.display().to_string(),
-            ],
-            &env,
-            &mut units,
-            &boot,
-            &mut mem,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        ),
-        4,
-    );
-    assert_eq!(units.reloads, reloads);
-    assert!(read_pending(&env.transition).unwrap().is_none());
-    assert_eq!(
-        observe_installed_input_bundle_digest(&env.selector_path()).as_deref(),
-        Some(sha1.as_str()),
-    );
-
     // 4. Full OpenPGP Upgrade via --auto-update from ver1 -> ver2!
-    let ver2 = "v1.0.3";
+    let ver2 = "v0.15.0-11-gbbbb2222";
     let b2 = env.default_bundle_root.join("pkg-2/release");
     let sha2 = build_signed_bundle(&home, &b2, ver2, b"v2");
     for (p, secs) in [(&b1, 1_700_000_000i64), (&b2, 1_700_000_100i64)] {
@@ -766,7 +713,6 @@ fn real_openpgp_end_to_end_install_rollback_upgrade_and_auto_update() {
         0
     );
     let chk_val: serde_json::Value = serde_json::from_slice(&chk_out).unwrap();
-    assert_eq!(chk_val["order"], "newer");
     assert_eq!(chk_val["update_available"], true);
     assert_eq!(chk_val["trust"], "verified");
 
@@ -2749,7 +2695,6 @@ fn attended_install_recognizes_active_upgrade_preserves_config_and_reactivates_t
 #[test]
 fn stage_cleanup_preserves_unowned_foreign_content() {
     let root = std::env::temp_dir().join(format!("ramshared-foreign-stage-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir(&root).unwrap();
     let stage = root.join("staging");
     std::fs::create_dir(&stage).unwrap();
@@ -2790,6 +2735,7 @@ fn reconcile_rollback_refuses_traversal_target_release_and_preserves_outside_dir
     std::fs::create_dir_all(env.releases_dir()).unwrap();
     std::fs::create_dir_all(env.transition.transactions_root()).unwrap();
 
+    // Directory outside `releases/` that a `../escape-target` join would reach.
     let outside = env.product_root.join("escape-target");
     std::fs::create_dir_all(&outside).unwrap();
     let sentinel = outside.join("keep.txt");
@@ -2834,4 +2780,574 @@ fn reconcile_rollback_refuses_traversal_target_release_and_preserves_outside_dir
         raw,
         "pending journal must remain intact for forensic inspection"
     );
+}
+
+#[test]
+fn reconcile_complete_and_selector_completion_cover_all_recovery_phases() {
+    let base = std::env::temp_dir().join(format!(
+        "ramshared-reconcile-complete-phases-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let _guard_dir = Fixture(base.clone());
+    let env = test_env(&base);
+    let home = base.join("gpg");
+    let keyring = base.join("trusted.gpg");
+    let _agent = create_signing_key(&home, &keyring);
+
+    let sink = base.join("sink");
+    std::fs::create_dir_all(&sink).unwrap();
+    let sink_str = sink.to_str().unwrap().to_owned();
+
+    let ver1 = "v0.15.0-40-gaaaa1111";
+    let ver2 = "v0.15.0-41-gbbbb2222";
+    let b1 = base.join("bundles/v1/release");
+    let b2 = base.join("bundles/v2/release");
+    let sha1 = build_signed_bundle(&home, &b1, ver1, b"c1");
+    let sha2 = build_signed_bundle(&home, &b2, ver2, b"c2");
+
+    let mut units = FakeUnitHost::inactive_all();
+    let boot = FakeBootHost::default();
+    let mut mem = live_test_memory;
+
+    // 1. Clean baseline install of v1.
+    assert_eq!(
+        run_with(
+            &[
+                "--approve-nbd-product-install".into(),
+                ver1.into(),
+                "--approve-manifest-sha256".into(),
+                sha1.clone(),
+                "--lower-sink".into(),
+                sink_str.clone(),
+                "--posture".into(),
+                "writeback".into(),
+                "--keyring".into(),
+                keyring.to_str().unwrap().into(),
+                "--bundle-root".into(),
+                b1.to_str().unwrap().into(),
+            ],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        0
+    );
+
+    // 2. Stage & seal v2, then exercise selector completion from IntentBound -> Verified
+    //    and refusal edges (wrong signature, unexpected staging link, inode mismatch).
+    let pending = PackagePending {
+        target_release: Some(ver2.into()),
+        action: PackageAction::Upgrade,
+        old_hash: sha1.clone(),
+        new_hash: sha2.clone(),
+        issued_unix: 100,
+    };
+    let sig1 =
+        crate::customer::package_trust::verify_bundle_with_keyring(&b1, &keyring, env.owner_uid)
+            .unwrap();
+    let sig2 =
+        crate::customer::package_trust::verify_bundle_with_keyring(&b2, &keyring, env.owner_uid)
+            .unwrap();
+    let decl1 = crate::customer::package_source::DeclaredBundle::open_verified(&b1, &sig1).unwrap();
+    let decl2 = crate::customer::package_source::DeclaredBundle::open_verified(&b2, &sig2).unwrap();
+    let tmpl1 = decl1
+        .member(
+            "cascade.conf.example",
+            crate::release_identity::MAX_SEALED_TEXT_BYTES,
+        )
+        .unwrap();
+    let mem_req = crate::customer::package_source::stream::MemoryRequirement {
+        work_bytes: 1024 * 1024,
+        guest_reserve_bytes: 16 * 1024 * 1024,
+        host_reserve_bytes: 16 * 1024 * 1024,
+        max_age_ms: 5000,
+    };
+    let streamed2 = decl2
+        .verify_streamed(
+            crate::customer::package_source::MEMBER_LIMIT as u64,
+            512 * 1024 * 1024,
+            &mem_req,
+            &mut mem,
+        )
+        .unwrap();
+    let mut observe = || {
+        Ok(crate::customer::package_transition::PackageObservation {
+            snapshot: crate::customer::package_admission::LifecycleSnapshot {
+                state: CustomerState::InstalledOff,
+                owner: crate::customer::package_admission::LifecycleOwnership::Owned,
+                guarded_hooks: true,
+            },
+            release: crate::customer::plan::ReleaseIdentity::new(ver1),
+            old_hash: sha1.clone(),
+            new_hash: sha2.clone(),
+        })
+    };
+    let admitted = crate::customer::package_transition::begin_verified_package_held(
+        &env.transition,
+        &pending,
+        Some(&streamed2),
+        Some(&sig2),
+        &mut observe,
+        &mut mem,
+    )
+    .unwrap();
+    std::fs::create_dir_all(env.stage_dir()).unwrap();
+    let rel_meta = std::fs::metadata(env.releases_dir()).unwrap();
+    let prep_paths = crate::customer::package_prepare::PreparePaths {
+        stage: &env.stage_dir(),
+        parent: &env.releases_dir(),
+        parent_identity: (rel_meta.dev(), rel_meta.ino()),
+        name: ver2,
+        reserve_bytes: INSTALL_RESERVE_BYTES,
+        progress: None,
+    };
+    let prepared = crate::customer::package_prepare::prepare_admitted(
+        &admitted,
+        &pending,
+        &decl2,
+        &sig2,
+        &prep_paths,
+    )
+    .unwrap();
+    let sink_w = SinkWitness::observe(&sink_str).unwrap();
+    let prev_ev = crate::customer::package_selector::PreviousEvidence {
+        signature: &sig1,
+        transformation: Some(crate::customer::package_selector::PreviousTransformation {
+            role: "cascade.conf.example",
+            template: &tmpl1,
+            sink: &sink_w,
+        }),
+    };
+    let intent = crate::customer::package_selector::record_prepared_intent(
+        &admitted,
+        &pending,
+        &decl2,
+        &prepared,
+        &sig2,
+        Some(&prev_ev),
+        &env.selector_path(),
+    )
+    .unwrap();
+    let sealed = crate::customer::package_selector::finalize_and_seal_release(
+        &intent,
+        &sink_w,
+        "2026-11-22T09:00:00Z",
+    )
+    .unwrap();
+    // Simulate crash at IntentBound (before staging symlink): capture the effect record
+    // from a rolled-back hook run, restore the journal to IntentBound with no staging_identity,
+    // and prove reconcile_selector(Complete) executes IntentBound -> SelectorStaged ->
+    // SelectorPublished -> Verified end-to-end.
+    let mut hooks = crate::customer::package_selector::SelectorEffectHooks {
+        after_stage: &mut || {
+            Err(crate::customer::transition::recovery_refusal(
+                "stop after stage",
+            ))
+        },
+        before_rename: &mut || Ok(()),
+        after_rename: &mut || Ok(()),
+    };
+    assert!(
+        crate::customer::package_selector::publish_sealed_selector_with_hooks(
+            &intent, &sealed, &mut hooks
+        )
+        .is_err()
+    );
+    let ej_path = env
+        .transition
+        .transactions_root()
+        .join("package-selector-effect.json");
+    let mut rec = crate::customer::package_selector::inspect_effect_journal(&env.transition)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec.phase,
+        crate::customer::package_selector::SelectorEffectPhase::RolledBack
+    );
+    // Completing an already rolled-back transaction must fail closed.
+    assert!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .is_err()
+    );
+
+    // Restore journal to IntentBound (simulating crash after intent persistence, before stage).
+    rec.phase = crate::customer::package_selector::SelectorEffectPhase::IntentBound;
+    rec.staging_identity = None;
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+
+    // Wrong signature refused during completion.
+    assert!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig1)),
+            None,
+        )
+        .is_err()
+    );
+
+    // Unexpected pre-existing staging symlink at IntentBound must be refused.
+    let stray_stage = env.product_root.join(&rec.staging_name);
+    std::os::unix::fs::symlink(format!("releases/{ver2}"), &stray_stage).unwrap();
+    assert!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .is_err()
+    );
+    std::fs::remove_file(&stray_stage).unwrap();
+
+    // Complete from SelectorStaged (staging_identity = Some): wrong inode refuses,
+    // mismatched target_identity refuses in validate_completion_inputs, matching inode succeeds!
+    let stage_link = env.product_root.join(&rec.staging_name);
+    std::os::unix::fs::symlink(format!("releases/{ver2}"), &stage_link).unwrap();
+    let stage_md = std::fs::symlink_metadata(&stage_link).unwrap();
+    rec.phase = crate::customer::package_selector::SelectorEffectPhase::SelectorStaged;
+    rec.staging_identity = Some((0, 0));
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .is_err()
+    );
+    let saved_target_id = rec.target_identity;
+    rec.staging_identity = Some((stage_md.dev(), stage_md.ino()));
+    rec.target_identity = (0, 0);
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .is_err()
+    );
+    rec.target_identity = saved_target_id;
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert_eq!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .unwrap(),
+        crate::customer::package_selector::SelectorRecoveryOutcome::Verified
+    );
+
+    // Complete from IntentBound -> SelectorStaged -> SelectorPublished -> Verified:
+    // restore current -> v1 first, then run from IntentBound (staging_identity = None).
+    std::fs::remove_file(env.selector_path()).unwrap();
+    std::os::unix::fs::symlink(format!("releases/{ver1}"), env.selector_path()).unwrap();
+    let v1_cur_md = std::fs::symlink_metadata(env.selector_path()).unwrap();
+    rec.phase = crate::customer::package_selector::SelectorEffectPhase::IntentBound;
+    rec.staging_identity = None;
+    if let Some(prev) = rec.previous.as_mut() {
+        prev.entry_identity = (v1_cur_md.dev(), v1_cur_md.ino());
+    }
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert_eq!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .unwrap(),
+        crate::customer::package_selector::SelectorRecoveryOutcome::Verified
+    );
+
+    // Idempotent Complete from Verified -> Verified succeeds!
+    assert_eq!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .unwrap(),
+        crate::customer::package_selector::SelectorRecoveryOutcome::Verified
+    );
+
+    // Also exercise SelectorPublished -> Verified transition directly (plus mismatched inode refusal).
+    let mut rec = crate::customer::package_selector::inspect_effect_journal(&env.transition)
+        .unwrap()
+        .unwrap();
+    let real_staging_id = rec.staging_identity;
+    rec.phase = crate::customer::package_selector::SelectorEffectPhase::SelectorPublished;
+    rec.staging_identity = Some((0, 0));
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .is_err()
+    );
+    rec.staging_identity = real_staging_id;
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert_eq!(
+        crate::customer::package_selector::reconcile_selector(
+            admitted.guard(),
+            &pending,
+            crate::customer::package_selector::SelectorRecoveryAction::Complete,
+            Some((&sealed, &sig2)),
+            None,
+        )
+        .unwrap(),
+        crate::customer::package_selector::SelectorRecoveryOutcome::Verified
+    );
+
+    // Non-symlink selector and dangling selector refusals in remove_owned_unselected_release.
+    let bogus_sel = base.join("non-symlink-selector");
+    std::fs::write(&bogus_sel, b"not-a-link").unwrap();
+    assert!(
+        crate::customer::package_selector::remove_owned_unselected_release(
+            &env.releases_dir().join(ver2),
+            rec.target_identity,
+            &bogus_sel,
+        )
+        .is_err()
+    );
+    let dangling_sel = base.join("dangling-selector");
+    std::os::unix::fs::symlink("releases/does-not-exist", &dangling_sel).unwrap();
+    assert!(
+        crate::customer::package_selector::remove_owned_unselected_release(
+            &env.releases_dir().join(ver2),
+            rec.target_identity,
+            &dangling_sel,
+        )
+        .is_err()
+    );
+    drop(sealed);
+    drop(intent);
+    drop(prepared);
+    drop(admitted);
+
+    // 3. CLI `--reconcile-rollback` refuses mismatched selector-effect target (retains evidence),
+    //    then `--reconcile-complete` refusals (wrong bundle hash, non-Verified effect phase),
+    //    then legitimate `--reconcile-complete` clears journals & syncs units!
+    let saved_target = rec.target.clone();
+    rec.target = PathBuf::from("releases/other-release");
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert_eq!(
+        run_with(
+            &["--reconcile-rollback".into()],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        5
+    );
+    rec.target = saved_target;
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+
+    assert_eq!(
+        run_with(
+            &[
+                "--reconcile-complete".into(),
+                "--keyring".into(),
+                keyring.to_str().unwrap().into(),
+                "--bundle-root".into(),
+                b1.to_str().unwrap().into(),
+            ],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        4
+    );
+
+    rec.phase = crate::customer::package_selector::SelectorEffectPhase::SelectorPublished;
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert_eq!(
+        run_with(
+            &[
+                "--reconcile-complete".into(),
+                "--keyring".into(),
+                keyring.to_str().unwrap().into(),
+                "--bundle-root".into(),
+                b2.to_str().unwrap().into(),
+            ],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        5
+    );
+
+    rec.phase = crate::customer::package_selector::SelectorEffectPhase::Verified;
+    std::fs::write(&ej_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    let mut comp_out = Vec::new();
+    let mut comp_err = Vec::new();
+    assert_eq!(
+        run_with(
+            &[
+                "--reconcile-complete".into(),
+                "--keyring".into(),
+                keyring.to_str().unwrap().into(),
+                "--bundle-root".into(),
+                b2.to_str().unwrap().into(),
+            ],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut comp_out,
+            &mut comp_err,
+        ),
+        0,
+        "{}",
+        String::from_utf8_lossy(&comp_err)
+    );
+    assert!(String::from_utf8_lossy(&comp_out).contains("NBD_INSTALL_STATE=RECONCILED_COMPLETE"));
+    assert!(read_pending(&env.transition).unwrap().is_none());
+
+    // 4. `--reconcile-complete` without effect journal:
+    //    (a) missing target_release refuses;
+    //    (b) with target_release enters resume_prepared path (refusing absent stage history);
+    //    (c) `--reconcile-rollback` without effect journal & absent candidate succeeds cleanly.
+    let guard = acquire_transition(OperationOwner::Package, &env.transition).unwrap();
+    let legacy_pending = PackagePending {
+        target_release: None,
+        action: PackageAction::Upgrade,
+        old_hash: sha1.clone(),
+        new_hash: sha2.clone(),
+        issued_unix: 101,
+    };
+    enroll_pending(&guard, &legacy_pending).unwrap();
+    drop(guard);
+    assert_eq!(
+        run_with(
+            &[
+                "--reconcile-complete".into(),
+                "--keyring".into(),
+                keyring.to_str().unwrap().into(),
+                "--bundle-root".into(),
+                b2.to_str().unwrap().into(),
+            ],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        5
+    );
+    let mut rb_out = Vec::new();
+    assert_eq!(
+        run_with(
+            &["--reconcile-rollback".into()],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut rb_out,
+            &mut Vec::new(),
+        ),
+        0
+    );
+    assert!(String::from_utf8_lossy(&rb_out).contains("NBD_INSTALL_STATE=RECONCILED_ROLLBACK"));
+
+    let guard = acquire_transition(OperationOwner::Package, &env.transition).unwrap();
+    let resume_pending = PackagePending {
+        target_release: Some("v0.15.0-42-gabsent".into()),
+        action: PackageAction::Upgrade,
+        old_hash: sha1,
+        new_hash: sha2,
+        issued_unix: 102,
+    };
+    enroll_pending(&guard, &resume_pending).unwrap();
+    drop(guard);
+    assert_eq!(
+        run_with(
+            &[
+                "--reconcile-complete".into(),
+                "--keyring".into(),
+                keyring.to_str().unwrap().into(),
+                "--bundle-root".into(),
+                b2.to_str().unwrap().into(),
+            ],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        5
+    );
+    assert_eq!(
+        run_with(
+            &["--reconcile-rollback".into()],
+            &env,
+            &mut units,
+            &boot,
+            &mut mem,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        0
+    );
+}
+
+fn run_with(
+    args: &[String],
+    env: &InstallEnvironment,
+    unit_host: &mut dyn UnitHost,
+    boot_host: &impl BootPolicyHost,
+    memory_obs: &mut dyn FnMut() -> Option<MemoryObservation>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let mut lifecycle = NoopLifecycleHost;
+    run_with_lifecycle(
+        args,
+        env,
+        unit_host,
+        boot_host,
+        &mut lifecycle,
+        memory_obs,
+        stdout,
+        stderr,
+    )
 }

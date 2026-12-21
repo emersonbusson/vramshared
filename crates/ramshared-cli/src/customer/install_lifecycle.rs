@@ -24,15 +24,21 @@ use super::{CustomerError, CustomerReason, CustomerState};
 use crate::cascade::boot_policy_effect::{
     BootPolicyHost, CASCADE_UNIT, HEALTH_UNIT, HOST_GATE_UNIT, SUPERVISOR_UNIT, observe_boot_policy,
 };
+use crate::operation_progress::{OperationProgressGuard, ProgressUpdate};
 
 const ENABLE_ORDER: [&str; 3] = [HOST_GATE_UNIT, SUPERVISOR_UNIT, CASCADE_UNIT];
 const DISABLE_ORDER: [&str; 3] = [CASCADE_UNIT, SUPERVISOR_UNIT, HOST_GATE_UNIT];
 const FULL_ACTIVATE_ORDER: [&str; 4] = [HEALTH_UNIT, HOST_GATE_UNIT, SUPERVISOR_UNIT, CASCADE_UNIT];
+const INSTALL_TOTAL_STEPS: u32 = 4;
+const PHASE_VERIFY_RELEASE: &str = "verify_release";
+const PHASE_QUIESCE_RUNTIME: &str = "quiesce_runtime";
+const PHASE_STAGE_RELEASE: &str = "stage_release";
+const PHASE_ACTIVATE_CASCADE: &str = "activate_cascade";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DrainSafetyVerdict {
-    /// Whether owned stop preparation can be attempted. Teardown checks
-    /// live memory and any required absorber before swapoff.
+    /// Whether the owned stop preparation can be attempted. Teardown
+    /// revalidates live memory and any required absorber before swapoff.
     pub(super) safe: bool,
     pub(super) reason: String,
 }
@@ -100,6 +106,31 @@ pub(super) trait LifecycleHost {
     fn ensure_recommended_config(&mut self, _stdout: &mut dyn Write) {}
     fn upgrade_stop(&self) -> Option<SystemStop<'_>> {
         None
+    }
+    fn start_install_progress(
+        &self,
+        _phase: &str,
+        _total_steps: u32,
+    ) -> Option<OperationProgressGuard> {
+        None
+    }
+}
+
+fn update_install_phase(
+    progress: Option<&OperationProgressGuard>,
+    phase: &str,
+    step_index: u32,
+    target: Option<&str>,
+) {
+    if let Some(guard) = progress {
+        guard.update(ProgressUpdate {
+            phase,
+            step_index,
+            target,
+            completed_bytes: 0,
+            total_bytes: 0,
+            throughput_mib_per_s: None,
+        });
     }
 }
 
@@ -313,6 +344,12 @@ pub(super) fn run_attended_apply_with(
         &mut dyn Write,
     ) -> Result<CommittedInstall, CustomerError>,
 ) -> Result<(), CustomerError> {
+    let release_target = req
+        .approved_version
+        .as_deref()
+        .or(req.target_release.as_deref());
+    let progress = lifecycle.start_install_progress(PHASE_VERIFY_RELEASE, INSTALL_TOTAL_STEPS);
+    update_install_phase(progress.as_ref(), PHASE_VERIFY_RELEASE, 1, release_target);
     let installed = match std::fs::symlink_metadata(selector_path) {
         Ok(_) => true,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -327,6 +364,7 @@ pub(super) fn run_attended_apply_with(
     if installed {
         let live = lifecycle.observe_live_state(unit_host, boot_host)?;
         if live.needs_upgrade_quiescence() || custody.is_some() {
+            update_install_phase(progress.as_ref(), PHASE_QUIESCE_RUNTIME, 2, release_target);
             let quiescence = match prepare_upgrade_with_custody(live, lifecycle, custody)? {
                 PrepareUpgradeOutcome::Ready(q) => q,
                 PrepareUpgradeOutcome::Deferred(reason) => {
@@ -350,7 +388,9 @@ pub(super) fn run_attended_apply_with(
             if !req.enroll_default && !req.no_enroll && quiescence.was_boot_enrolled {
                 apply_req.enroll_default = true;
             }
+            update_install_phase(progress.as_ref(), PHASE_STAGE_RELEASE, 3, release_target);
             let apply_res = apply_fn(&apply_req, unit_host, stdout);
+            update_install_phase(progress.as_ref(), PHASE_ACTIVATE_CASCADE, 4, release_target);
             let outcome = finish_upgrade_lifecycle(
                 &quiescence,
                 lifecycle,
@@ -367,8 +407,10 @@ pub(super) fn run_attended_apply_with(
     } else if let Some((lock, _)) = custody {
         lock.validate_no_prior_install()?;
     }
+    update_install_phase(progress.as_ref(), PHASE_STAGE_RELEASE, 3, release_target);
     let committed = apply_fn(req, unit_host, stdout)?;
     let activation = if should_activate_after_install(req, committed.enroll_outcome.as_ref()) {
+        update_install_phase(progress.as_ref(), PHASE_ACTIVATE_CASCADE, 4, release_target);
         lifecycle.ensure_recommended_config(stdout);
         activate_installed_units(lifecycle, false)
     } else {

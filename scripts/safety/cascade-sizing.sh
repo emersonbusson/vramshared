@@ -6,7 +6,7 @@
 # File: scripts/safety/cascade-sizing.sh
 # cascade-sizing.sh — one resolution predicate for cascade sizing integers.
 #
-# Twin of DT-3 in Documentation/architecture/three-tier-cascade.rst and of
+# Twin of contract requirement in Documentation/architecture/three-tier-cascade.rst and of
 # `parse_cascade_conf` in crates/ramshared-cli/src/cascade/boot.rs. Sizing
 # authority is the host policy at /etc/ramshared/cascade.conf, then the
 # RAMSHARED_* environment, then the caller's built-in. The sealed

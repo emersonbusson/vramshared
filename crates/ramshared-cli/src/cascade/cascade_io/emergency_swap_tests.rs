@@ -87,7 +87,7 @@ fn owned_fixture(path: PathBuf, size_bytes: u64) -> EmergencySwap {
     }
 }
 
-// SPEC swap-drain-safety T13 (RF-11/DT-10): size, clamp, skip C, remove.
+// design contract T13: size, clamp, skip C, remove.
 #[test]
 fn emergency_absorber_is_sized_clamped_and_removed() {
     let root = temp_root("create");
@@ -319,37 +319,6 @@ fn remove_refuses_a_live_symlink_alias_of_the_swap_inode() {
     assert!(
         path.exists(),
         "an active inode alias must retain the backing"
-    );
-    cleanup(&root);
-}
-
-#[test]
-fn remove_rechecks_for_reactivation_before_unlink() {
-    use crate::cascade::TEST_SWAPS_SEQUENCE;
-
-    let root = temp_root("late-active-alias");
-    let path = root.join(".ramshared-emergency-1.swap");
-    let alias = root.join("active-alias.swap");
-    let swap = owned_fixture(path.clone(), MIB);
-    std::os::unix::fs::symlink(&path, &alias).unwrap();
-    let empty = "Filename Type Size Used Priority\n";
-    let active_alias = format!("{empty}{} file 1024 0 0\n", alias.display());
-    TEST_SWAPS_SEQUENCE.with(|queue| {
-        let mut queue = queue.borrow_mut();
-        queue.push_back(Ok(empty.into()));
-        queue.push_back(Ok(empty.into()));
-        queue.push_back(Ok(active_alias));
-    });
-    let marked = std::cell::Cell::new(false);
-    assert!(!swap.remove(&FakeRunner::default(), |_| {
-        marked.set(true);
-        Ok(())
-    }));
-    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
-    assert!(marked.get(), "the first inactive proof must be recorded");
-    assert!(
-        path.exists(),
-        "a reactivated inode alias must retain backing"
     );
     cleanup(&root);
 }
@@ -1058,108 +1027,6 @@ fn retained_inactive_receipt_refuses_a_live_inode_alias() {
 }
 
 #[test]
-fn retained_active_observation_cannot_clear_missing_backing_with_live_alias() {
-    use std::os::fd::AsRawFd;
-
-    let root = temp_root("journal-active-missing-alias");
-    let paths = RuntimePaths::under(&root);
-    std::fs::create_dir(&paths.runtime_dir).unwrap();
-    let store = AbsorberRecordStore::open(&paths).unwrap();
-    let path = root.join("retained.swap");
-    let backing = owned_fixture(path.clone(), MIB);
-    store.publish(backing.backing()).unwrap();
-    store.mark_active_observed(backing.backing()).unwrap();
-    let alias = format!(
-        "/proc/{}/fd/{}",
-        process::id(),
-        backing.backing().file().as_raw_fd()
-    );
-    std::fs::remove_file(&path).unwrap();
-    let rows = [SwapEntry {
-        filename: alias,
-        size_kb: 1024,
-        used_kb: 0,
-        priority: 0,
-    }];
-
-    assert!(retained(&paths, &rows, true).is_err());
-    assert!(store.load().unwrap().is_some());
-    cleanup(&root);
-}
-
-#[test]
-fn retained_inactive_receipt_refuses_alias_after_named_backing_disappears() {
-    use std::os::fd::AsRawFd;
-
-    let root = temp_root("journal-inactive-missing-alias");
-    let paths = RuntimePaths::under(&root);
-    std::fs::create_dir(&paths.runtime_dir).unwrap();
-    let store = AbsorberRecordStore::open(&paths).unwrap();
-    let path = root.join("retained.swap");
-    let backing = owned_fixture(path.clone(), MIB);
-    store.publish(backing.backing()).unwrap();
-    store.mark_active_observed(backing.backing()).unwrap();
-    store.mark_inactive_verified(backing.backing()).unwrap();
-    let alias = format!(
-        "/proc/{}/fd/{}",
-        process::id(),
-        backing.backing().file().as_raw_fd()
-    );
-    std::fs::remove_file(&path).unwrap();
-    let rows = [SwapEntry {
-        filename: alias,
-        size_kb: 1024,
-        used_kb: 0,
-        priority: 0,
-    }];
-
-    assert!(retained(&paths, &rows, true).is_err());
-    assert!(store.load().unwrap().is_some());
-    cleanup(&root);
-}
-
-#[test]
-fn retained_receipt_survives_alias_appearing_after_unlink() {
-    use crate::cascade::TEST_SWAPS_SEQUENCE;
-    use std::os::fd::AsRawFd;
-
-    let root = temp_root("journal-late-alias");
-    let paths = RuntimePaths::under(&root);
-    std::fs::create_dir(&paths.runtime_dir).unwrap();
-    let store = AbsorberRecordStore::open(&paths).unwrap();
-    let path = root.join("retained.swap");
-    let backing = owned_fixture(path.clone(), MIB);
-    store.publish(backing.backing()).unwrap();
-    store.mark_active_observed(backing.backing()).unwrap();
-    store.mark_inactive_verified(backing.backing()).unwrap();
-    let alias = format!(
-        "/proc/{}/fd/{}",
-        process::id(),
-        backing.backing().file().as_raw_fd()
-    );
-    let empty = "Filename Type Size Used Priority\n";
-    let active_alias = format!("{empty}{alias} file 1024 0 0\n");
-    TEST_SWAPS_SEQUENCE.with(|queue| {
-        let mut queue = queue.borrow_mut();
-        queue.push_back(Ok(empty.into()));
-        queue.push_back(Ok(empty.into()));
-        queue.push_back(Ok(active_alias));
-    });
-
-    assert!(retained(&paths, &[], true).is_err());
-    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
-    assert!(
-        !path.exists(),
-        "the exact owned name may already be unlinked"
-    );
-    assert!(
-        store.load().unwrap().is_some(),
-        "active alias keeps the receipt"
-    );
-    cleanup(&root);
-}
-
-#[test]
 fn retained_swap_record_refuses_a_stale_boot_or_replaced_journal() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1173,11 +1040,10 @@ fn retained_swap_record_refuses_a_stale_boot_or_replaced_journal() {
     let old = std::fs::read(&record).unwrap();
     store.mark_active_observed(swap.backing()).unwrap();
     let held = store.load().unwrap().unwrap();
-    assert!(held.clear(&store, &[]).is_err());
     let old_name = record.with_extension("previous");
     std::fs::rename(&record, &old_name).unwrap();
     std::fs::copy(&old_name, &record).unwrap();
-    assert!(held.clear(&store, &[]).is_err());
+    assert!(held.clear(&store).is_err());
     assert!(record.is_file());
     let mut json: serde_json::Value = serde_json::from_slice(&old).unwrap();
     json["boot_id"] = "00000000-0000-0000-0000-000000000000".into();
@@ -1197,3 +1063,366 @@ fn retained_swap_record_refuses_a_stale_boot_or_replaced_journal() {
 
 #[path = "emergency_swap_tests/prior_boot_absence.rs"]
 mod prior_boot_absence;
+
+#[test]
+fn remove_retains_the_file_when_swap_is_active_through_an_alias() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("active-alias");
+    let path = root.join(".ramshared-emergency-1.swap");
+    let alias = root.join("active swap alias.swap");
+    let swap = owned_fixture(path.clone(), MIB);
+    // Model an alternate mounted pathname without requiring mount privileges.
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+
+    let header = "Filename Type Size Used Priority\n";
+    let encoded_alias = alias.to_string_lossy().replace(' ', "\\040");
+    let active_alias = format!("{header}{encoded_alias} file 2048 1024 0\n");
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().push_back(Ok(active_alias)));
+    let removed = swap.remove(&FakeRunner::default(), |_| Ok(()));
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(!removed, "an active alias must prevent unlink");
+    assert!(path.exists(), "active swap backing must be retained");
+    cleanup(&root);
+}
+
+#[test]
+fn remove_rechecks_swap_table_before_unlinking() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("late-active-alias");
+    let path = root.join(".ramshared-emergency-1.swap");
+    let alias = root.join("active swap alias.swap");
+    let swap = owned_fixture(path.clone(), MIB);
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+
+    let header = "Filename Type Size Used Priority\n";
+    let active_alias = format!(
+        "{header}{} file 2048 1024 0\n",
+        alias.to_string_lossy().replace(' ', "\\040")
+    );
+    TEST_SWAPS_SEQUENCE.with(|queue| {
+        queue
+            .borrow_mut()
+            .extend([Ok(header.into()), Ok(active_alias)]);
+    });
+    let removed = swap.remove(&FakeRunner::default(), |_| Ok(()));
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(
+        !removed,
+        "the final swap-table snapshot must authorize unlink"
+    );
+    assert!(path.exists(), "late active alias must retain its backing");
+    cleanup(&root);
+}
+
+#[test]
+fn remove_retains_backing_when_final_swap_table_read_fails() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("final-swap-table-read-failure");
+    let path = root.join("absorber.swap");
+    let swap = owned_fixture(path.clone(), MIB);
+    let header = "Filename Type Size Used Priority\n";
+    TEST_SWAPS_SEQUENCE.with(|queue| {
+        queue.borrow_mut().extend([
+            Ok(header.into()),
+            Err("swap table unreadable at unlink boundary".into()),
+        ]);
+    });
+
+    let removed = swap.remove(&FakeRunner::default(), |_| Ok(()));
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(
+        !removed,
+        "an unreadable final snapshot cannot authorize unlink"
+    );
+    assert!(path.is_file(), "uncertain backing must remain available");
+    cleanup(&root);
+}
+
+#[test]
+fn remove_ignores_an_unrelated_active_swap_with_an_escaped_path() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("escaped-unrelated");
+    let path = root.join(".ramshared-emergency-1.swap");
+    let unrelated = root.join("unrelated active.swap");
+    let swap = owned_fixture(path.clone(), MIB);
+    std::fs::write(&unrelated, b"unrelated active swap backing").unwrap();
+
+    let encoded = unrelated.to_string_lossy().replace(' ', "\\040");
+    let listing = format!("Filename Type Size Used Priority\n{encoded} file 2048 1024 0\n");
+    TEST_SWAPS_SEQUENCE.with(|queue| {
+        queue
+            .borrow_mut()
+            .extend([Ok(listing.clone()), Ok(listing)]);
+    });
+    let removed = swap.remove(&FakeRunner::default(), |_| Ok(()));
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(removed, "a different swap inode must not block cleanup");
+    assert!(!path.exists());
+    assert!(
+        unrelated.exists(),
+        "unrelated swap backing must be untouched"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn unactivated_absorber_cancellation_removes_the_backing_and_receipt() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("cancel-unactivated");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let swap = owned_fixture(root.join("unactivated.swap"), MIB);
+    store.publish(swap.backing()).unwrap();
+
+    let header = "Filename Type Size Used Priority\n";
+    TEST_SWAPS_SEQUENCE.with(|queue| {
+        queue
+            .borrow_mut()
+            .extend([Ok(header.into()), Ok(header.into())]);
+    });
+    store
+        .cancel_unactivated(swap.backing(), || {
+            current_table_proves_inactive(swap.backing())
+        })
+        .unwrap();
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(!swap.path.exists());
+    assert!(store.load_any_boot().unwrap().is_none());
+    cleanup(&root);
+}
+
+#[test]
+fn unrecorded_absorber_cancellation_removes_only_the_new_inactive_backing() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("cancel-unrecorded");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let swap = owned_fixture(root.join("unrecorded.swap"), MIB);
+
+    let header = "Filename Type Size Used Priority\n";
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().push_back(Ok(header.into())));
+    store
+        .cancel_unactivated(swap.backing(), || {
+            current_table_proves_inactive(swap.backing())
+        })
+        .unwrap();
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(!swap.path.exists());
+    assert!(store.load_any_boot().unwrap().is_none());
+    cleanup(&root);
+}
+
+#[test]
+fn unactivated_absorber_cancellation_preserves_a_mismatched_receipt() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("cancel-mismatched-receipt");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let retained = owned_fixture(root.join("retained.swap"), MIB);
+    store.publish(retained.backing()).unwrap();
+    let attempted = owned_fixture(root.join("attempted.swap"), MIB);
+
+    let header = "Filename Type Size Used Priority\n";
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().push_back(Ok(header.into())));
+    store
+        .cancel_unactivated(attempted.backing(), || {
+            current_table_proves_inactive(attempted.backing())
+        })
+        .unwrap();
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(!attempted.path.exists());
+    assert!(retained.path.is_file());
+    let held = store.load_any_boot().unwrap().unwrap();
+    assert_eq!(held.record.backing.path(), retained.path.as_path());
+    cleanup(&root);
+}
+
+#[test]
+fn unactivated_absorber_cancellation_refuses_an_active_inode_alias() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("cancel-active-alias");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let swap = owned_fixture(root.join("unactivated.swap"), MIB);
+    store.publish(swap.backing()).unwrap();
+    let alias = root.join("active alias.swap");
+    std::os::unix::fs::symlink(&swap.path, &alias).unwrap();
+
+    let header = "Filename Type Size Used Priority\n";
+    let active_alias = format!(
+        "{header}{} file 1024 512 0\n",
+        alias.to_string_lossy().replace(' ', "\\040")
+    );
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().push_back(Ok(active_alias)));
+    let result = store.cancel_unactivated(swap.backing(), || {
+        current_table_proves_inactive(swap.backing())
+    });
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(result.is_err());
+    assert!(swap.path.is_file());
+    assert!(store.load().unwrap().is_some());
+    cleanup(&root);
+}
+
+#[test]
+fn current_boot_inactive_record_refuses_cleanup_when_swap_uses_an_inode_alias() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("journal-active-alias");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let backing = owned_fixture(root.join("retained.swap"), 4 * MIB);
+    let alias = root.join("active swap alias.swap");
+    std::os::unix::fs::symlink(&backing.path, &alias).unwrap();
+    store.publish(backing.backing()).unwrap();
+    store.mark_active_observed(backing.backing()).unwrap();
+    store.mark_inactive_verified(backing.backing()).unwrap();
+
+    let header = "Filename Type Size Used Priority\n";
+    let encoded_alias = alias.to_string_lossy().replace(' ', "\\040");
+    let active_alias = format!("{header}{encoded_alias} file 4096 1024 0\n");
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().push_back(Ok(active_alias)));
+    let result = retained(&paths, &[], true);
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(result.is_err(), "active inode alias must block cleanup");
+    assert!(backing.path.exists(), "active backing must remain named");
+    assert!(
+        store.load().unwrap().is_some(),
+        "custody record must remain"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn missing_retained_path_refuses_an_active_alias_to_its_inode() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("journal-missing-active-alias");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let backing = owned_fixture(root.join("retained.swap"), 4 * MIB);
+    let alias = root.join("active swap alias.swap");
+    store.publish(backing.backing()).unwrap();
+    store.mark_active_observed(backing.backing()).unwrap();
+    store.mark_inactive_verified(backing.backing()).unwrap();
+    std::fs::hard_link(&backing.path, &alias).unwrap();
+    std::fs::remove_file(&backing.path).unwrap();
+
+    let header = "Filename Type Size Used Priority\n";
+    let encoded_alias = alias.to_string_lossy().replace(' ', "\\040");
+    let active_alias = format!("{header}{encoded_alias} file 4096 1024 0\n");
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().push_back(Ok(active_alias)));
+    let result = retained(&paths, &[], true);
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(result.is_err(), "an active alias must preserve the receipt");
+    assert!(alias.exists(), "active inode alias must remain named");
+    assert!(
+        store.load().unwrap().is_some(),
+        "custody record must remain"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn missing_retained_path_allows_an_unrelated_escaped_swap() {
+    use crate::cascade::TEST_SWAPS_SEQUENCE;
+
+    let root = temp_root("journal-missing-unrelated");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let backing = owned_fixture(root.join("retained.swap"), 4 * MIB);
+    let unrelated = root.join("unrelated active.swap");
+    store.publish(backing.backing()).unwrap();
+    store.mark_active_observed(backing.backing()).unwrap();
+    store.mark_inactive_verified(backing.backing()).unwrap();
+    std::fs::remove_file(&backing.path).unwrap();
+    std::fs::write(&unrelated, b"other swap backing").unwrap();
+
+    let header = "Filename Type Size Used Priority\n";
+    let encoded_path = unrelated.to_string_lossy().replace(' ', "\\040");
+    let active_unrelated = format!("{header}{encoded_path} file 4096 1024 0\n");
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().push_back(Ok(active_unrelated)));
+    let result = retained(&paths, &[], true);
+    TEST_SWAPS_SEQUENCE.with(|queue| queue.borrow_mut().clear());
+
+    assert!(result.unwrap().is_none());
+    assert!(
+        unrelated.exists(),
+        "unrelated swap backing must be untouched"
+    );
+    assert!(store.load().unwrap().is_none());
+    cleanup(&root);
+}
+
+#[test]
+fn swap_name_decoding_refuses_ambiguous_and_malformed_names() {
+    let decode = |name: &str| {
+        decode_swap_path(&SwapEntry {
+            filename: name.to_owned(),
+            size_kb: 4096,
+            used_kb: 0,
+            priority: 0,
+        })
+    };
+    for name in [
+        "relative",
+        r"/dev/test\040(deleted)",
+        "/a (deleted)",
+        r"/a\0",
+        r"/a\099",
+        r"/a\400",
+        r"/a\000",
+    ] {
+        assert!(decode(name).is_err(), "{name}");
+    }
+    assert_eq!(
+        decode(r"/swap\040dir/one\134two").unwrap(),
+        Path::new(r"/swap dir/one\two")
+    );
+}
+
+#[test]
+fn cancellation_preserves_a_replacement_at_the_same_path() {
+    let root = temp_root("cancel-replaced-backing");
+    let paths = RuntimePaths::under(&root);
+    std::fs::create_dir(&paths.runtime_dir).unwrap();
+    let store = AbsorberRecordStore::open(&paths).unwrap();
+    let path = root.join("retained.swap");
+    let original = owned_fixture(path.clone(), MIB);
+    store.publish(original.backing()).unwrap();
+    std::fs::rename(&path, root.join("original.swap")).unwrap();
+    let replacement = owned_fixture(path.clone(), MIB);
+    assert!(
+        store
+            .cancel_unactivated(replacement.backing(), || true)
+            .is_err()
+    );
+    assert!(path.exists());
+    assert!(store.load().unwrap().is_some());
+    cleanup(&root);
+}

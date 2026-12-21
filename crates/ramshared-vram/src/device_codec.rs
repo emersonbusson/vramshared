@@ -6,7 +6,7 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-vram/src/device_codec.rs
 // Device codec contract and deterministic LZ4 reference implementation
-// (SPEC gpu-vram-hardware-compression ITEM-1/ITEM-2/ITEM-3).
+//.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,11 +16,14 @@ use crate::slab_backing::HostSlabBacking;
 use crate::slab_pool::{SlabClass, SlabError, SlotEncoding, VramSlabPool, VramSlabTicket};
 
 mod lz4;
-pub use lz4::{Lz4DecodeError, Lz4DecodeResult, lz4_compress_block, lz4_decompress_block};
+pub use lz4::{
+    LZ4_MAX_ENCODED_BYTES, Lz4DecodeError, Lz4DecodeResult, lz4_compress_block, lz4_compress_into,
+    lz4_decompress_block,
+};
 
 pub const MAX_BATCH_PAGES: usize = 64;
 pub const PAGE_BYTES: usize = 4096;
-/// Hardware codec batch sub-deadline (DT-3). Sized above WSL2 `/dev/dxg` WDDM
+/// Hardware codec batch sub-deadline. Sized above WSL2 `/dev/dxg` WDDM
 /// P8->P0 wakeup latency and 32 MiB spill bursts while remaining strictly below
 /// `CACHE_READ_BUDGET` (`180 ms`) and `DEFAULT_READ_TIMEOUT` (`350 ms`).
 pub const CODEC_SUBDEADLINE: Duration = Duration::from_millis(120);

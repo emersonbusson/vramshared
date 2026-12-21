@@ -5,14 +5,13 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/pooled_cache.rs
 //! Guest-side pooled cache session, origin exclusivity check, and bounded wire client.
-//! SPEC: the protocol specification §DT-1, §DT-2, §DT-6, §DT-10, §DT-11.
 
 pub mod connector;
 pub mod profile;
 
 use std::io::{Read, Write};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Instant;
 
 use ramshared_block::isolated_origin::{
@@ -107,17 +106,48 @@ pub fn verify_exclusive_origin(
 /// Guest pooled cache session owning boot-profile resolution, fencing, and status projection.
 pub struct GuestCacheSession {
     configured_profile: CacheProfile,
-    effective_mode: Mutex<EffectiveCacheMode>,
-    reason: Mutex<Option<String>>,
-    scope: Option<CacheScope>,
-    epoch: AtomicU64,
-    generation_changes: AtomicU64,
+    boot_profile: Option<profile::StagedCacheProfile>,
+    binding: Mutex<GuestBinding>,
     peer_refusals: AtomicU64,
 }
 
+struct GuestBinding {
+    mode: EffectiveCacheMode,
+    reason: Option<String>,
+    scope: Option<CacheScope>,
+    closed: Arc<AtomicBool>,
+    generation_changes: u64,
+}
+
+impl GuestBinding {
+    fn live_scope(&self) -> Option<&CacheScope> {
+        self.scope
+            .as_ref()
+            .filter(|_| !self.closed.load(Ordering::Acquire))
+    }
+}
+
 impl GuestCacheSession {
-    /// Resolve boot profile against exclusive origin and optional host bootstrap proof (DT-1/DT-2).
+    /// Resolve boot profile against exclusive origin and optional host bootstrap proof.
     pub fn from_boot_selection(
+        selection: Result<CacheProfileSelection, ProfileError>,
+        origin_identity: &str,
+        active_swaps_and_roots: &[&str],
+        host: Option<HostBootstrapProof>,
+    ) -> Result<Self, GuestBootError> {
+        let boot_profile = match &selection {
+            Ok(CacheProfileSelection::Staged(doc)) if doc.profile == CacheProfile::Pooled => {
+                Some(doc.clone())
+            }
+            _ => None,
+        };
+        let mut session =
+            Self::resolve_selection(selection, origin_identity, active_swaps_and_roots, host)?;
+        session.boot_profile = boot_profile;
+        Ok(session)
+    }
+
+    fn resolve_selection(
         selection: Result<CacheProfileSelection, ProfileError>,
         origin_identity: &str,
         active_swaps_and_roots: &[&str],
@@ -197,30 +227,37 @@ impl GuestCacheSession {
     ) -> Self {
         Self {
             configured_profile,
-            effective_mode: Mutex::new(effective_mode),
-            reason: Mutex::new(reason),
-            scope,
-            epoch: AtomicU64::new(epoch),
-            generation_changes: AtomicU64::new(u64::from(epoch > 0)),
+            boot_profile: None,
+            binding: Mutex::new(GuestBinding {
+                mode: effective_mode,
+                reason,
+                scope,
+                closed: Arc::new(AtomicBool::new(false)),
+                generation_changes: u64::from(epoch > 0),
+            }),
             peer_refusals: AtomicU64::new(peer_refusals),
         }
     }
 
-    /// Pass 2 DT-7 invariant: a Pooled guest NEVER launches an independent GPU worker.
+    /// Pass 2 contract requirement invariant: a Pooled guest NEVER launches an independent GPU worker.
     pub fn spawns_independent_worker(&self) -> bool {
         self.configured_profile == CacheProfile::Independent
     }
 
     pub fn active_epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+        self.binding
+            .lock()
+            .ok()
+            .and_then(|b| b.live_scope().map(|s| s.epoch))
+            .unwrap_or(0)
     }
 
-    pub fn scope(&self) -> Option<&CacheScope> {
-        self.scope.as_ref()
+    pub fn scope(&self) -> Option<CacheScope> {
+        self.binding.lock().ok()?.live_scope().cloned()
     }
 
-    /// Activate a freshly authenticated pooled epoch after a bounded reconnect.
-    pub fn activate_rebound(&self, proof: &HostBootstrapProof) -> bool {
+    /// Verify a candidate without publishing a connection.
+    pub fn accepts_rebound(&self, proof: &HostBootstrapProof) -> bool {
         if self.configured_profile != CacheProfile::Pooled || proof.scope.epoch == 0 {
             return false;
         }
@@ -230,65 +267,71 @@ impl GuestCacheSession {
             self.peer_refusals.fetch_add(1, Ordering::AcqRel);
             return false;
         }
-        self.epoch.store(proof.scope.epoch, Ordering::Release);
-        self.generation_changes.fetch_add(1, Ordering::AcqRel);
-        let _ = self
-            .effective_mode
-            .lock()
-            .map(|mut mode| *mode = EffectiveCacheMode::PooledActive);
-        let _ = self.reason.lock().map(|mut slot| *slot = None);
+        true
+    }
+
+    fn activate_rebound(&self, scope: CacheScope, closed: Arc<AtomicBool>) -> bool {
+        let Ok(mut binding) = self.binding.lock() else {
+            return false;
+        };
+        if closed.load(Ordering::Acquire) {
+            return false;
+        }
+        binding.scope = Some(scope);
+        binding.closed = closed;
+        binding.generation_changes = binding.generation_changes.saturating_add(1);
+        binding.mode = EffectiveCacheMode::PooledActive;
+        binding.reason = None;
         true
     }
 
     pub fn retire_to_origin_only(&self, reason: &str) {
-        let prev = self.epoch.swap(0, Ordering::AcqRel);
-        if prev != 0 {
-            self.generation_changes.fetch_add(1, Ordering::AcqRel);
+        let Ok(mut binding) = self.binding.lock() else {
+            return;
+        };
+        if binding.scope.take().is_some() {
+            binding.generation_changes = binding.generation_changes.saturating_add(1);
         }
-        let _ = self.effective_mode.lock().map(|mut mode| {
-            if *mode == EffectiveCacheMode::PooledActive {
-                *mode = EffectiveCacheMode::PooledOriginOnly;
-            }
-        });
-        let _ = self
-            .reason
-            .lock()
-            .map(|mut slot| *slot = Some(reason.to_string()));
+        if binding.mode == EffectiveCacheMode::PooledActive {
+            binding.mode = EffectiveCacheMode::PooledOriginOnly;
+        }
+        binding.reason = Some(reason.to_string());
     }
 
     pub fn status(&self, telemetry: Option<PooledReadTelemetry>) -> PooledGuestStatus {
         let t = telemetry.unwrap_or_default();
-        let epoch = self.active_epoch();
-        let mut effective_mode = self
-            .effective_mode
+        let (mut mode, mut reason, epoch, generation_changes) = self
+            .binding
             .lock()
-            .map(|m| *m)
-            .unwrap_or(EffectiveCacheMode::PooledOriginOnly);
-        let mut reason = self.reason.lock().ok().and_then(|r| r.clone());
-        let all_slots_quarantined = t.quarantined_slots as usize >= POOLED_STAGING_SLOTS;
-        if effective_mode == EffectiveCacheMode::PooledActive
-            && (epoch == 0 || all_slots_quarantined)
-        {
-            effective_mode = EffectiveCacheMode::PooledOriginOnly;
-            if reason.is_none() {
-                reason = Some(if all_slots_quarantined {
-                    "lookup_slots_quarantined".into()
-                } else {
-                    "pooled_epoch_retired".into()
-                });
+            .map(|b| {
+                (
+                    b.mode,
+                    b.reason.clone(),
+                    b.live_scope().map_or(0, |s| s.epoch),
+                    b.generation_changes,
+                )
+            })
+            .unwrap_or((EffectiveCacheMode::PooledOriginOnly, None, 0, 0));
+        if mode == EffectiveCacheMode::PooledActive {
+            if epoch == 0 {
+                mode = EffectiveCacheMode::PooledOriginOnly;
+                reason = Some("pooled_epoch_retired".into());
+            } else if t.quarantined_slots >= POOLED_STAGING_SLOTS as u64 {
+                mode = EffectiveCacheMode::PooledOriginOnly;
+                reason = Some("lookup_slots_quarantined".into());
             }
         }
         PooledGuestStatus {
             configured_profile: self.configured_profile,
-            effective_mode,
+            effective_mode: mode,
             reason,
             epoch,
-            generation_changes: self.generation_changes.load(Ordering::Acquire),
+            generation_changes,
             hits: t.hits,
             misses: t.misses,
             deadline_overruns: t.deadline_overruns,
             peer_refusals: self.peer_refusals.load(Ordering::Acquire) + t.poison_retirements,
-            origin_fallback_bytes: t.origin_fallbacks.saturating_mul(POOLED_PAGE_BYTES as u64),
+            origin_fallback_bytes: t.origin_fallback_bytes,
             quarantined_slots: t.quarantined_slots,
         }
     }
@@ -308,26 +351,72 @@ struct StreamClientInner {
 /// Bounded wire client implementing [`PooledCacheClient`] over an authenticated stream.
 pub struct StreamPooledClient {
     scope: CacheScope,
-    closed: AtomicBool,
-    inner: Mutex<StreamClientInner>,
+    closed: Arc<AtomicBool>,
+    inner: Mutex<Option<StreamClientInner>>,
 }
 
 impl StreamPooledClient {
     pub fn new(scope: CacheScope, stream: impl CacheByteStream + 'static) -> Self {
         Self {
             scope,
-            closed: AtomicBool::new(false),
-            inner: Mutex::new(StreamClientInner {
+            closed: Arc::new(AtomicBool::new(false)),
+            inner: Mutex::new(Some(StreamClientInner {
                 stream: Box::new(stream),
                 wbuf: CacheFrameBuffer::new(),
                 rbuf: CacheFrameBuffer::new(),
                 next_corr: 1,
-            }),
+            })),
         }
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    fn close_transport(&self) {
+        self.closed.store(true, Ordering::Release);
+        let mut guard = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(guard)) => guard.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        let transport = guard.take();
+        drop(guard);
+        drop(transport);
+    }
+
+    fn exchange<T>(
+        &self,
+        closed: T,
+        busy: T,
+        action: impl FnOnce(&mut StreamClientInner) -> T,
+    ) -> T {
+        if self.is_closed() {
+            return closed;
+        }
+        let mut guard = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return busy,
+            Err(TryLockError::Poisoned(guard)) => {
+                drop(guard);
+                self.close_transport();
+                return closed;
+            }
+        };
+        let Some(inner) = guard.as_mut().filter(|_| !self.is_closed()) else {
+            drop(guard);
+            self.close_transport();
+            return closed;
+        };
+        let response = action(inner);
+        drop(guard);
+        // The retiring owner may have found a bounded exchange in progress.
+        // Its exact stream must still close once that exchange has settled.
+        if self.is_closed() {
+            self.close_transport();
+            return closed;
+        }
+        response
     }
 }
 
@@ -341,53 +430,53 @@ impl PooledCacheClient for StreamPooledClient {
         deadline: Instant,
         dst: &mut [u8; POOLED_PAGE_BYTES],
     ) -> PooledLookupReply {
-        if self.closed.load(Ordering::Acquire) {
-            return PooledLookupReply::TransportError;
-        }
-        if Instant::now() >= deadline {
-            return PooledLookupReply::Busy;
-        }
-        let Ok(mut guard) = self.inner.try_lock() else {
-            return PooledLookupReply::Busy;
-        };
-        let corr = guard.next_corr;
-        let Ok(req) = CacheFrameHeader::new(CacheOpcode::Lookup, corr, epoch, offset, content_gen)
-        else {
-            return PooledLookupReply::TransportError;
-        };
-        guard.next_corr = corr.saturating_add(1);
-        let inner = &mut *guard;
-        if let Err(err) = write_frame_with(&mut inner.stream, &mut inner.wbuf, req, None) {
-            eprintln!("[ramsharedd] pooled lookup write failed: {err}");
-            self.closed.store(true, Ordering::Release);
-            return PooledLookupReply::TransportError;
-        }
-        let reply = match read_into(&mut inner.stream, &mut inner.rbuf) {
-            Ok(reply) => reply,
-            Err(err) => {
-                eprintln!("[ramsharedd] pooled lookup read failed: {err}");
-                self.closed.store(true, Ordering::Release);
-                return PooledLookupReply::TransportError;
-            }
-        };
-        if let Err(err) = self.scope.admit_reply(&req, &reply.header) {
-            eprintln!("[ramsharedd] pooled lookup reply refused: {err}");
-            self.closed.store(true, Ordering::Release);
-            return PooledLookupReply::TransportError;
-        }
-        match (reply.header.opcode, reply.page, reply.crc) {
-            (CacheOpcode::Hit, Some(page), Some(crc)) => {
-                dst.copy_from_slice(page);
-                PooledLookupReply::Hit {
-                    epoch: reply.header.epoch,
-                    slot_gen,
-                    content_gen: reply.header.content_gen,
-                    crc,
+        self.exchange(
+            PooledLookupReply::TransportError,
+            PooledLookupReply::Busy,
+            |inner| {
+                if Instant::now() >= deadline {
+                    return PooledLookupReply::Busy;
                 }
-            }
-            (CacheOpcode::Miss, _, _) => PooledLookupReply::Miss,
-            _ => PooledLookupReply::Busy,
-        }
+                let corr = inner.next_corr;
+                let Ok(req) =
+                    CacheFrameHeader::new(CacheOpcode::Lookup, corr, epoch, offset, content_gen)
+                else {
+                    return PooledLookupReply::TransportError;
+                };
+                inner.next_corr = corr.saturating_add(1);
+                if let Err(err) = write_frame_with(&mut inner.stream, &mut inner.wbuf, req, None) {
+                    eprintln!("[ramsharedd] pooled lookup write failed: {err}");
+                    self.closed.store(true, Ordering::Release);
+                    return PooledLookupReply::TransportError;
+                }
+                let reply = match read_into(&mut inner.stream, &mut inner.rbuf) {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        eprintln!("[ramsharedd] pooled lookup read failed: {err}");
+                        self.closed.store(true, Ordering::Release);
+                        return PooledLookupReply::TransportError;
+                    }
+                };
+                if let Err(err) = self.scope.admit_reply(&req, &reply.header) {
+                    eprintln!("[ramsharedd] pooled lookup reply refused: {err}");
+                    self.closed.store(true, Ordering::Release);
+                    return PooledLookupReply::TransportError;
+                }
+                match (reply.header.opcode, reply.page, reply.crc) {
+                    (CacheOpcode::Hit, Some(page), Some(crc)) => {
+                        dst.copy_from_slice(page);
+                        PooledLookupReply::Hit {
+                            epoch: reply.header.epoch,
+                            slot_gen,
+                            content_gen: reply.header.content_gen,
+                            crc,
+                        }
+                    }
+                    (CacheOpcode::Miss, _, _) => PooledLookupReply::Miss,
+                    _ => PooledLookupReply::Busy,
+                }
+            },
+        )
     }
 
     fn offer_copy(
@@ -398,43 +487,39 @@ impl PooledCacheClient for StreamPooledClient {
         page: &[u8; POOLED_PAGE_BYTES],
         _crc: u32,
     ) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let Ok(mut guard) = self.inner.try_lock() else {
-            return false;
-        };
-        let corr = guard.next_corr;
-        let Ok(req) = CacheFrameHeader::new(CacheOpcode::Offer, corr, epoch, offset, content_gen)
-        else {
-            return false;
-        };
-        guard.next_corr = corr.saturating_add(1);
-        let inner = &mut *guard;
-        if let Err(err) = write_frame_with(&mut inner.stream, &mut inner.wbuf, req, Some(page)) {
-            eprintln!("[ramsharedd] pooled offer write failed: {err}");
-            self.closed.store(true, Ordering::Release);
-            return false;
-        }
-        match read_into(&mut inner.stream, &mut inner.rbuf) {
-            Ok(reply) => match self.scope.admit_reply(&req, &reply.header) {
-                Ok(()) => reply.header.opcode == CacheOpcode::Accepted,
-                Err(err) => {
-                    eprintln!("[ramsharedd] pooled offer reply refused: {err}");
+        self.exchange(false, false, |inner| {
+            let corr = inner.next_corr;
+            let Ok(req) =
+                CacheFrameHeader::new(CacheOpcode::Offer, corr, epoch, offset, content_gen)
+            else {
+                return false;
+            };
+            inner.next_corr = corr.saturating_add(1);
+            if let Err(error) =
+                write_frame_with(&mut inner.stream, &mut inner.wbuf, req, Some(page))
+            {
+                eprintln!("[ramsharedd] pooled offer write failed: {error}");
+                self.closed.store(true, Ordering::Release);
+                return false;
+            }
+            match read_into(&mut inner.stream, &mut inner.rbuf).and_then(|reply| {
+                self.scope.admit_reply(&req, &reply.header)?;
+                Ok(reply.header.opcode)
+            }) {
+                Ok(opcode) => opcode == CacheOpcode::Accepted,
+                Err(error) => {
+                    eprintln!("[ramsharedd] pooled offer failed: {error}");
                     self.closed.store(true, Ordering::Release);
                     false
                 }
-            },
-            Err(err) => {
-                eprintln!("[ramsharedd] pooled offer read failed: {err}");
-                self.closed.store(true, Ordering::Release);
-                false
             }
-        }
+        })
     }
 
-    fn close_poisoned(&self, _epoch: u64) {
-        self.closed.store(true, Ordering::Release);
+    fn close_poisoned(&self, epoch: u64) {
+        if epoch == self.scope.epoch {
+            self.close_transport();
+        }
     }
 
     fn is_transport_closed(&self) -> bool {

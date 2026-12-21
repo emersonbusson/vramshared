@@ -4,13 +4,13 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-agent/src/swap.rs
-//! Swap execution over NBD: connects `nbd-client`, formats with `mkswap` (DT-16), and activates
-//! with `swapon` (priority DT-7); the reverse path deactivates and disconnects. The argv construction
+//! Swap execution over NBD: connects `nbd-client`, formats with `mkswap`, and activates
+//! with `swapon` (priority contract requirement); the reverse path deactivates and disconnects. The argv construction
 //! is pure/testable; functions that spawn processes are thin wrappers (`Command`) and validated
 //! live in qemu / isolated VM drills (not on WSL2 — session rule).
 //!
-//! DT-14: `nbd-client` ALWAYS with `-timeout 30` and NEVER `-persist` (no auto-reconnect; the
-//! broker re-subscribes). DT-16: `mkswap` is mandatory at each attach (VRAM returns zeroed/dirty).
+//! contract requirement: `nbd-client` ALWAYS with `-timeout 30` and NEVER `-persist` (no auto-reconnect; the
+//! broker re-subscribes). contract requirement: `mkswap` is mandatory at each attach (VRAM returns zeroed/dirty).
 //!
 //! Every effect runs under a deadline through `ramshared_exec` (AUD-11): the helper is the leader
 //! of its own process group and a timeout contains that group, so a stuck `nbd-client`/`swapon`
@@ -24,7 +24,7 @@ use ramshared_broker::protocol::NbdEndpoint;
 use ramshared_exec::{DEFAULT_OUTPUT_LIMIT, ProcessSpawnError, run_capture_command};
 
 /// Deadline for a forward swap effect (`nbd-client` connect, `mkswap`, `swapon`).
-/// Matches the DT-14 NBD I/O bound: the slowest legitimate leg of an attach is
+/// Matches the contract requirement NBD I/O bound: the slowest legitimate leg of an attach is
 /// the 30 s `nbd-client` I/O timeout, and a helper still stuck past that is not
 /// making progress (AUD-11).
 const EFFECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,7 +77,7 @@ pub fn validate_swap_resize(
     Ok(())
 }
 
-/// Assembles `nbd-client` argv to attach `export` to `dev` (DT-14: `-timeout 30`, no
+/// Assembles `nbd-client` argv to attach `export` to `dev` (contract requirement: `-timeout 30`, no
 /// `-persist`). Unix uses `-unix <path>`; TCP uses positional `<host> <port>`.
 pub fn nbd_args(endpoint: &NbdEndpoint, export: &str, dev: &str) -> Vec<String> {
     match endpoint {
@@ -102,7 +102,7 @@ pub fn nbd_args(endpoint: &NbdEndpoint, export: &str, dev: &str) -> Vec<String> 
     }
 }
 
-/// Assembles `swapon` argv (DT-7: only emits `-p <prio>` when priority is defined).
+/// Assembles `swapon` argv.
 pub fn swapon_args(dev: &str, prio: Option<i32>) -> Vec<String> {
     let mut a = Vec::new();
     if let Some(p) = prio {
@@ -290,7 +290,7 @@ where
     }
 }
 
-/// Full attach sequence (DT-16): `nbd-client` → `mkswap` → `swapon`.
+/// Full attach sequence: `nbd-client` → `mkswap` → `swapon`.
 ///
 /// Every acquired resource is recorded. Once `nbd-client` has connected the
 /// device, a later definitive failure releases that connection again before
@@ -331,7 +331,7 @@ where
     })?;
 
     // The device is connected from here on: a failure below must release it.
-    // DT-16: exported VRAM returns dirty/zeroed; the swap header needs to be
+    // contract requirement: exported VRAM returns dirty/zeroed; the swap header needs to be
     // rewritten. `mkswap` cannot enable swap, so its failure always rolls back.
     if let Err(error) = run_cmd("mkswap", &[dev.to_string()], EFFECT_TIMEOUT) {
         return Err(release_after_attach(
@@ -366,7 +366,7 @@ where
     Ok(())
 }
 
-/// Full attach sequence (DT-16): `nbd-client` → `mkswap` → `swapon`.
+/// Full attach sequence: `nbd-client` → `mkswap` → `swapon`.
 pub fn attach_swap(
     endpoint: &NbdEndpoint,
     export: &str,

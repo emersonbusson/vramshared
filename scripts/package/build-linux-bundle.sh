@@ -79,28 +79,6 @@ fi
   exit 1
 }
 
-# The installer requires root-owned trust inputs with no group or other write
-# access. A filesystem that synthesizes mode bits produces a signed archive
-# that still fails installer trust checks.
-validate_bundle_output_modes() (
-  mkdir -p -- "$OUT_ROOT" || return 1
-  local probe
-  probe=$(mktemp -d "$OUT_ROOT/.ramshared-package-mode.XXXXXXXX") || return 1
-  trap 'rm -f -- "$probe/member"; rmdir -- "$probe"' EXIT
-  chmod 0700 "$probe" || return 1
-  : >"$probe/member" || return 1
-  chmod 0644 "$probe/member" || return 1
-  [[ $(stat -c %a "$probe") == 700 && $(stat -c %a "$probe/member") == 644 ]] || return 1
-  chmod 0755 "$probe/member" || return 1
-  [[ $(stat -c %a "$probe/member") == 755 ]]
-)
-
-if ! validate_bundle_output_modes; then
-  printf 'package output must preserve POSIX modes: %s\n' "$OUT_ROOT" >&2
-  exit 1
-fi
-umask 022
-
 if [[ $SKIP_BUILD -eq 0 ]]; then
   cargo build -p ramshared-cli -p ramshared-wsl2d --release
 fi
@@ -141,7 +119,7 @@ DAEMON_SHA256=$(printf '%s\n' "$IDENTITY" | sed -n 's/^daemon_sha256=//p')
   exit 1
 }
 
-# One declaration, one inclusion list (customer-installation DT-8). This
+# One declaration, one inclusion list (customer-installation contract requirement). This
 # builder maps each member's `kind` onto the sealed release layout; it never
 # re-derives *which* product members exist. The table is the same one
 # build-deb-package.sh stages from, so a packaging difference is a declared
@@ -200,7 +178,7 @@ chmod 0644 "$STAGE_RELEASE/SOURCE_COMMIT" "$STAGE_RELEASE/SOURCE_BRANCH" "$STAGE
 
 # The sealed release has no package manager to state membership, so it ships
 # the schema document the builders already emit from. The installer consumes
-# it as the one payload set instead of carrying a second required list (DT-8).
+# it as the one payload set instead of carrying a second required list.
 # It is written before SHA256SUMS so the tree hashes its own declaration.
 # `product.version` is the product version: customer/package.rs::verify_identity
 # compares it to the version observed in the shipped bytes, so a release

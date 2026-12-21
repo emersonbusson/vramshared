@@ -4,12 +4,12 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/residency.rs
-//! Canary-based detection of WDDM eviction (SPEC §9). **Pure decision**: fed
+//! Canary-based detection of WDDM eviction. **Pure decision**: fed
 //! with samples (latency / integrity / free), decides DEMOTE based on triggers from
 //! §9.3. Real CUDA sampling and tier `swapoff` live in the daemon loop —
 //! here lies only the logic (testable without GPU/root), similar to `ramshared-tier`.
 
-/// Trigger parameters (§9.3). Calibration (DT-31): WDDM eviction spikes ~330× baseline
+/// Trigger parameters (§9.3). Calibration: WDDM eviction spikes ~330× baseline
 /// (Phase 0), BUT serve latency under heavy LOAD reaches ~17× (measured on e2e cross-host
 /// multi-tenant). `8×` gave false positives and dropped the swap under the very load it was supposed to support.
 /// `64×` has margins on both sides (>>17× load, <<330× eviction); the **content probe
@@ -27,10 +27,10 @@ pub struct ResidencyConfig {
 impl Default for ResidencyConfig {
     fn default() -> Self {
         Self {
-            latency_mult: 64, // DT-31: 8× gave false positives under load (~17×); 64× < eviction (330×)
+            latency_mult: 64, // contract requirement: 8× gave false positives under load (~17×); 64× < eviction (330×)
             consecutive: 3,
-            // DT-3: "GPU critically full" floor. Conservative and tunable; with the
-            // hysteresis of `ResidencySampler` (DT-9) the risk of false positives drops.
+            // contract requirement: "GPU critically full" floor. Conservative and tunable; with the
+            // hysteresis of `ResidencySampler` the risk of false positives drops.
             free_floor_bytes: 64 * 1024 * 1024,
         }
     }
@@ -141,7 +141,7 @@ impl Canary {
 
     /// Feeds a sample. `content_ok=false` = corrupted canary (b);
     /// `free_bytes` = free `cuMemGetInfo` (c); `latency_us` = round-trip of
-    /// the canary (a). SPEC §9.3.
+    /// the canary (a). Contract: 9.3.
     pub fn sample(&mut self, latency_us: u64, content_ok: bool, free_bytes: u64) -> Verdict {
         if !content_ok {
             return Verdict::Demote(DemoteReason::Corruption);
@@ -169,9 +169,9 @@ impl Canary {
 /// Sampler of the dedicated probe (§9.4) with hysteresis. Different from [`Canary`]
 /// (per-request latency), this receives content + free and decides:
 /// - confirmed corruption (`content = Some(false)`) ⇒ **immediate** DEMOTE (rare,
-///   unequivocal; DT-9);
+///   unequivocal; contract requirement);
 /// - free below floor **OR** degraded sample (probe/`mem_info` error) ⇒
-///   increments `bad_streak`; only demotes on `bad_streak >= consecutive` (DT-9/DT-11);
+///   increments `bad_streak`; only demotes on `bad_streak >= consecutive`;
 /// - good sample resets the streak.
 ///
 pub struct ResidencySampler {
@@ -186,8 +186,8 @@ impl ResidencySampler {
 
     /// Feeds a probe sample in cadence.
     /// - `content`: `Some(true)` = ok, `Some(false)` = corruption (immediate),
-    ///   `None` = probe error (degraded, DT-11).
-    /// - `free`: `Some(bytes)` or `None` (mem_info error, degraded, DT-11).
+    ///   `None` = probe error (degraded, contract requirement).
+    /// - `free`: `Some(bytes)` or `None` (mem_info error, degraded, contract requirement).
     pub fn sample(&mut self, content: Option<bool>, free: Option<u64>) -> Verdict {
         // Corruption is the only immediate trigger: rare and unambiguous.
         if content == Some(false) {
@@ -247,7 +247,7 @@ mod tests {
     use super::*;
 
     fn canary() -> Canary {
-        Canary::new(ResidencyConfig::default(), 4000) // baseline 4 ms → threshold 256 ms (64×, DT-31)
+        Canary::new(ResidencyConfig::default(), 4000) // baseline 4 ms → threshold 256 ms (64×, contract requirement)
     }
 
     #[test]
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn load_spike_below_threshold_stays_ok() {
-        // Regression DT-31: LOAD spike ~17× baseline (not eviction) must NOT demote.
+        // Regression contract requirement: LOAD spike ~17× baseline (not eviction) must NOT demote.
         // With 8× this triggered and dropped the swap under load (e2e multi-tenant bug); with 64×, it remains Ok.
         let mut c = canary(); // baseline 4 ms → limiar 256 ms
         for _ in 0..10 {
@@ -318,7 +318,7 @@ mod sampler_tests {
     use super::*;
 
     fn sampler() -> ResidencySampler {
-        // default: consecutive=3, free_floor_bytes=64 MiB (DT-3).
+        // default: consecutive=3, free_floor_bytes=64 MiB.
         ResidencySampler::new(ResidencyConfig::default())
     }
 
@@ -335,7 +335,7 @@ mod sampler_tests {
     }
 
     // Invariant: 1 low free reading is noise; only
-    // `consecutive` low readings configure GPU-wide pressure (DT-10).
+    // `consecutive` low readings configure GPU-wide pressure.
     #[test]
     fn free_floor_needs_consecutive() {
         let mut s = sampler();
@@ -349,7 +349,7 @@ mod sampler_tests {
     }
 
     // Invariant: an isolated CUDA/`mem_info` error is not
-    // loss of residency (DT-11) — counts towards the streak, does not demote alone.
+    // loss of residency — counts towards the streak, does not demote alone.
     #[test]
     fn transient_error_needs_consecutive() {
         let mut s = sampler();

@@ -1019,6 +1019,7 @@ dependencies = [
  "ramshared-block",
  "ramshared-config",
  "ramshared-cuda",
+ "ramshared-dxg",
  "ramshared-exec",
  "ramshared-ipc",
  "ramshared-tier",

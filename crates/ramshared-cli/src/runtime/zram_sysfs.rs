@@ -5,8 +5,8 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/runtime/zram_sysfs.rs
-// Pinned zram sysfs state machine (SPEC zero-script-native-runtime ITEM-3,
-// RF-2, DT-2). A directory fd opened with O_NOFOLLOW anchors every attribute
+// Pinned zram sysfs state machine (design contract verification item,
+// contract requirement, contract requirement). A directory fd opened with O_NOFOLLOW anchors every attribute
 // write, so a symlink swap under the sysfs root cannot redirect the write.
 
 use std::fs::File;
@@ -170,6 +170,29 @@ impl ZramSysfs {
     /// compression streams and can refuse an undersized backing device.
     pub fn set_disksize(&self, disksize_bytes: u64) -> Result<(), ZramError> {
         self.write_attr("disksize", disksize_bytes.to_string().as_bytes())
+    }
+
+    /// Writes a strictly positive `mem_limit` and verifies exact positive readback (`contract requirement`).
+    ///
+    /// Zero disables the kernel memory limit and is always refused.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_mem_limit(&self, limit_bytes: u64) -> Result<u64, ZramError> {
+        if limit_bytes == 0 {
+            return Err(ZramError::InvalidInput(
+                "zram mem_limit must be strictly positive (zero disables limit)",
+            ));
+        }
+        self.write_attr("mem_limit", limit_bytes.to_string().as_bytes())?;
+        let raw = self.read_attr("mem_limit")?;
+        let observed = raw
+            .parse::<u64>()
+            .map_err(|_| ZramError::InvalidInput("zram mem_limit readback malformed"))?;
+        if observed == 0 || observed != limit_bytes {
+            return Err(ZramError::InvalidInput(
+                "zram mem_limit readback is zero or differs from requested bound",
+            ));
+        }
+        Ok(observed)
     }
 
     /// Prove an uninitialized device has no pre-existing backing.

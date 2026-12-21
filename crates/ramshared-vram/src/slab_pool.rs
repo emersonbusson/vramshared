@@ -5,7 +5,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-vram/src/slab_pool.rs
-// Size-classed VRAM slab metadata (SPEC gpu-vram-hardware-compression ITEM-1).
+// Size-classed VRAM slab metadata.
 use crate::frame_lru::FrameLru;
 use std::collections::HashMap;
 
@@ -19,6 +19,7 @@ struct Frame {
     class: SlabClass,
     allocated: u128,
     committed: u128,
+    retired: u128,
     used: u8,
     epoch: u64,
     in_class_list: bool,
@@ -30,6 +31,7 @@ impl Frame {
             class: SlabClass::B512,
             allocated: 0,
             committed: 0,
+            retired: 0,
             used: 0,
             epoch: 0,
             in_class_list: false,
@@ -39,8 +41,11 @@ impl Frame {
     fn slots(&self) -> u8 {
         self.class.slots_per_frame()
     }
+    fn available_mask(&self) -> u128 {
+        (!self.allocated) & (!self.retired)
+    }
     fn is_full(&self) -> bool {
-        self.used >= self.slots()
+        self.available_mask().trailing_zeros() >= u32::from(self.slots())
     }
 }
 pub struct VramSlabPool {
@@ -186,7 +191,7 @@ impl VramSlabPool {
             .frames
             .get_mut(frame_idx as usize)
             .ok_or(SlabError::FrameOutOfRange)?;
-        let slot = (!frame.allocated).trailing_zeros();
+        let slot = frame.available_mask().trailing_zeros();
         if slot >= u32::from(frame.slots()) {
             return Err(SlabError::InvalidTicket);
         }
@@ -251,6 +256,18 @@ impl VramSlabPool {
         }
         Ok(())
     }
+    /// Checked epoch bump so epoch never wraps or repeats after exhaustion.
+    fn bump_epoch(&mut self) -> Result<u64, SlabError> {
+        let current = self.next_epoch;
+        self.next_epoch = current.checked_add(1).ok_or(SlabError::Overflow)?;
+        Ok(current)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_epoch_for_test(&mut self, epoch: u64) {
+        self.next_epoch = epoch;
+    }
+
     /// Clear a slot and advance its epoch; repeated calls are safe no-ops.
     pub fn invalidate(&mut self, ticket: &VramSlabTicket) -> bool {
         let Some(frame) = self.frames.get(ticket.frame_idx as usize) else {
@@ -259,6 +276,35 @@ impl VramSlabPool {
         if !self.ticket_bit_is_set(frame, ticket) {
             return false;
         }
+        let next = match self.bump_epoch() {
+            Ok(epoch) => epoch,
+            Err(_) => {
+                // Epoch space exhausted: retire this slot permanently without wrapping.
+                let mut frame_empty_and_retired = false;
+                let mut frame_now_full = false;
+                if let Some(frame) = self.frames.get_mut(ticket.frame_idx as usize) {
+                    let bit = 1u128 << ticket.sub_slot;
+                    frame.allocated &= !bit;
+                    frame.retired |= bit;
+                    if frame.committed & bit != 0 {
+                        frame.committed &= !bit;
+                        self.logical_pages = self.logical_pages.saturating_sub(1);
+                    }
+                    frame.used = frame.used.saturating_sub(1);
+                    frame_now_full = frame.is_full();
+                    frame_empty_and_retired = frame.used == 0;
+                }
+                if frame_now_full || frame_empty_and_retired {
+                    self.detach_class(ticket.frame_idx);
+                }
+                if frame_empty_and_retired {
+                    self.lru.remove(ticket.frame_idx);
+                    self.purge_frame_epochs(ticket.frame_idx);
+                    self.active_frames = self.active_frames.saturating_sub(1);
+                }
+                return true;
+            }
+        };
         let Some(frame) = self.frames.get_mut(ticket.frame_idx as usize) else {
             return false;
         };
@@ -267,16 +313,21 @@ impl VramSlabPool {
         let was_committed = frame.committed & bit != 0;
         frame.committed &= !bit;
         frame.used = frame.used.saturating_sub(1);
-        let next = self.next_epoch;
-        self.next_epoch = self.next_epoch.saturating_add(1);
         self.slot_epochs
             .insert((ticket.frame_idx, ticket.sub_slot), next);
         if was_committed {
             self.logical_pages = self.logical_pages.saturating_sub(1);
         }
         if frame.used == 0 {
-            self.release_empty_frame(ticket.frame_idx);
-        } else {
+            if frame.retired == 0 {
+                self.release_empty_frame(ticket.frame_idx);
+            } else {
+                self.detach_class(ticket.frame_idx);
+                self.lru.remove(ticket.frame_idx);
+                self.purge_frame_epochs(ticket.frame_idx);
+                self.active_frames = self.active_frames.saturating_sub(1);
+            }
+        } else if !frame.is_full() {
             self.attach_class(ticket.frame_idx);
         }
         true
@@ -341,6 +392,7 @@ impl VramSlabPool {
         Ok(frame_idx)
     }
     fn assign_frame(&mut self, frame_idx: u32, class: SlabClass) -> Result<(), SlabError> {
+        let epoch = self.bump_epoch()?;
         self.purge_frame_epochs(frame_idx);
         let frame = self
             .frames
@@ -349,9 +401,9 @@ impl VramSlabPool {
         frame.class = class;
         frame.allocated = 0;
         frame.committed = 0;
+        frame.retired = 0;
         frame.used = 0;
-        frame.epoch = self.next_epoch;
-        self.next_epoch = self.next_epoch.saturating_add(1);
+        frame.epoch = epoch;
         frame.in_class_list = false;
         frame.class_pos = None;
         self.attach_class(frame_idx);
@@ -360,6 +412,7 @@ impl VramSlabPool {
         Ok(())
     }
     fn evict_frame(&mut self, frame_idx: u32) -> Result<(), SlabError> {
+        let epoch = self.bump_epoch()?;
         self.detach_class(frame_idx);
         self.purge_frame_epochs(frame_idx);
         let frame = self
@@ -368,10 +421,10 @@ impl VramSlabPool {
             .ok_or(SlabError::FrameOutOfRange)?;
         let committed = frame.committed.count_ones() as u64;
         self.logical_pages = self.logical_pages.saturating_sub(committed);
-        frame.epoch = self.next_epoch;
-        self.next_epoch = self.next_epoch.saturating_add(1);
+        frame.epoch = epoch;
         frame.allocated = 0;
         frame.committed = 0;
+        frame.retired = 0;
         frame.used = 0;
         frame.in_class_list = false;
         frame.class_pos = None;
@@ -401,7 +454,7 @@ impl VramSlabPool {
 
     fn attach_class(&mut self, frame_idx: u32) {
         let frame = &self.frames[frame_idx as usize];
-        if frame.in_class_list || frame.used >= frame.slots() {
+        if frame.in_class_list || frame.is_full() {
             return;
         }
         let class = frame.class as usize;

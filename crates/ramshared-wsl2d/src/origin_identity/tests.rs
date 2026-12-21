@@ -165,7 +165,7 @@ fn sealed_origin_manifest_parser_rejects_noncanonical_and_out_of_policy_inputs()
     }
 }
 
-/// DT-7 check (a), ITEM-5: the seal rejects a manifest whose reserve
+/// contract requirement check (a), verification item: the seal rejects a manifest whose reserve
 /// fields disagree with the verifier's sealed literals. The rejection is
 /// the integrity proof — no tautological self-comparison.
 #[test]

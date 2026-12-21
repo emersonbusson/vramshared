@@ -728,7 +728,7 @@ impl<R: CommandRunner> LegacyMigrationExecutor for RuntimeLegacyMigrationExecuto
 /// Explicitly retire one proven legacy cascade and attach the sealed-origin
 /// cascade. No normal `up` or recovery path calls this function.
 ///
-/// Custody (ITEM-6): this retires one cascade and selects another, so it takes
+/// Custody: this retires one cascade and selects another, so it takes
 /// [`crate::customer::transition::OperationOwner::Selection`] across the whole
 /// retirement and the final `up`. That final `up` is the nested core
 /// [`up_with_config`], not the acquiring entrypoint: the guard is already held.

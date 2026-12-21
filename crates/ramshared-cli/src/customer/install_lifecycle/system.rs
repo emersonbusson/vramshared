@@ -21,6 +21,7 @@ use super::super::{CustomerError, CustomerReason, CustomerState};
 use super::{DrainSafetyVerdict, LifecycleHost, LiveRuntimeState, observe_systemd_runtime};
 use crate::bounded_process::run_capture_command;
 use crate::cascade::boot_policy_effect::{BootPolicyHost, CASCADE_UNIT};
+use crate::operation_progress::{OperationKind, OperationProgressGuard};
 
 const START_CASCADE_TIMEOUT: Duration = Duration::from_secs(150);
 const STOP_CASCADE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -137,6 +138,18 @@ fn run_systemctl_unit_with(
 impl LifecycleHost for SystemLifecycleHost {
     fn upgrade_stop(&self) -> Option<SystemStop<'_>> {
         Some(SystemStop::new(&self.systemctl_bin).with_scheduled_window(self.scheduled))
+    }
+
+    fn start_install_progress(
+        &self,
+        phase: &str,
+        total_steps: u32,
+    ) -> Option<OperationProgressGuard> {
+        Some(OperationProgressGuard::start(
+            OperationKind::SetupInstall,
+            phase,
+            total_steps,
+        ))
     }
 
     fn observe_live_state(

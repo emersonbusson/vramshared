@@ -183,6 +183,7 @@ pub(crate) struct StatusTtyView<'a> {
     pub(crate) vram_cached_kib: Option<u64>,
     pub(crate) gpu_headroom_kib: Option<u64>,
     pub(crate) zram: TierTtyRow<'a>,
+    pub(crate) zram_compression_line: Option<&'a str>,
     pub(crate) tier2_writeback_line: Option<&'a str>,
     pub(crate) tier2_swap: Option<TierTtyRow<'a>>,
     pub(crate) disk: TierTtyRow<'a>,
@@ -297,6 +298,9 @@ fn write_status_overview(out: &mut String, view: &StatusTtyView<'_>, style: TtyS
 fn write_status_tiers_and_runtime(out: &mut String, view: &StatusTtyView<'_>, style: TtyStyle) {
     let _ = writeln!(out, "\n{}", style.section("Tiers"));
     let _ = writeln!(out, "{}", format_tier_row(&view.zram, style));
+    if let Some(comp) = view.zram_compression_line {
+        let _ = writeln!(out, "{}", style.kv("zram compression", comp));
+    }
     if let Some(wb) = view.tier2_writeback_line {
         let _ = writeln!(out, "{}", style.kv("tier2 writeback", wb));
     } else if let Some(tier2) = &view.tier2_swap {
@@ -564,6 +568,9 @@ mod tests {
                     size_kib: 4 * 1024 * 1024,
                     used_kib: 1024 * 1024,
                 },
+                zram_compression_line: Some(
+                    "zstd 3.40:1  (1.00 GiB -> 301.2 MiB RAM, +722.8 MiB saved)",
+                ),
                 tier2_writeback_line: Some("bound=true dev=/dev/ramshared0"),
                 tier2_swap: None,
                 disk: TierTtyRow {
@@ -591,6 +598,8 @@ mod tests {
         assert!(status.contains("HEALTHY"));
         assert!(status.contains("UsingZram"));
         assert!(status.contains("4.00 GiB"));
+        assert!(status.contains("zram compression"));
+        assert!(status.contains("zstd 3.40:1"));
         assert!(status.contains("probe_timeout"));
         assert!(status.contains("Kernel Swap Table"));
 
@@ -665,5 +674,108 @@ mod tests {
         assert!(doctor.contains("RTX 3050"));
         assert!(doctor.contains("demo warning"));
         assert!(doctor.contains("Keep monitoring active"));
+    }
+
+    #[test]
+    fn status_tty_shows_zram_compression_savings_and_check_avoids_contradictory_gpu_ready() {
+        use crate::cascade::status_view::format_zram_compression_tty_line;
+        use crate::zram_compression::ZramCompression;
+
+        let mut zram_sample = ZramCompression {
+            orig_data_bytes: 10 * 1024 * 1024 * 1024,
+            backed_data_bytes: Some(1024 * 1024 * 1024),
+            compr_data_bytes: 3 * 1024 * 1024 * 1024,
+            mem_used_bytes: 3 * 1024 * 1024 * 1024,
+            huge_pages: Some(42),
+            same_pages: Some(10),
+            compressor: Some("zstd".to_string()),
+        };
+        let line = format_zram_compression_tty_line(&zram_sample).unwrap_or_default();
+        assert!(line.contains("zstd 3.00:1"), "{line}");
+        assert!(line.contains("+6.00 GiB saved"), "{line}");
+        assert!(line.contains("42 huge"), "{line}");
+        zram_sample.backed_data_bytes = None;
+        assert_eq!(format_zram_compression_tty_line(&zram_sample), None);
+        zram_sample.backed_data_bytes = Some(zram_sample.orig_data_bytes + 1);
+        assert_eq!(format_zram_compression_tty_line(&zram_sample), None);
+        assert_eq!(
+            format_zram_compression_tty_line(&ZramCompression::default()),
+            None
+        );
+
+        let vulkan_ready_report = CheckReport {
+            surface: SurfaceSelection {
+                platform: Observation::Measured(PlatformKind::NativeLinux),
+                transport: TransportKind::Nbd,
+                gpu_backend: Observation::Measured(GpuProviderKind::Vulkan),
+            },
+            platform: PlatformProbe {
+                platform: Observation::Measured(PlatformKind::NativeLinux),
+                release: "6.18.0-generic".to_string(),
+                version: "#1 SMP".to_string(),
+            },
+            kernel: KernelFeatures {
+                config_source: Some("/proc/config.gz".to_string()),
+                swap: Some(KernelConfig::BuiltIn),
+                io_uring: Some(KernelConfig::BuiltIn),
+                io_uring_runtime: None,
+                nbd: Some(KernelConfig::Module),
+                ublk: Some(KernelConfig::Disabled),
+                zram: Some(KernelConfig::Module),
+            },
+            backends: BackendProbe {
+                nbd_status: Status::Ok,
+                nbd_detail: "ok".to_string(),
+                ublk_status: Status::Fail,
+                ublk_detail: "disabled".to_string(),
+            },
+            gpu: GpuProviderProbe {
+                kind: Observation::Measured(GpuProviderKind::Vulkan),
+                status: Status::Ok,
+                detail: "ready".to_string(),
+                dxg_present: false,
+                libcuda_path: None,
+                nvidia_smi_path: None,
+                nvidia_smi_status: None,
+                nvidia_smi_output: None,
+                gpu: None,
+            },
+            swaps: Observation::Measured(Vec::new()),
+            sysctl: SysctlTuning {
+                min_free_kbytes: Some(524_288),
+                swappiness: Some(100),
+                vfs_cache_pressure: Some(50),
+                page_cluster: Some(0),
+                ..SysctlTuning::default()
+            },
+            capacity: CapacityObservation {
+                source: CapacitySource::Absent,
+                effective_bytes: None,
+                age_ms: None,
+                provider: Some(GpuProviderKind::Vulkan),
+                driver_budget: None,
+            },
+            gpu_capacities: PublishedGpuCapacities::Legacy,
+            blockers: vec![],
+            warnings: vec![],
+        };
+        let rendered_ok = format_check_tty(&vulkan_ready_report, None, TtyStyle::new(false));
+        assert!(rendered_ok.contains("vulkan (ready)"), "{rendered_ok}");
+        assert!(
+            !rendered_ok.contains("unavailable (ready)"),
+            "{rendered_ok}"
+        );
+        assert!(rendered_ok.contains("page_cluster=0"), "{rendered_ok}");
+
+        // Refusal: non-Ok status still renders `unavailable (<detail>)`.
+        let mut software_report = vulkan_ready_report;
+        software_report.gpu.status = Status::Fail;
+        software_report.gpu.kind = Observation::Measured(GpuProviderKind::SoftwareAdapter);
+        software_report.gpu.detail = "software Vulkan adapter only; not physical VRAM".to_string();
+        let rendered_fail = format_check_tty(&software_report, None, TtyStyle::new(false));
+        assert!(
+            rendered_fail.contains("unavailable (software Vulkan adapter only; not physical VRAM)"),
+            "{rendered_fail}"
+        );
     }
 }

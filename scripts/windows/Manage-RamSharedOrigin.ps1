@@ -80,6 +80,15 @@ function Get-ConfiguredWslSwapVhdxPath {
     return [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) "swap.vhdx"))
 }
 
+function Get-PowerShellPathRoot {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $root = [IO.Path]::GetPathRoot($Path)
+    if ($root -match '^\\\\\?\\([A-Za-z]:\\)$') { return $Matches[1] }
+    if ($root -match '^\\\\\?\\UNC\\(.+)$') { return ('\\' + $Matches[1]) }
+    return $root
+}
+
 function Get-WslDistroStorageRoot {
     $registry = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss"
     try {
@@ -89,7 +98,7 @@ function Get-WslDistroStorageRoot {
                     $properties = Get-ItemProperty -LiteralPath $entry.PSPath -ErrorAction Stop
                     if ([string]$properties.DistributionName -ceq $Distro -and -not [string]::IsNullOrWhiteSpace([string]$properties.BasePath)) {
                         $base = Resolve-AbsoluteWindowsPath -Path ([string]$properties.BasePath) -Name "WSL distro BasePath"
-                        $root = [IO.Path]::GetPathRoot($base)
+                        $root = Get-PowerShellPathRoot -Path $base
                         if (-not [string]::IsNullOrWhiteSpace($root)) {
                             return [pscustomobject]@{ Root = $root; Source = "distro_basepath" }
                         }
@@ -130,7 +139,7 @@ $CanonicalGuidPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 function Get-OriginVolumeSnapshot {
     param([Parameter(Mandatory = $true)][string]$Path)
-    $root = [IO.Path]::GetPathRoot($Path)
+    $root = Get-PowerShellPathRoot -Path $Path
     if ([string]::IsNullOrWhiteSpace($root) -or $root -notmatch '^[A-Za-z]:\\$') { return $null }
     try {
         $drive = New-Object System.IO.DriveInfo($root)
@@ -262,7 +271,7 @@ if ($Action -eq "test") {
     $sealedOriginPath = Get-SealedOriginVhdxPath -Path $ManifestPath
     if (-not [string]::IsNullOrWhiteSpace($sealedOriginPath)) {
         $OriginVhdx = Resolve-OriginVhdxPath -RequestedPath $requestedOriginPath -SealedPath $sealedOriginPath
-        $OriginStorageSelection = [ordered]@{ source = "sealed_manifest"; drive_root = [IO.Path]::GetPathRoot($OriginVhdx); free_bytes = $null; required_free_bytes = $null }
+        $OriginStorageSelection = [ordered]@{ source = "sealed_manifest"; drive_root = (Get-PowerShellPathRoot -Path $OriginVhdx); free_bytes = $null; required_free_bytes = $null }
     } elseif (-not [string]::IsNullOrWhiteSpace($requestedOriginPath)) {
         $OriginVhdx = Resolve-OriginVhdxPath -RequestedPath $requestedOriginPath
         $explicitVolume = Assert-OriginPathFreeSpace -Path $OriginVhdx `
@@ -660,6 +669,15 @@ function Invoke-OriginUninstallTransaction {
 }
 
 function Invoke-OriginManufacturedTests {
+    $extendedDriveRoot = Get-PowerShellPathRoot -Path '\\?\I:\wsl2\Ubuntu-24.04'
+    if ($extendedDriveRoot -cne 'I:\') { throw "manufactured extended WSL drive root was not normalized" }
+    $extendedUncRoot = Get-PowerShellPathRoot -Path '\\?\UNC\server\share\Ubuntu-24.04'
+    if ($extendedUncRoot -cne '\\server\share') { throw "manufactured extended WSL UNC root was not normalized" }
+    $normalDriveRoot = Get-PowerShellPathRoot -Path 'C:\Temp'
+    if ($normalDriveRoot -cne 'C:\') { throw "manufactured regular drive root changed unexpectedly" }
+    $normalUncRoot = Get-PowerShellPathRoot -Path '\\server\share\Ubuntu-24.04'
+    if ($normalUncRoot -cne '\\server\share') { throw "manufactured regular UNC root changed unexpectedly" }
+    Write-Output "PASS origin_storage_roots_normalize_extended_windows_paths"
     $proof = @{ partuuid = "11111111-1111-1111-1111-111111111111"; disk_guid = "22222222-2222-2222-2222-222222222222" }
     $afterCreateFailure = @{ staging_vhdx = "I:\RamShared\current-run.staging.vhdx"; staging_reserved = $true; origin_promoted = $false; manifest_written = $false; expected_proof = $null }
     $afterCreateRollback = Get-OriginInstallRollbackTargets -Transaction $afterCreateFailure

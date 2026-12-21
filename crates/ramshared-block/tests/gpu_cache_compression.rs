@@ -4,15 +4,15 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-block/tests/gpu_cache_compression.rs
-//! Integration set for the optional compressed GPU cache (ITEM-2).
+//! Integration set for the optional compressed GPU cache.
 //!
 //! Each case drives the **real** `GpuCacheWorker` over a host-side
 //! `VramProvider` with the deterministic fake codec. The fake is a product
 //! type with `CodecId::Fake` and is never selected by a production provider;
-//! it exists so the DT-4..DT-7, DT-9..DT-11 contracts are executable without
-//! a GPU and without nvCOMP (ITEM-3 stays gated).
+//! it exists so the contract requirement..contract requirement, contract requirement..contract requirement contracts are executable without
+//! a GPU and without nvCOMP.
 //!
-//! These tests are the ITEM-2 gate for the compressed path. The raw path is
+//! These tests are the verification item gate for the compressed path. The raw path is
 //! covered by `gpu_cache_worker`'s unit tests and `gpu_worker_protocol`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -119,7 +119,7 @@ type SharedBuffer = (usize, Arc<Mutex<Vec<u8>>>);
 
 /// Provider with the deterministic fake codec, a movable free level, and a
 /// registry of every allocation so a test can corrupt a stored payload in
-/// place and observe the worker's DT-7 refusal.
+/// place and observe the worker's contract requirement refusal.
 struct HostCodecProvider {
     read_delay_ms: Arc<AtomicU64>,
     total: u64,
@@ -148,7 +148,7 @@ impl HostCodecProvider {
         self.live.load(Ordering::SeqCst)
     }
     /// Backing of the unique 2 MiB slab allocation (raw chunks are configured
-    /// smaller in the tests that need this), for DT-7 corruption injection.
+    /// smaller in the tests that need this), for contract requirement corruption injection.
     fn slab_backing(&self) -> Option<Arc<Mutex<Vec<u8>>>> {
         let allocs = self.allocations.lock().expect("alloc registry");
         let mut found = allocs.iter().filter(|(len, _)| *len == SLAB_BYTES);
@@ -190,7 +190,7 @@ impl VramProvider for HostCodecProvider {
     }
 }
 
-/// Provider whose codec fails every operation (DT-11 fault injection).
+/// Provider whose codec fails every operation.
 struct FaultyCodec;
 
 impl GpuCacheCodec<HostMem> for FaultyCodec {
@@ -279,10 +279,10 @@ fn compression_config(target_bytes: u64, reserve_floor_bytes: u64) -> GpuWorkerC
 }
 
 // ---------------------------------------------------------------------------
-// Named ITEM-2 integration cases.
+// Named verification item integration cases.
 // ---------------------------------------------------------------------------
 
-/// `worker_compression_roundtrip_is_byte_exact` — DT-7.
+/// `worker_compression_roundtrip_is_byte_exact` — contract requirement.
 #[test]
 fn worker_compression_roundtrip_is_byte_exact() {
     let extent_len = 4096;
@@ -301,8 +301,8 @@ fn worker_compression_roundtrip_is_byte_exact() {
     assert_eq!(hit, zeros);
 
     // Multi-extent read spanning two **compressed** publications is assembled
-    // exactly (DT-6 complete contiguous coverage). Both extents must be
-    // compressible: a non-shrinking extent goes raw by DT-10 and is then a
+    // exactly. Both extents must be
+    // compressible: a non-shrinking extent goes raw by contract requirement and is then a
     // legitimate gap for a compressed-only assembly.
     let second = vec![1u8; extent_len];
     worker.handle_update(extent_len as u64, &second);
@@ -348,7 +348,7 @@ fn worker_max_extent_read_is_exact_or_reports_subdeadline() {
     }
 }
 
-/// `worker_raw_fallback_when_encoded_allocation_is_not_smaller` — DT-10.
+/// `worker_raw_fallback_when_encoded_allocation_is_not_smaller` — contract requirement.
 #[test]
 fn worker_raw_fallback_when_encoded_allocation_is_not_smaller() {
     let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
@@ -370,7 +370,7 @@ fn worker_raw_fallback_when_encoded_allocation_is_not_smaller() {
     assert_eq!(worker.handle_read(0, MAX_EXTENT_LEN), Some(noise));
 }
 
-/// `worker_corrupt_entry_returns_origin_bytes` — DT-7 / DT-11.
+/// `worker_corrupt_entry_returns_origin_bytes` — contract requirement / contract requirement.
 ///
 /// A cached entry whose stored payload no longer matches its recorded CRC is
 /// a **miss**: the worker returns `None` so the SSD origin serves the exact
@@ -408,9 +408,9 @@ fn worker_corrupt_entry_returns_origin_bytes() {
         guard[at] ^= 0xff;
     }
 
-    // DT-7: the stored-payload checksum no longer matches, so the entry is
+    // contract requirement: the stored-payload checksum no longer matches, so the entry is
     // refused before decode and the read is a miss. The caller then uses the
-    // origin, which is the authoritative path (RF-1).
+    // origin, which is the authoritative path.
     let after_corruption = worker.handle_read(0, 8192);
     assert!(
         after_corruption.is_none(),
@@ -423,7 +423,7 @@ fn worker_corrupt_entry_returns_origin_bytes() {
     );
 }
 
-/// `worker_partial_update_never_returns_stale_bytes` — DT-6.
+/// `worker_partial_update_never_returns_stale_bytes` — contract requirement.
 ///
 /// Invalidation happens **before** publication, so a partial update never
 /// exposes mixed or stale bytes. The updated range serves the new bytes; the
@@ -438,7 +438,7 @@ fn worker_partial_update_never_returns_stale_bytes() {
     worker.handle_update(0, &original);
     assert_eq!(worker.handle_read(0, 4096), Some(original.clone()));
 
-    // Overlap the first half. DT-6 invalidates the whole overlapping entry
+    // Overlap the first half. contract requirement invalidates the whole overlapping entry
     // before the replacement is published.
     let half = vec![2u8; 2048];
     worker.handle_update(0, &half);
@@ -465,7 +465,7 @@ fn worker_partial_update_never_returns_stale_bytes() {
     assert!(!worker.is_disabled());
 
     // A legitimate non-overlapping publication assembles exactly across
-    // extents (the pass case for the same DT-6 rule).
+    // extents (the pass case for the same contract requirement rule).
     worker.handle_update(2048, &original[2048..]);
     let assembled = worker
         .handle_read(0, 4096)
@@ -475,12 +475,15 @@ fn worker_partial_update_never_returns_stale_bytes() {
     assert_eq!(assembled, expected);
 }
 
-/// `worker_compression_disable_is_idempotent` — DT-9.
+/// `worker_compression_disable_is_idempotent` — contract requirement.
 #[test]
 fn worker_compression_disable_is_idempotent() {
     let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
     let config = GpuWorkerConfig::default();
-    assert!(!config.compression_enabled, "DT-9: off by default");
+    assert!(
+        !config.compression_enabled,
+        "contract requirement: off by default"
+    );
     let mut worker = gpu_cache_worker::GpuCacheWorker::new(&provider, config);
     let payload = vec![4u8; 4096];
     worker.handle_update(0, &payload);
@@ -514,7 +517,7 @@ fn compression_update_replay_is_idempotent() {
     );
 }
 
-/// `worker_compressed_crc_mismatch_refuses_before_decode` — DT-7.
+/// `worker_compressed_crc_mismatch_refuses_before_decode` — contract requirement.
 ///
 /// The stored-payload checksum is computed on the provider and compared
 /// before the decoder is invoked. A mismatch returns a miss; the fake
@@ -597,11 +600,11 @@ fn worker_compressed_crc_mismatch_refuses_before_decode() {
     assert_eq!(
         codec.decode_invocations(),
         0,
-        "a checksum mismatch must never reach the decoder (DT-7)"
+        "a checksum mismatch must never reach the decoder"
     );
 }
 
-/// `codec_fault_keeps_raw_cache_serving` — DT-11.
+/// `codec_fault_keeps_raw_cache_serving` — contract requirement.
 #[test]
 fn codec_fault_keeps_raw_cache_serving() {
     let provider = HostFaultyProvider {
@@ -619,7 +622,7 @@ fn codec_fault_keeps_raw_cache_serving() {
     assert!(worker.codec_faults() > 0);
 }
 
-/// `codec_fault_does_not_revoke_cache_client` — DT-11.
+/// `codec_fault_does_not_revoke_cache_client` — contract requirement.
 ///
 /// The cache client is revoked only by transport/protocol/process failure.
 /// A codec-only fault must leave the worker enabled and serving.
@@ -647,7 +650,7 @@ fn codec_fault_does_not_revoke_cache_client() {
     }
 }
 
-/// `codec_subdeadline_falls_through_to_raw_or_miss` — DT-3.
+/// `codec_subdeadline_falls_through_to_raw_or_miss` — contract requirement.
 ///
 /// The codec sub-deadline bounds admission and inter-step continuation. When
 /// it expires the read falls through to the raw path or a miss — never a
@@ -696,7 +699,7 @@ fn codec_subdeadline_strictly_below_read_budget_and_ipc_timeout() {
     assert_eq!(worker.codec_timeouts(), 0);
 }
 
-/// `read_over_16_mib_refuses_before_allocation` — DT-4 (integration surface).
+/// `read_over_16_mib_refuses_before_allocation` — contract requirement (integration surface).
 #[test]
 fn read_over_16_mib_refuses_before_allocation() {
     let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
@@ -709,7 +712,7 @@ fn read_over_16_mib_refuses_before_allocation() {
     assert_eq!(worker.handle_read(0, 4096), Some(payload));
 }
 
-/// `worker_compression_respects_physical_budget` — DT-5 (integration surface).
+/// `worker_compression_respects_physical_budget` — contract requirement (integration surface).
 #[test]
 fn worker_compression_respects_physical_budget() {
     let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
@@ -728,7 +731,7 @@ fn worker_compression_respects_physical_budget() {
     assert_eq!(worker.target_bytes(), 2 * 1024 * 1024);
 }
 
-/// `worker_evicts_compressed_lru_extent` — DT-5 (integration surface).
+/// `worker_evicts_compressed_lru_extent` — contract requirement (integration surface).
 #[test]
 fn worker_evicts_compressed_lru_extent() {
     let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
@@ -751,7 +754,7 @@ fn worker_evicts_compressed_lru_extent() {
     );
 }
 
-/// `worker_teardown_waits_for_codec_completion` — DT-3 (integration surface).
+/// `worker_teardown_waits_for_codec_completion` — contract requirement (integration surface).
 #[test]
 fn worker_teardown_waits_for_codec_completion() {
     let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
@@ -770,7 +773,7 @@ fn worker_teardown_waits_for_codec_completion() {
     assert_eq!(provider.live_allocations(), live, "teardown is idempotent");
 }
 
-/// `worker_decode_error_returns_miss` — DT-7 (integration surface).
+/// `worker_decode_error_returns_miss` — contract requirement (integration surface).
 #[test]
 fn worker_decode_error_returns_miss() {
     let provider = HostCodecProvider::new(8 * GIB, 8 * GIB);
@@ -791,7 +794,7 @@ fn worker_decode_error_returns_miss() {
     );
 }
 
-/// `crc32_is_the_shared_integrity_primitive` — DT-7.
+/// `crc32_is_the_shared_integrity_primitive` — contract requirement.
 #[test]
 fn crc32_is_the_shared_integrity_primitive() {
     let original = b"ramshared-item2";
@@ -801,7 +804,7 @@ fn crc32_is_the_shared_integrity_primitive() {
     assert_ne!(crc32(&corrupted, 0), good);
 }
 
-/// `constants_are_the_spec_bounds` — DT-4 / DT-5.
+/// `constants_are_the_spec_bounds` — contract requirement / contract requirement.
 #[test]
 fn constants_are_the_spec_bounds() {
     use ramshared_block::compressed_cache::{MAX_EXTENT_LEN, SLAB_BYTES};

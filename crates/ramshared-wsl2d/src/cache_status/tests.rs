@@ -605,3 +605,82 @@ fn unavailable_ipc_cache_keeps_origin_ok_true_with_unmeasured_occupancy() {
     assert_eq!(status.cache_state, "UNAVAILABLE");
     assert_eq!(status.vram_cached_kib, None);
 }
+
+#[test]
+fn pooled_status_requires_matching_transport_and_never_retires_a_new_binding() {
+    use ramshared_block::isolated_origin::PooledReadState;
+    use ramshared_ipc::cache_wire::{
+        CacheGuestRole, CacheScope, DEFAULT_POOLED_CACHE_PORT, validate_cache_data_port,
+    };
+    use ramshared_wsl2d::pooled_cache::{
+        EffectiveCacheMode, GuestCacheSession, HostBootstrapProof, StreamPooledClient,
+        VMADDR_CID_HOST,
+        profile::{
+            CACHE_PROFILE_SCHEMA_VERSION, CacheProfile, CacheProfileSelection, StagedCacheProfile,
+        },
+    };
+
+    let origin = "5039dca1-61a0-41ff-aa08-221f49326a1b";
+    let key = [0x61; 32];
+    let mut scope = CacheScope {
+        role: CacheGuestRole::SecondaryGuest,
+        runtime_id: [0x21; 16],
+        service_guid: validate_cache_data_port(DEFAULT_POOLED_CACHE_PORT, 2761).unwrap(),
+        origin_fingerprint: ramshared_ipc::cache_wire::origin_fingerprint_from_binding(origin)
+            .unwrap(),
+        epoch: 2,
+        extent_bytes: 8192,
+        guest_nonce: [0x43; 32],
+        host_nonce: [0x54; 32],
+    };
+    let session = GuestCacheSession::from_boot_selection(
+        Ok(CacheProfileSelection::Staged(StagedCacheProfile {
+            schema_version: CACHE_PROFILE_SCHEMA_VERSION,
+            profile: CacheProfile::Pooled,
+            role: "secondary_guest".into(),
+            endpoint_version: 1,
+            data_port: DEFAULT_POOLED_CACHE_PORT,
+            key_ref: "/etc/ramshared/pooled.key".into(),
+            release_binding: "v1.0.8".into(),
+            origin_binding: origin.into(),
+            generation: 1,
+        })),
+        origin,
+        &[],
+        Some(HostBootstrapProof {
+            host_cid: VMADDR_CID_HOST,
+            host_proof: scope.host_proof(&key).unwrap(),
+            scope: scope.clone(),
+            key,
+        }),
+    )
+    .unwrap();
+    let f = Fixture::new();
+    let backend = backend(&f, OriginCache::Disabled(DisabledCache));
+    let ctx = PublicationContext {
+        pooled_session: Some(&session),
+        ..context()
+    };
+    let absent = snapshot(&backend, &ctx).pooled_cache.unwrap();
+    assert_eq!(absent.effective_mode, EffectiveCacheMode::PooledOriginOnly);
+    assert_eq!(absent.epoch, 0);
+    assert_eq!(session.active_epoch(), 2);
+
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let backend = backend.with_pooled_read(PooledReadState::new(
+        2,
+        StreamPooledClient::new(scope.clone(), stream),
+    ));
+    let active = snapshot(&backend, &ctx).pooled_cache.unwrap();
+    assert_eq!(active.effective_mode, EffectiveCacheMode::PooledActive);
+    assert_eq!(active.epoch, 2);
+    let (new_stream, _next_peer) = UnixStream::pair().unwrap();
+    scope.epoch = 3;
+    let pooled = backend.pooled_read().unwrap();
+    assert!(pooled.rebind_client(3, StreamPooledClient::new(scope, new_stream)));
+    let stale = snapshot(&backend, &ctx).pooled_cache.unwrap();
+    assert_eq!(stale.effective_mode, EffectiveCacheMode::PooledOriginOnly);
+    assert_eq!(stale.reason.as_deref(), Some("pooled_epoch_retired"));
+    assert_eq!(pooled.active_epoch(), 3);
+    assert_eq!(session.active_epoch(), 2);
+}

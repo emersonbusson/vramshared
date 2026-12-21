@@ -124,6 +124,68 @@ set -e
 pass "provisioning_fails_hard_when_it_cannot_obtain_the_tool"
 
 # ---------------------------------------------------------------------------
+# Negative: checkpatch's spelling and const-struct files are part of the
+# analysis. A failed support-file download must not install a usable-looking
+# checker beside empty placeholders and let the gate claim PASS.
+# ---------------------------------------------------------------------------
+printf 'use strict;\n' > "$scratch/source-checkpatch.pl"
+printf 'teh\tthe\n' > "$scratch/source-spelling.txt"
+printf 'file_operations\n' > "$scratch/source-const-structs.checkpatch"
+for missing_support in spelling const_structs; do
+  cache_root="$scratch/provision-$missing_support"
+  spelling_url="file://$scratch/source-spelling.txt"
+  const_structs_url="file://$scratch/source-const-structs.checkpatch"
+  if [[ "$missing_support" == spelling ]]; then
+    spelling_url="file://$scratch/missing-spelling.txt"
+    expected_failure='could not obtain a non-empty spelling list'
+  else
+    const_structs_url="file://$scratch/missing-const-structs.checkpatch"
+    expected_failure='could not obtain a non-empty const-struct list'
+  fi
+  set +e
+  out=$(env \
+    CHECKPATCH_URL="file://$scratch/source-checkpatch.pl" \
+    SPELLING_URL="$spelling_url" \
+    CONST_STRUCTS_URL="$const_structs_url" \
+    XDG_CACHE_HOME="$cache_root" HOME="$scratch" \
+    bash "$CHECKPATCH_GATE" --provision 2>&1)
+  code=$?
+  set -e
+  [[ $code -ne 0 ]] || fail "missing_checkpatch_support_file_must_fail_provisioning:$missing_support"
+  grep -qF "$expected_failure" <<<"$out" \
+    || fail "missing_checkpatch_support_file_must_name_the_failed_input:$missing_support"
+  [[ ! -e "$cache_root/ramshared-ci/checkpatch.pl" ]] \
+    || fail "missing_checkpatch_support_file_must_not_install_partial_tool:$missing_support"
+  [[ -z "$(find "$cache_root/ramshared-ci" -maxdepth 1 -name '.checkpatch-provision.*' -print -quit 2>/dev/null)" ]] \
+    || fail "failed_checkpatch_provisioning_must_remove_staging_files:$missing_support"
+done
+pass "missing checkpatch support files fail without installing a partial tool"
+
+# Positive control (#13): complete checkpatch + support files provision cleanly.
+ok_cache="$scratch/provision-complete"
+env   CHECKPATCH_URL="file://$scratch/source-checkpatch.pl"   SPELLING_URL="file://$scratch/source-spelling.txt"   CONST_STRUCTS_URL="file://$scratch/source-const-structs.checkpatch"   XDG_CACHE_HOME="$ok_cache" HOME="$scratch"   bash "$CHECKPATCH_GATE" --provision >/dev/null 2>&1   || fail "complete_checkpatch_inputs_must_provision"
+[[ -x "$ok_cache/ramshared-ci/checkpatch.pl" ]]   && [[ -s "$ok_cache/ramshared-ci/spelling.txt" ]]   && [[ -s "$ok_cache/ramshared-ci/const_structs.checkpatch" ]]   || fail "complete_checkpatch_inputs_must_install_all_three_files"
+[[ -z "$(find "$ok_cache/ramshared-ci" -maxdepth 1 -name '.checkpatch-provision.*' -print -quit 2>/dev/null)" ]]   || fail "complete_checkpatch_provisioning_must_remove_staging_dir"
+pass "complete checkpatch inputs provision cleanly with no leftover staging dir"
+
+# ---------------------------------------------------------------------------
+# Negative: a checkpatch process error without a parseable finding is not a
+# clean analysis. The gate must preserve unexpected tool exit status instead
+# of discarding it after output parsing.
+# ---------------------------------------------------------------------------
+printf 'use strict; print STDERR "simulated checkpatch runtime failure\\n"; exit 2;\n' \
+  > "$scratch/checkpatch-runtime-failure.pl"
+set +e
+out=$(env CHECKPATCH="$scratch/checkpatch-runtime-failure.pl" \
+  bash "$CHECKPATCH_GATE" 2>&1)
+code=$?
+set -e
+[[ $code -eq 1 ]] || fail "checkpatch_runtime_error_must_fail_gate:$code"
+grep -qF 'exited unexpectedly with status 2' <<<"$out" \
+  || fail "checkpatch_runtime_error_must_be_reported"
+pass "an unexpected checkpatch runtime error cannot pass the gate"
+
+# ---------------------------------------------------------------------------
 # Negative: a matrix cell whose compiler is absent is a NOT_RUN. The build
 # matrix cross-compiles; without the toolchain it compiled nothing.
 # ---------------------------------------------------------------------------

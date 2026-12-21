@@ -8,7 +8,6 @@
 // File: crates/ramshared-cli/src/customer/install_apply.rs
 //! Verified package apply, sealing, selector publication, and rollback custody.
 
-use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::install_args::{InstallRequest, utc_timestamp_now};
 use super::install_drain::{InstallPhase, InstallerLock};
-use super::install_fs::{ensure_dir_no_follow, fs_error, read_bounded_regular_at};
+use super::install_fs::{ensure_dir_no_follow, fs_error};
 use super::install_tokens::{
     ApprovalTokenCustody, EnrollmentOutcome, apply_default_enrollment,
     cleanup_owned_prior_approvals, publish_activation_approval,
@@ -48,7 +47,6 @@ use super::package_trust::{
 use super::plan::ReleaseIdentity;
 use super::release_ordering::{ReleaseOrder, find_previous_bundle, release_is_newer};
 use super::transition::{CustomerTransitionGuard, PackageAction, PackagePending, clear_pending};
-use super::transition_custody::open_directory_no_follow;
 use super::{CustomerError, CustomerReason, CustomerState};
 use crate::cascade::boot_policy_effect::{BootPolicyHost, CASCADE_UNIT};
 use crate::cascade::posture::Posture;
@@ -57,7 +55,8 @@ use crate::operation_progress::PACKAGE_COMMIT;
 use crate::release_identity::{MAX_SEALED_TEXT_BYTES, read_release_version};
 
 mod drain_verification;
-use drain_verification::{resolve_prior_identity, verify_quiesced_install};
+pub(crate) mod priority;
+use drain_verification::{read_prior_sink, resolve_prior_identity, verify_quiesced_install};
 pub(super) use drain_verification::{verify_committed_request, verify_install};
 
 const MAX_TOTAL_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
@@ -233,38 +232,8 @@ fn resolve_previous_evidence(
     Ok((prev_sig, template, prior_sink))
 }
 
-fn read_prior_sink(prior_root: &Path) -> Result<Option<SinkWitness>, CustomerError> {
-    let Some(dir) = open_directory_no_follow(prior_root, false)? else {
-        return Ok(None);
-    };
-    let Some(bytes) = read_bounded_regular_at(
-        &dir,
-        OsStr::new("INSTALL_PROVENANCE.json"),
-        MAX_PAYLOAD_MANIFEST_BYTES,
-    ) else {
-        return Ok(None);
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Ok(None);
-    };
-    let Some(sink_path) = val
-        .get("lower_sink")
-        .and_then(|s| s.get("canonical_path"))
-        .and_then(serde_json::Value::as_str)
-    else {
-        return Ok(None);
-    };
-    SinkWitness::observe(sink_path)
-        .ok_or_else(|| {
-            install_err(
-                CustomerReason::IdentityChanged,
-                "NBD_INSTALL_REASON=PRIOR_SINK_UNAVAILABLE",
-            )
-        })
-        .map(Some)
-}
-
 fn validate_apply_inputs(req: &InstallRequest) -> Result<ApplyInputs<'_>, CustomerError> {
+    req.check_predecessor_custody()?;
     let approved_ver = req.approved_version.as_deref().ok_or_else(|| {
         install_err(
             CustomerReason::UnsupportedSurface,
@@ -448,13 +417,18 @@ fn commit_release_custody(
     boot_host: &impl BootPolicyHost,
     custody: &mut CommitCustodyState,
 ) -> Result<(Option<EnrollmentOutcome>, SelectorEffectRecord), CustomerError> {
-    let prepared = prepare_admitted(
-        admitted,
-        pending,
-        &candidate.declared,
-        &candidate.signature,
-        prep_paths,
-    )?;
+    // Bound priority setup before the first package write. Join before publishing.
+    let setup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let prepared = priority::stage(setup_deadline, || {
+        prepare_admitted(
+            admitted,
+            pending,
+            &candidate.declared,
+            &candidate.signature,
+            prep_paths,
+        )
+    })?
+    .output;
     if let Some(progress) = prep_paths.progress {
         progress.update_package(PACKAGE_COMMIT, inputs.approved_ver, None);
     }

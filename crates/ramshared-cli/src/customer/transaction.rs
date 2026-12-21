@@ -6,7 +6,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/customer/transaction.rs
-//! Supervised setup effects and a durable transaction receipt (ITEM-5).
+//! Supervised setup effects and a durable transaction receipt.
 //!
 //! A setup is not "the command returned zero". It is a sequence of effects that
 //! leave a persistent origin behind, and a crash between two of them must be

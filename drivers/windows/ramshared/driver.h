@@ -19,7 +19,7 @@
 
 /*
  * Adapter-wide limit advertised to StorPort. It must not exceed the smallest
- * data slot supported by any registered matrix configuration (DT-37).
+ * data slot supported by any registered matrix configuration.
  */
 #define RAMSHARED_MATRIX_MAX_IO (256u * 1024u)
 

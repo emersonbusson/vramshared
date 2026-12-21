@@ -96,7 +96,11 @@ pub(in crate::customer) struct MemoryRequirement {
 }
 
 impl MemoryRequirement {
-    pub(super) fn admits_at(&self, observation: &MemoryObservation, now_ms: u64) -> bool {
+    pub(in crate::customer) fn admits_at(
+        &self,
+        observation: &MemoryObservation,
+        now_ms: u64,
+    ) -> bool {
         if self.work_bytes == 0
             || self.guest_reserve_bytes == 0
             || self.max_age_ms == 0

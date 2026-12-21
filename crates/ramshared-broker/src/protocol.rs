@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-broker/src/protocol.rs
-//! JSON-lines wire format of the agent↔broker protocol (RF-B1 / DT-1).
+//! JSON-lines wire format of the agent↔broker protocol (RF-B1 / contract requirement).
 //!
 //! One JSON object per line (`\n`, UTF-8). Low-rate control-plane (~1 msg/s/tenant),
 //! debuggable with `nc`/`jq` (ADR-0005). The codec enforces line cap [`MAX_LINE_BYTES`] **before**
@@ -14,7 +14,7 @@ use std::io::{BufRead, Read, Write};
 
 use crate::model::{PsiSample, Slice, SliceId, TenantId, TransportKind};
 
-/// Protocol version; `Register` with `proto != PROTO_VERSION` is rejected by the broker (ITEM-8).
+/// Protocol version; `Register` with `proto != PROTO_VERSION` is rejected by the broker.
 pub const PROTO_VERSION: u32 = 1;
 /// Anti-DoS line cap (64 KiB) — `read_msg` never allocates beyond this.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -86,7 +86,7 @@ pub enum Msg {
     },
 }
 
-/// NBD endpoint that the agent receives in `SwapOn` (DT-25: Unix for local tenant, TCP for remote tenant).
+/// NBD endpoint that the agent receives in `SwapOn`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NbdEndpoint {
@@ -94,7 +94,7 @@ pub enum NbdEndpoint {
     Tcp { host: String, port: u16 },
 }
 
-/// Entry of `/proc/swaps` reported by the agent (reconciliation DT-9/DT-21; "most idle" DT-19).
+/// Entry of `/proc/swaps` reported by the agent (reconciliation contract requirement/contract requirement; "most idle" contract requirement).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SwapEntry {
     pub dev: String,
@@ -103,7 +103,7 @@ pub struct SwapEntry {
     pub used_kb: u64,
 }
 
-/// State of a tenant in `StatusReply` (RF-B4). `present=false` = session dropped (DT-20).
+/// State of a tenant in `StatusReply` (RF-B4). `present=false` = session dropped.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TenantStatus {
     pub id: TenantId,
@@ -114,22 +114,22 @@ pub struct TenantStatus {
     pub psi: Option<PsiSample>,
     pub slices: Vec<SliceId>,
     pub present: bool,
-    /// Served bytes (accumulated) of the `Active` slices of this tenant (telemetry RF-1).
+    /// Served bytes (accumulated) of the `Active` slices of this tenant (telemetry contract requirement).
     #[serde(default)]
     pub bytes_served: u64,
 }
 
-/// Tenant memory telemetry reported in `Psi` (RF-2). `swap_current` comes from cgroup v2
-/// (DT-10, optional); `diskstats_io` = read+written sectors (×512) of the nbd devices that the tenant
-/// performed `swapon` on (DT-11).
+/// Tenant memory telemetry reported in `Psi`. `swap_current` comes from cgroup v2
+///; `diskstats_io` = read+written sectors (×512) of the nbd devices that the tenant
+/// performed `swapon` on.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TenantMem {
     pub swap_current: Option<u64>,
     pub diskstats_io: u64,
 }
 
-/// IO counters per slice in `StatusReply` (RF-1 telemetry; parallel to [`Slice`] to avoid touching
-/// the state machine — DT-2). `id` = index of export `s{id}`.
+/// IO counters per slice in `StatusReply` (contract requirement telemetry; parallel to [`Slice`] to avoid touching
+/// the state machine — contract requirement). `id` = index of export `s{id}`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SliceIo {
     pub id: SliceId,
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn psi_mem_defaults_to_none() {
-        // Psi without `mem` (previous format) → deserializes with mem=None (additive, DT-9).
+        // Psi without `mem` (previous format) → deserializes with mem=None (additive, contract requirement).
         let line =
             b"{\"type\":\"psi\",\"sample\":{\"avg10\":0.0,\"avg60\":0.0,\"stall_us\":0},\"swaps\":[]}\n";
         let mut cur = Cursor::new(line.to_vec());

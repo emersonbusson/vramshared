@@ -114,7 +114,7 @@ use zram_setup::*;
 mod daemon_supervision;
 #[allow(unused_imports)]
 use daemon_supervision::*;
-mod device_identity;
+pub(crate) mod device_identity;
 #[allow(unused_imports)]
 use device_identity::*;
 
@@ -132,6 +132,9 @@ use effect_binding::*;
 mod authorization;
 #[allow(unused_imports)]
 use authorization::*;
+pub(crate) mod page_cluster;
+pub(crate) mod predecessor_swap;
+pub(crate) mod stack_budget;
 
 // NBD attach and generic-netlink peer liveness live under `cascade/cascade_io/`.
 mod nbd_attach;
@@ -142,21 +145,32 @@ mod nbd_peer_recovery;
 mod writeback_startup;
 pub use nbd_peer_recovery::recover_nbd_peer;
 
+// Never silently accept consent for an operation without lifecycle custody.
+fn admit_up_request(args: &[String]) -> Result<UpArgs, CascadeError> {
+    let parsed = parse_up_args_from(args, default_daemon())?;
+    if parsed.stack_over_legacy_zram || parsed.allow_page_cluster_zero {
+        return Err(CascadeError::Precondition(
+            "legacy ZRAM stacking and page-cluster restoration are not available".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Starts the cascade from argv already separated by the top-level CLI dispatcher.
 /// Argument parsing is completed before this function can touch swap, the daemon,
-/// or `/run/ramshared` (DT-6).
+/// or `/run/ramshared`.
 ///
-/// Custody (ITEM-6): after the pure parse this acquires one
+/// Custody: after the pure parse this acquires one
 /// [`crate::customer::transition::CustomerTransitionGuard`] and holds it across
 /// the whole effect. A durable `PackagePending` record refuses the acquisition
 /// before any device or daemon work starts.
 pub fn up_with_args(args: &[String]) -> Result<(), CascadeError> {
-    let parsed = parse_up_args_from(args, default_daemon())?;
+    let parsed = admit_up_request(args)?;
     let _guard = super::mutation_guard::enter(crate::customer::transition::OperationOwner::Up)?;
     up_with_config(parsed)
 }
 
-/// Nested `up` under an already held typed guard (ITEM-6).
+/// Nested `up` under an already held typed guard.
 ///
 /// Used by `boot`'s activation step, which owns the custody for its whole
 /// bootstrap. This never acquires the non-reentrant lock again — a second
@@ -166,7 +180,7 @@ pub(crate) fn up_with_args_held(
     _guard: &crate::customer::transition::CustomerTransitionGuard,
     args: &[String],
 ) -> Result<(), CascadeError> {
-    up_with_config(parse_up_args_from(args, default_daemon())?)
+    up_with_config(admit_up_request(args)?)
 }
 
 /// Test-only top-level `up` under an injected custody layout. Production
@@ -177,7 +191,7 @@ pub(crate) fn up_with_args_at(
     paths: &crate::customer::transition::TransitionPaths,
     args: &[String],
 ) -> Result<(), CascadeError> {
-    let parsed = parse_up_args_from(args, default_daemon())?;
+    let parsed = admit_up_request(args)?;
     let _guard =
         super::mutation_guard::enter_at(crate::customer::transition::OperationOwner::Up, paths)?;
     up_with_config(parsed)

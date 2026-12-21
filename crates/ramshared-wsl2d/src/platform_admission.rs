@@ -66,7 +66,7 @@ pub(super) fn select_daemon_action_for(
             "--backend ram has no single NBD path; use --slices (broker) or ublk".into(),
         ),
         (Transport::Ublk, BackendKind::Vulkan) => Err(
-            "ublk with --backend vulkan is not supported (DT-11); use --backend vram, or Vulkan via --slices / --transport nbd"
+            "ublk with --backend vulkan is not supported; use --backend vram, or Vulkan via --slices / --transport nbd"
                 .into(),
         ),
         (Transport::Nbd, _) if args.origin.is_some() || args.native_origin.is_some() => Ok(DaemonAction::Nbd(args)),

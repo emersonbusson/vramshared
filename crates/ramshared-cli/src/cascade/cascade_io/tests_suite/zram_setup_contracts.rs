@@ -56,7 +56,7 @@ fn zram_rollback_preserves_the_primary_error_and_names_the_cleanup() {
     );
 }
 
-/// ITEM-1 happy path, on the isolated fixture the zram band already
+/// verification item happy path, on the isolated fixture the zram band already
 /// has: a named backing device is bound **before** the tier is sized,
 /// and the tier is created with a record that names the device.
 pub(in crate::cascade::cascade_io) fn zram_setup_accepts_backing_dev_before_disksize() {
@@ -91,7 +91,7 @@ pub(in crate::cascade::cascade_io) fn zram_setup_accepts_backing_dev_before_disk
     assert_eq!(device, "/dev/zram7");
     // The binding is a write to the device's sysfs attribute, and it
     // happens before the size is set: the kernel refuses the reverse
-    // with `Can't setup backing device for initialized device` (DT-2).
+    // with `Can't setup backing device for initialized device`.
     let calls = runner.calls();
     let bind_at = calls
         .iter()
@@ -103,7 +103,7 @@ pub(in crate::cascade::cascade_io) fn zram_setup_accepts_backing_dev_before_disk
         .expect("the size is set");
     assert!(
         bind_at < size_at,
-        "the backing device is bound before the size is set (DT-2): {calls:?}"
+        "the backing device is bound before the size is set: {calls:?}"
     );
     assert!(
         calls[bind_at].contains("/dev/loop0"),
@@ -112,7 +112,7 @@ pub(in crate::cascade::cascade_io) fn zram_setup_accepts_backing_dev_before_disk
     );
 }
 
-/// ITEM-5 against the product's own tier: this runs the real
+/// verification item against the product's own tier: this runs the real
 /// `setup_zram_with` — the code path `ramshared up` uses — against the
 /// real kernel, with no scripted runner, and proves a page written into
 /// the tier survives the volatile half being removed. The fixture seam
@@ -203,7 +203,7 @@ pub(in crate::cascade::cascade_io) fn zram_tier_created_by_the_product_survives_
     fs::create_dir_all(&paths.runtime_dir).expect("runtime dir");
 
     // The product's own code creates the tier, with the backing bound
-    // before the size (DT-2) and the record sealed.
+    // before the size and the record sealed.
     let device = setup_zram_with(&SystemCommandRunner, &paths, 64, 200, Some(&loop_dev))
         .unwrap_or_else(|error| panic!("the product's setup must create the tier: {error}"));
     assert_eq!(device, "/dev/zram0");
@@ -351,7 +351,7 @@ pub(in crate::cascade::cascade_io) fn zram_setup_refuses_to_double_a_live_tier_w
     );
 }
 
-/// DT-2's reverse order is refused whole: a bind the kernel rejects on an
+/// contract requirement's reverse order is refused whole: a bind the kernel rejects on an
 /// initialized device abandons the just-allocated device — reset and
 /// proven gone — rather than leaving a tier without its authoritative
 /// copy. No mkswap, no swapon, no record.

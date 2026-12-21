@@ -101,7 +101,7 @@ impl HeartbeatTracker {
 /// VHDX lifecycle manager (host side).
 ///
 /// Absorbs `Manage-RamSharedOrigin.ps1` — attach/detach via `wsl.exe --mount`.
-/// Operations serialized through a mutex (DT-4). The runner is injectable so
+/// Operations serialized through a mutex. The runner is injectable so
 /// the success and idempotency paths are exercisable without a Windows host.
 pub struct VhdxLifecycle {
     attached: Mutex<Vec<String>>,
@@ -130,7 +130,7 @@ impl VhdxLifecycle {
     }
 
     /// Attach a VHDX via `wsl.exe --mount --vhd <path> --bare`.
-    /// Idempotent: skips if PartUUID already attached. Bounded to 10s (DT-4).
+    /// Idempotent: skips if PartUUID already attached. Bounded to 10s.
     pub fn attach(&self, path: &str, partuuid: &str) -> Result<(), String> {
         let _guard = self._serialize.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -158,7 +158,7 @@ impl VhdxLifecycle {
         }
     }
 
-    /// Detach a VHDX via `wsl.exe --unmount`. Idempotent (DT-4).
+    /// Detach a VHDX via `wsl.exe --unmount`. Idempotent.
     pub fn detach(&self, path: &str) -> Result<(), String> {
         let _guard = self._serialize.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -186,7 +186,7 @@ impl VhdxLifecycle {
     }
 }
 
-/// Telemetry snapshot for status JSON (ITEM-6).
+/// Telemetry snapshot for status JSON.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ControlPlaneTelemetry {
     pub control_plane_state: String,

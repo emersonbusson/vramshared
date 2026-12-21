@@ -84,13 +84,13 @@ fn build_cli_operation_banner(
     let title = if downloading {
         let label = match language {
             Language::En => "UPDATE",
-            Language::PtBr => "ATUALIZAÇÃO",
+            Language::PtBr => crate::monitor::pt_br::UPDATE_TITLE,
         };
         format!(" {label} ")
     } else if let Some(upgrade) = progress.upgrade.as_ref() {
         let label = match language {
             Language::En => "UPDATE",
-            Language::PtBr => "ATUALIZAÇÃO",
+            Language::PtBr => crate::monitor::pt_br::UPDATE_TITLE,
         };
         format!(" {label} · {} → {} ", upgrade.previous, upgrade.candidate)
     } else {
@@ -292,6 +292,7 @@ mod tests {
             control_plane: ControlPlaneObservation::default(),
             gpu: None,
             tier_devices: TierDeviceNames::default(),
+            zram_cpu: None,
             operation_progress: None,
             top_processes: Vec::new(),
             errors: Vec::new(),
@@ -416,11 +417,10 @@ mod tests {
             "v1.0.3-rc.14".into(),
         );
         let update_banner = build_operation_banner(&obs, Language::PtBr).expect("update banner");
-        assert!(
-            update_banner
-                .title
-                .contains("ATUALIZAÇÃO · v1.0.3-rc.13 → v1.0.3-rc.14")
-        );
+        assert!(update_banner.title.contains(&format!(
+            "{} · v1.0.3-rc.13 → v1.0.3-rc.14",
+            crate::monitor::pt_br::UPDATE_TITLE
+        )));
         assert!(update_banner.primary_line.contains("50%"));
         assert!(update_banner.secondary_line.contains("320.5 MiB/s"));
         assert_eq!(update_banner.border_color, Color::Cyan);
@@ -473,7 +473,7 @@ mod tests {
         progress.total_bytes = 2 * 1024 * 1024;
         progress.completed_bytes = 512 * 1024;
         let transfer = build_operation_banner(&obs, Language::PtBr).expect("download banner");
-        assert!(transfer.title.contains("ATUALIZAÇÃO"));
+        assert!(transfer.title.contains(crate::monitor::pt_br::UPDATE_TITLE));
         assert!(transfer.primary_line.contains("25%"));
         assert!(transfer.primary_line.contains("v1.0.4"));
 

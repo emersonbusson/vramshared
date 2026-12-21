@@ -586,8 +586,13 @@ pub(super) struct SystemStressEnvironment {
     pub(super) orig_cgroup_dir: Option<std::path::PathBuf>,
 }
 
+const STRESS_CGROUP_MIB_BYTES: u64 = 1024 * 1024;
+const STRESS_MEMORY_HIGH_FLOOR_BYTES: u64 = 32 * STRESS_CGROUP_MIB_BYTES;
+const STRESS_MEMORY_HIGH_NUM: u64 = 3;
+const STRESS_MEMORY_HIGH_DEN: u64 = 4;
+
 impl SystemStressEnvironment {
-    pub(super) fn new(_opts: &super::StressOptions) -> Self {
+    pub(super) fn new(opts: &super::StressOptions) -> Self {
         let progress = crate::operation_progress::OperationProgressGuard::start(
             crate::operation_progress::OperationKind::StressTest,
             "stress_ramp",
@@ -596,12 +601,26 @@ impl SystemStressEnvironment {
         let cg = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let (isolated_cgroup_dir, orig_cgroup_dir) =
             enter_isolated_stress_cgroup(&cg, Path::new("/sys/fs/cgroup"), std::process::id());
+        if let (Some(leaf), Some(max_mb)) = (isolated_cgroup_dir.as_deref(), opts.memory_max_mb) {
+            let _ = apply_stress_cgroup_memory_limits(leaf, max_mb);
+        }
         Self {
             progress,
             isolated_cgroup_dir,
             orig_cgroup_dir,
         }
     }
+}
+
+pub(super) fn apply_stress_cgroup_memory_limits(leaf_dir: &Path, max_mb: u64) -> bool {
+    let max_bytes = max_mb.saturating_mul(STRESS_CGROUP_MIB_BYTES);
+    let high_bytes = max_bytes
+        .saturating_mul(STRESS_MEMORY_HIGH_NUM)
+        .saturating_div(STRESS_MEMORY_HIGH_DEN)
+        .max(STRESS_MEMORY_HIGH_FLOOR_BYTES)
+        .min(max_bytes);
+    fs::write(leaf_dir.join("memory.high"), format!("{high_bytes}\n")).is_ok()
+        && fs::write(leaf_dir.join("memory.max"), format!("{max_bytes}\n")).is_ok()
 }
 
 impl Drop for SystemStressEnvironment {

@@ -5,14 +5,14 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-agent/src/main.rs
 //! `ramshared-agent` — agent (tenant) of the Memory Broker. Connects to the broker via TCP, reports
-//! PSI/swaps 1×/s and executes `SwapOn`/`SwapOff`/`DemoteAll` commands over NBD (DT-27).
+//! PSI/swaps 1×/s and executes `SwapOn`/`SwapOff`/`DemoteAll` commands over NBD.
 //!
-//! 3-thread architecture with **single writer** (DT-27/R8):
+//! 3-thread architecture with **single writer**:
 //! - **reader**: blocks on `read_msg(socket)` and forwards each `Msg` to the main loop;
 //! - **exec**: executes `attach`/`detach` (blocking) out of the socket path and returns the
 //!   result via channel — this way a slow `swapon` never blocks the heartbeat;
 //! - **main**: owner of the write socket — sends `Psi`, dispatches commands to exec, drains the
-//!   results back as `SwapOnDone`/`SwapOffDone` and arms the watchdog (DT-18).
+//!   results back as `SwapOnDone`/`SwapOffDone` and arms the watchdog.
 //!
 #![forbid(unsafe_code)]
 
@@ -33,7 +33,7 @@ use session::{
     exec_loop, execute_command, handle_msg, next_backoff, reader_loop, session,
 };
 
-/// One-shot `--status` I/O deadline (DT-45); prevents a silent broker from hanging the CLI.
+/// One-shot `--status` I/O deadline; prevents a silent broker from hanging the CLI.
 const STATUS_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run(args: &[String]) -> Result<(), CliExit> {
@@ -52,7 +52,7 @@ fn run(args: &[String]) -> Result<(), CliExit> {
         )));
     }
 
-    // DT-26: swap requires privilege. Reads euid via /proc (no libc) and refuses early, with number.
+    // contract requirement: swap requires privilege. Reads euid via /proc (no libc) and refuses early, with number.
     let euid = psi::read_euid().map_err(|error| CliExit::Runtime(error.to_string()))?;
     if euid != 0 {
         return Err(CliExit::Runtime(format!(

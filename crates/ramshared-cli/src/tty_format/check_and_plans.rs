@@ -128,6 +128,11 @@ fn write_check_environment(out: &mut String, report: &CheckReport, style: TtySty
             format_bytes_human(gpu.total_bytes),
             format_bytes_human(gpu.free_bytes)
         ),
+        None if report.gpu.status == Status::Ok => format!(
+            "{} {}",
+            report.surface.gpu_backend.as_str(GpuProviderKind::as_str),
+            style.dim(&format!("({})", report.gpu.detail))
+        ),
         None => format!(
             "unavailable {}",
             style.dim(&format!("({})", report.gpu.detail))
@@ -235,13 +240,17 @@ fn write_check_kernel(out: &mut String, report: &CheckReport, style: TtyStyle) {
         } else {
             "suboptimal"
         };
+        let page_cluster_suffix = report
+            .sysctl
+            .page_cluster
+            .map_or_else(String::new, |pc| format!("  page_cluster={pc}"));
         let _ = writeln!(
             out,
             "{}",
             style.kv(
                 "Sysctl",
                 &format!(
-                    "min_free_kbytes={mfk} ({})  swappiness={}  vfs_cache_pressure={}",
+                    "min_free_kbytes={mfk} ({})  swappiness={}  vfs_cache_pressure={}{page_cluster_suffix}",
                     style.colored(quality, state_tone(quality)),
                     report
                         .sysctl

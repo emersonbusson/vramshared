@@ -6,13 +6,8 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/storage_benchmark.rs
-//! Bounded Windows fixed-volume storage speed diagnostic and recommendation (`DT-27`).
-//!
-//! Enumerates local fixed NTFS volumes (`GetLogicalDrives` + `DRIVE_FIXED`),
-//! enforces the shared `10 GiB + 96 MiB` reserve floor, verifies volume GUID
-//! correspondence before writing, runs 3 rotated sequential + 4 KiB
-//! `FlushFileBuffers` (`sync_all`) probe rounds with full SHA-256 read-back
-//! verification, and cleans every probe artifact deterministically.
+//! Bounded Windows fixed-volume storage speed diagnostic and recommendation (`contract requirement`).
+//! Enforces `10 GiB + 96 MiB` reserve floor, volume GUID custody, 3 rotated SHA-256 rounds, and deterministic cleanup.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -313,7 +308,7 @@ pub fn run_sample_in_dir(
         }
 
         // Pre-size tail region then execute distinct small durable writes using
-        // a coprime permutation matching DT-21.
+        // a coprime permutation matching contract requirement.
         let small_base_offset = geometry.seq_bytes();
         let zero_small = vec![0u8; geometry.small_write_bytes];
         for _ in 0..geometry.small_writes {
@@ -428,17 +423,134 @@ fn nearest_rank_p99(values: &[f64]) -> f64 {
     sorted[idx]
 }
 
+/// Relative advantage denominator ratio required to recommend a leader (`10%`).
+pub const LEADER_MARGIN_RATIO: f64 = 0.10;
+
+/// Verified outcome of staged multi-volume benchmark rounds with transactional unwind.
+#[derive(Clone, Debug)]
+pub struct StagedRoundsOutcome {
+    pub samples_by_volume: Vec<Vec<WindowsSampleOutcome>>,
+    pub cleanup_verified: bool,
+    pub cleanup_errors: Vec<String>,
+}
+
+/// Removes `dirs` in reverse acquisition order and collects every cleanup error.
+fn unwind_staging_dirs<F>(dirs: &[std::path::PathBuf], remove_dir: &mut F) -> Vec<String>
+where
+    F: FnMut(&Path) -> Result<(), String>,
+{
+    let mut errors = Vec::new();
+    for dir in dirs.iter().rev() {
+        if let Err(err) = remove_dir(dir) {
+            errors.push(format!("cleanup {}: {err}", dir.display()));
+        } else if dir.exists() {
+            errors.push(format!(
+                "cleanup {}: staging directory still exists after removal",
+                dir.display()
+            ));
+        }
+    }
+    errors
+}
+
+/// Acquires verified staging directories, runs rotated rounds with per-sample
+/// eligibility revalidation, and unwinds every acquired directory in reverse
+/// order on both success and failure.
+pub fn execute_staged_benchmark_rounds<A, R, D>(
+    eligible: &[WindowsVolumeCandidate],
+    now_ms: u64,
+    geometry: ProbeGeometry,
+    mut acquire_dir: A,
+    mut revalidate_vol: R,
+    mut remove_dir: D,
+) -> Result<StagedRoundsOutcome, String>
+where
+    A: FnMut(&WindowsVolumeCandidate) -> Result<std::path::PathBuf, String>,
+    R: FnMut(&WindowsVolumeCandidate) -> Result<(), String>,
+    D: FnMut(&Path) -> Result<(), String>,
+{
+    let mut acquired: Vec<std::path::PathBuf> = Vec::with_capacity(eligible.len());
+    for vol in eligible {
+        match acquire_dir(vol) {
+            Ok(dir) => acquired.push(dir),
+            Err(primary) => {
+                let cleanup_errors = unwind_staging_dirs(&acquired, &mut remove_dir);
+                if cleanup_errors.is_empty() {
+                    return Err(primary);
+                }
+                return Err(format!(
+                    "{primary}; unwind errors: {}",
+                    cleanup_errors.join("; ")
+                ));
+            }
+        }
+    }
+
+    let mut samples_by_volume: Vec<Vec<WindowsSampleOutcome>> = vec![Vec::new(); eligible.len()];
+    let run_res = (|| -> Result<(), String> {
+        for round in 0..ROUNDS_PER_VOLUME {
+            for offset in 0..eligible.len() {
+                let vol_idx = (round + offset) % eligible.len();
+                revalidate_vol(&eligible[vol_idx])?;
+                let seed = now_ms
+                    ^ ((round as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ ((vol_idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let leaf = format!("bench-r{round}-v{vol_idx}.bin");
+                let sample = run_sample_in_dir(&acquired[vol_idx], &leaf, seed, round, geometry)?;
+                samples_by_volume[vol_idx].push(sample);
+            }
+        }
+        Ok(())
+    })();
+
+    let cleanup_errors = unwind_staging_dirs(&acquired, &mut remove_dir);
+    if let Err(primary) = run_res {
+        if cleanup_errors.is_empty() {
+            return Err(primary);
+        }
+        return Err(format!(
+            "{primary}; cleanup errors: {}",
+            cleanup_errors.join("; ")
+        ));
+    }
+
+    Ok(StagedRoundsOutcome {
+        samples_by_volume,
+        cleanup_verified: cleanup_errors.is_empty(),
+        cleanup_errors,
+    })
+}
+
+fn valid_windows_metrics(result: &WindowsVolumeBenchmarkResult) -> bool {
+    result.cleanup_verified
+        && result.sequential_median_mibs_per_sec.is_finite()
+        && result.sequential_median_mibs_per_sec > 0.0
+        && result.small_write_median_us.is_finite()
+        && result.small_write_median_us > 0.0
+}
+
 pub fn recommend_windows_winner(
     use_case: BenchmarkUseCase,
     results: &[WindowsVolumeBenchmarkResult],
 ) -> (String, Option<String>, Option<String>, String) {
-    if results.len() <= 1 {
-        let drive = results.first().map(|r| r.drive_letter.clone());
-        let id = results.first().map(|r| r.volume_id.clone());
+    if results.is_empty() {
+        return (
+            "no_volumes".into(),
+            None,
+            None,
+            "no volumes measured".into(),
+        );
+    }
+    if results.iter().any(|r| !valid_windows_metrics(r)) {
+        let msg = "invalid, non-positive, or unverified-cleanup metrics; recommendation withheld";
+        return ("invalid".into(), None, None, msg.into());
+    }
+    if results.len() == 1 {
+        let only = &results[0];
         return (
             "single_volume".into(),
-            drive,
-            id,
+            Some(only.drive_letter.clone()),
+            Some(only.volume_id.clone()),
             "single fixed NTFS volume measured".into(),
         );
     }
@@ -448,57 +560,54 @@ pub fn recommend_windows_winner(
         BenchmarkUseCase::Origin => b
             .sequential_median_mibs_per_sec
             .total_cmp(&a.sequential_median_mibs_per_sec)
-            .then_with(|| a.small_write_median_us.total_cmp(&b.small_write_median_us)),
+            .then_with(|| a.small_write_median_us.total_cmp(&b.small_write_median_us))
+            .then_with(|| a.drive_letter.cmp(&b.drive_letter))
+            .then_with(|| a.volume_id.cmp(&b.volume_id)),
         BenchmarkUseCase::Swap => a
             .small_write_median_us
             .total_cmp(&b.small_write_median_us)
             .then_with(|| {
                 b.sequential_median_mibs_per_sec
                     .total_cmp(&a.sequential_median_mibs_per_sec)
-            }),
+            })
+            .then_with(|| a.drive_letter.cmp(&b.drive_letter))
+            .then_with(|| a.volume_id.cmp(&b.volume_id)),
     });
-    let Some(leader) = ranked.first().copied() else {
-        return (
-            "no_volumes".into(),
-            None,
-            None,
-            "no volumes measured".into(),
-        );
-    };
+    let leader = ranked[0];
 
     for peer in &ranked[1..] {
-        let seq_tie = leader.sequential_median_mibs_per_sec
-            < peer.sequential_median_mibs_per_sec * 1.10
-            && matches!(use_case, BenchmarkUseCase::Origin);
-        let lat_tie = peer.small_write_median_us < leader.small_write_median_us * 1.10
-            && matches!(use_case, BenchmarkUseCase::Swap);
-        let seq_conflict =
-            leader.sequential_median_mibs_per_sec < peer.sequential_median_mibs_per_sec;
-        let lat_conflict = leader.small_write_median_us > peer.small_write_median_us;
-        if seq_tie || lat_tie || seq_conflict || lat_conflict {
-            return (
-                "tie".into(),
-                None,
-                None,
-                format!(
-                    "{}: and {}: are within 10% margin or split across sequential/small-write metrics",
-                    leader.drive_letter, peer.drive_letter
-                ),
+        let (primary_ratio, secondary_conflict) = match use_case {
+            BenchmarkUseCase::Origin => (
+                (leader.sequential_median_mibs_per_sec - peer.sequential_median_mibs_per_sec)
+                    / leader.sequential_median_mibs_per_sec,
+                peer.small_write_median_us < leader.small_write_median_us,
+            ),
+            BenchmarkUseCase::Swap => (
+                (peer.small_write_median_us - leader.small_write_median_us)
+                    / peer.small_write_median_us,
+                peer.sequential_median_mibs_per_sec > leader.sequential_median_mibs_per_sec,
+            ),
+        };
+        if primary_ratio < LEADER_MARGIN_RATIO || secondary_conflict {
+            let msg = format!(
+                "{}: and {}: are within 10% margin or split across sequential/small-write metrics",
+                leader.drive_letter, peer.drive_letter
             );
+            return ("tie".into(), None, None, msg);
         }
     }
-
+    let msg = format!(
+        "{}: leads for {:?} use case ({:.1} MiB/s seq median, {:.1} us 4KiB flush median)",
+        leader.drive_letter,
+        use_case.as_str(),
+        leader.sequential_median_mibs_per_sec,
+        leader.small_write_median_us
+    );
     (
         "recommended".into(),
         Some(leader.drive_letter.clone()),
         Some(leader.volume_id.clone()),
-        format!(
-            "{}: leads for {:?} use case ({:.1} MiB/s seq median, {:.1} us 4KiB flush median)",
-            leader.drive_letter,
-            use_case.as_str(),
-            leader.sequential_median_mibs_per_sec,
-            leader.small_write_median_us
-        ),
+        msg,
     )
 }
 
@@ -551,6 +660,7 @@ pub fn summarize_windows_results(
 
 pub fn render_windows_report_text(report: &WindowsBenchmarkReport) -> String {
     use std::fmt::Write;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -561,23 +671,23 @@ pub fn render_windows_report_text(report: &WindowsBenchmarkReport) -> String {
     );
     if !report.writes_performed {
         for v in &report.eligible_volumes {
+            let lbl = v.label.as_deref().unwrap_or("unlabeled");
             let _ = writeln!(
                 out,
-                "  {}: ({}) {} — free {:.2} GiB of {:.2} GiB [eligible]",
+                "  {}: ({lbl}) {} — free {:.2} GiB of {:.2} GiB [eligible]",
                 v.drive_letter,
-                v.label.as_deref().unwrap_or("unlabeled"),
                 v.volume_id,
-                (v.free_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                (v.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                (v.free_bytes as f64) / GIB,
+                (v.total_bytes as f64) / GIB
             );
         }
     } else {
         for v in &report.volumes {
+            let lbl = v.label.as_deref().unwrap_or("unlabeled");
             let _ = writeln!(
                 out,
-                "  {}: ({}) — seq median {:.1} MiB/s | 4KiB flush median {:.1} us, p99 {:.1} us | written {} MiB | cleanup={}",
+                "  {}: ({lbl}) — seq median {:.1} MiB/s | 4KiB flush median {:.1} us, p99 {:.1} us | written {} MiB | cleanup={}",
                 v.drive_letter,
-                v.label.as_deref().unwrap_or("unlabeled"),
                 v.sequential_median_mibs_per_sec,
                 v.small_write_median_us,
                 v.small_write_p99_us,
@@ -589,16 +699,15 @@ pub fn render_windows_report_text(report: &WindowsBenchmarkReport) -> String {
     for note in &report.skipped_volumes {
         let _ = writeln!(out, "  skipped {}: {}", note.drive_letter, note.reason);
     }
+    let rec = report
+        .recommended_drive
+        .as_deref()
+        .map(|d| format!("{d}:"))
+        .unwrap_or_else(|| "none".into());
     let _ = writeln!(
         out,
-        "Recommendation ({}): {} — {}",
-        report.status,
-        report
-            .recommended_drive
-            .as_deref()
-            .map(|d| format!("{d}:"))
-            .unwrap_or_else(|| "none".into()),
-        report.rationale
+        "Recommendation ({}): {rec} — {}",
+        report.status, report.rationale
     );
     out
 }
@@ -615,12 +724,7 @@ pub struct BenchmarkVolumesArgs {
 }
 
 pub fn parse_benchmark_volumes_args(args: &[String]) -> Result<BenchmarkVolumesArgs, String> {
-    let mut confirm: Option<bool> = None;
-    let mut use_case: Option<BenchmarkUseCase> = None;
-    let mut volumes: Option<Vec<String>> = None;
-    let mut json = false;
-    let mut idx = 0;
-
+    let (mut confirm, mut use_case, mut volumes, mut json, mut idx) = (None, None, None, false, 0);
     while idx < args.len() {
         match args[idx].as_str() {
             "--plan" if confirm.is_none() => confirm = Some(false),
@@ -653,7 +757,6 @@ pub fn parse_benchmark_volumes_args(args: &[String]) -> Result<BenchmarkVolumesA
         }
         idx += 1;
     }
-
     Ok(BenchmarkVolumesArgs {
         confirm: confirm.unwrap_or(false),
         use_case: use_case.unwrap_or(BenchmarkUseCase::Swap),
@@ -675,26 +778,23 @@ pub fn run_benchmark_volumes_command(
         2
     }
     #[cfg(windows)]
-    {
-        match win::execute_windows_benchmark(confirm, use_case, volumes_filter) {
-            Ok(report) => {
-                if json {
-                    match serde_json::to_string(&report) {
-                        Ok(s) => println!("{s}"),
-                        Err(e) => {
-                            eprintln!("cannot serialize benchmark report: {e}");
-                            return 1;
-                        }
-                    }
-                } else {
-                    print!("{}", render_windows_report_text(&report));
-                }
+    match win::execute_windows_benchmark(confirm, use_case, volumes_filter) {
+        Ok(report) if json => serde_json::to_string(&report)
+            .map(|s| {
+                println!("{s}");
                 0
-            }
-            Err(err) => {
-                eprintln!("benchmark-volumes failed: {err}");
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("cannot serialize benchmark report: {e}");
                 1
-            }
+            }),
+        Ok(report) => {
+            print!("{}", render_windows_report_text(&report));
+            0
+        }
+        Err(err) => {
+            eprintln!("benchmark-volumes failed: {err}");
+            1
         }
     }
 }
@@ -1003,5 +1103,237 @@ mod tests {
             run_benchmark_volumes_command(false, BenchmarkUseCase::Swap, &[], false),
             2
         );
+    }
+
+    fn test_result(
+        drive: &str,
+        id: &str,
+        seq_mibs: f64,
+        small_us: f64,
+        cleanup_verified: bool,
+    ) -> WindowsVolumeBenchmarkResult {
+        WindowsVolumeBenchmarkResult {
+            drive_letter: drive.into(),
+            label: None,
+            filesystem: "NTFS".into(),
+            total_bytes: 100 * 1024 * 1024 * 1024,
+            free_bytes: 50 * 1024 * 1024 * 1024,
+            volume_id: id.into(),
+            sequential_mibs_per_sec: vec![seq_mibs; 3],
+            sequential_median_mibs_per_sec: seq_mibs,
+            small_write_median_us: small_us,
+            small_write_p99_us: small_us * 1.5,
+            total_bytes_written: PER_VOLUME_WRITE_CAP_BYTES,
+            cleanup_verified,
+            samples: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn second_directory_failure_unwinds_first() {
+        let root =
+            std::env::temp_dir().join(format!("ramshared-a06-unwind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let d1 = root.join("vol-c");
+        let vols = vec![
+            WindowsVolumeCandidate {
+                drive_letter: "C".into(),
+                label: None,
+                filesystem: "NTFS".into(),
+                drive_type: "Fixed".into(),
+                total_bytes: 100 * 1024 * 1024 * 1024,
+                free_bytes: 50 * 1024 * 1024 * 1024,
+                volume_id: "vol-c".into(),
+                read_only: false,
+            },
+            WindowsVolumeCandidate {
+                drive_letter: "D".into(),
+                label: None,
+                filesystem: "NTFS".into(),
+                drive_type: "Fixed".into(),
+                total_bytes: 100 * 1024 * 1024 * 1024,
+                free_bytes: 50 * 1024 * 1024 * 1024,
+                volume_id: "vol-d".into(),
+                read_only: false,
+            },
+        ];
+        let mut acquired_count = 0usize;
+        let err = execute_staged_benchmark_rounds(
+            &vols,
+            42,
+            ProbeGeometry {
+                seq_buffer_bytes: 4096,
+                seq_chunks: 1,
+                small_write_bytes: 4096,
+                small_writes: 2,
+            },
+            |vol| {
+                acquired_count += 1;
+                if vol.drive_letter == "C" {
+                    fs::create_dir_all(&d1).map_err(|e| e.to_string())?;
+                    Ok(d1.clone())
+                } else {
+                    Err("second staging acquisition refused".into())
+                }
+            },
+            |_| Ok(()),
+            |dir| fs::remove_dir_all(dir).map_err(|e| e.to_string()),
+        )
+        .expect_err("second acquisition failure must abort run");
+        assert_eq!(acquired_count, 2);
+        assert!(err.contains("second staging acquisition refused"));
+        assert!(
+            !d1.exists(),
+            "first staging directory must be unwound on second acquisition failure"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_rounds_return_verified_receipts() {
+        let root = std::env::temp_dir().join(format!("ramshared-a06-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let vols = vec![
+            WindowsVolumeCandidate {
+                drive_letter: "C".into(),
+                label: None,
+                filesystem: "NTFS".into(),
+                drive_type: "Fixed".into(),
+                total_bytes: 100 * 1024 * 1024 * 1024,
+                free_bytes: 50 * 1024 * 1024 * 1024,
+                volume_id: "vol-c".into(),
+                read_only: false,
+            },
+            WindowsVolumeCandidate {
+                drive_letter: "D".into(),
+                label: None,
+                filesystem: "NTFS".into(),
+                drive_type: "Fixed".into(),
+                total_bytes: 100 * 1024 * 1024 * 1024,
+                free_bytes: 50 * 1024 * 1024 * 1024,
+                volume_id: "vol-d".into(),
+                read_only: false,
+            },
+        ];
+        let mut revalidations = 0usize;
+        let mut removed_order = Vec::new();
+        let outcome = execute_staged_benchmark_rounds(
+            &vols,
+            99,
+            ProbeGeometry {
+                seq_buffer_bytes: 4096,
+                seq_chunks: 1,
+                small_write_bytes: 4096,
+                small_writes: 2,
+            },
+            |vol| {
+                let dir = root.join(&vol.drive_letter);
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                Ok(dir)
+            },
+            |_| {
+                revalidations += 1;
+                Ok(())
+            },
+            |dir| {
+                removed_order.push(dir.file_name().unwrap().to_string_lossy().into_owned());
+                fs::remove_dir_all(dir).map_err(|e| e.to_string())
+            },
+        )
+        .expect("clean staged rounds must succeed");
+        assert!(outcome.cleanup_verified);
+        assert!(outcome.cleanup_errors.is_empty());
+        assert_eq!(revalidations, vols.len() * ROUNDS_PER_VOLUME);
+        assert_eq!(removed_order, vec!["D".to_string(), "C".to_string()]);
+        assert!(!root.join("C").exists() && !root.join("D").exists());
+        for (vol, samples) in vols.iter().zip(outcome.samples_by_volume) {
+            let summary = summarize_windows_results(vol, samples).unwrap();
+            assert!(summary.cleanup_verified);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reject_invalid_or_split_metrics() {
+        // Empty input stays distinct from single_volume.
+        let (empty_status, empty_drive, _, _) =
+            recommend_windows_winner(BenchmarkUseCase::Origin, &[]);
+        assert_eq!(empty_status, "no_volumes");
+        assert!(empty_drive.is_none());
+
+        // Invalid NaN / zero / unverified cleanup metrics withhold winner.
+        for bad in [
+            test_result("C", "id-c", f64::NAN, 100.0, true),
+            test_result("C", "id-c", 0.0, 100.0, true),
+            test_result("C", "id-c", 500.0, 0.0, true),
+            test_result("C", "id-c", 500.0, 100.0, false),
+        ] {
+            let (st, drv, _, _) =
+                recommend_windows_winner(BenchmarkUseCase::Origin, std::slice::from_ref(&bad));
+            assert_eq!(st, "invalid");
+            assert!(drv.is_none());
+        }
+
+        // 111 vs 100 must tie in BOTH orders for BOTH Origin and Swap under larger-value denominator.
+        let origin_high = test_result("C", "id-c", 111.0, 100.0, true);
+        let origin_low = test_result("D", "id-d", 100.0, 100.0, true);
+        for pair in [
+            [origin_high.clone(), origin_low.clone()],
+            [origin_low, origin_high],
+        ] {
+            let (st, drv, _, _) = recommend_windows_winner(BenchmarkUseCase::Origin, &pair);
+            assert_eq!(st, "tie");
+            assert!(drv.is_none());
+        }
+
+        let swap_fast = test_result("C", "id-c", 500.0, 100.0, true);
+        let swap_slow = test_result("D", "id-d", 500.0, 111.0, true);
+        for pair in [
+            [swap_fast.clone(), swap_slow.clone()],
+            [swap_slow, swap_fast],
+        ] {
+            let (st, drv, _, _) = recommend_windows_winner(BenchmarkUseCase::Swap, &pair);
+            assert_eq!(st, "tie");
+            assert!(drv.is_none());
+        }
+
+        // Split secondary metric produces tie even when primary advantage > 10%.
+        let a = test_result("C", "id-c", 2000.0, 300.0, true);
+        let b = test_result("D", "id-d", 500.0, 100.0, true);
+        assert_eq!(
+            recommend_windows_winner(BenchmarkUseCase::Origin, &[a.clone(), b.clone()]).0,
+            "tie"
+        );
+        assert_eq!(
+            recommend_windows_winner(BenchmarkUseCase::Swap, &[a, b]).0,
+            "tie"
+        );
+    }
+
+    #[test]
+    fn rank_unambiguous_pair_in_both_orders() {
+        // 112 vs 100 exceeds 10% (12 / 112 = 10.71%) in both orders for Origin and Swap.
+        let origin_win = test_result("C", "id-c", 112.0, 100.0, true);
+        let origin_lose = test_result("D", "id-d", 100.0, 100.0, true);
+        for pair in [
+            [origin_win.clone(), origin_lose.clone()],
+            [origin_lose, origin_win],
+        ] {
+            let (st, drv, id, _) = recommend_windows_winner(BenchmarkUseCase::Origin, &pair);
+            assert_eq!(st, "recommended");
+            assert_eq!(drv.as_deref(), Some("C"));
+            assert_eq!(id.as_deref(), Some("id-c"));
+        }
+
+        let swap_win = test_result("C", "id-c", 500.0, 100.0, true);
+        let swap_lose = test_result("D", "id-d", 500.0, 112.0, true);
+        for pair in [[swap_win.clone(), swap_lose.clone()], [swap_lose, swap_win]] {
+            let (st, drv, id, _) = recommend_windows_winner(BenchmarkUseCase::Swap, &pair);
+            assert_eq!(st, "recommended");
+            assert_eq!(drv.as_deref(), Some("C"));
+            assert_eq!(id.as_deref(), Some("id-c"));
+        }
     }
 }

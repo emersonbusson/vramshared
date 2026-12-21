@@ -232,7 +232,7 @@ fn closed_stream_after_offer_failure_retires_epoch_without_false_active_or_slot_
     );
 
     // Invalid rebound proof is refused and increments peer_refusals (#13).
-    assert!(!session.activate_rebound(&HostBootstrapProof {
+    assert!(!session.accepts_rebound(&HostBootstrapProof {
         host_cid: 99,
         scope,
         host_proof: [0u8; 32],
@@ -381,7 +381,7 @@ fn retired_pooled_session_rebinds_fresh_epoch_after_cooldown_and_serves_hits() {
     };
 
     let (session, pooled_opt) = connect_boot_pooled_with_dialer(
-        Ok(CacheProfileSelection::Staged(staged)),
+        Ok(CacheProfileSelection::Staged(staged.clone())),
         origin_binding,
         &["/dev/sdb"],
         extent,
@@ -436,9 +436,25 @@ fn retired_pooled_session_rebinds_fresh_epoch_after_cooldown_and_serves_hits() {
         )
         .is_err()
     );
+    let mut future = staged.clone();
+    future.key_ref.push_str(".next");
+    assert_eq!(
+        try_reconnect_pooled_with_dialer(
+            Ok(CacheProfileSelection::Staged(future)),
+            origin_binding,
+            extent,
+            &session,
+            &pooled_arc,
+            |_| -> Result<MockVsockStream, String> { panic!("future profile must not dial") },
+        )
+        .unwrap_err(),
+        "reconnect_profile_changed"
+    );
+    assert_eq!(session.active_epoch(), initial_epoch);
+    // Losing the on-disk next-boot selection cannot change this session.
+    std::fs::remove_file(&profile_path).unwrap();
     // Production spawn() constructor on an already-active session sleeps cleanly and joins on Drop.
     let active_watcher = PooledReconnectWorker::spawn(
-        profile_path.clone(),
         origin_binding.into(),
         extent,
         Arc::clone(&session),
@@ -451,6 +467,12 @@ fn retired_pooled_session_rebinds_fresh_epoch_after_cooldown_and_serves_hits() {
     stop_peer1.store(true, Ordering::Release);
     pooled_arc.retire_epoch();
     assert_eq!(pooled_arc.active_epoch(), 0);
+    assert_eq!(session.active_epoch(), 0);
+    assert!(session.scope().is_none());
+    assert_eq!(
+        session.status(None).effective_mode,
+        EffectiveCacheMode::PooledOriginOnly
+    );
     let _ = peer1.join();
 
     // Independent session refuses pooled reconnect activation even after a valid host handshake.
@@ -461,43 +483,28 @@ fn retired_pooled_session_rebinds_fresh_epoch_after_cooldown_and_serves_hits() {
         None,
     )
     .unwrap();
-    let (cli_refuse, srv_refuse) = UnixStream::pair().unwrap();
-    let stop_refuse = Arc::new(AtomicBool::new(false));
-    let peer_refuse = {
-        let h = handle.clone();
-        let sp = Arc::clone(&stop_refuse);
-        std::thread::spawn(move || {
-            let mut s = MockVsockStream(srv_refuse);
-            serve_session_stream(
-                &mut s,
-                &h,
-                DEFAULT_POOLED_CACHE_PORT,
-                &sp,
-                Some(VsockPeerIdentity {
-                    vm_id,
-                    service_id: linux_service_guid(DEFAULT_POOLED_CACHE_PORT),
-                }),
-            )
-        })
-    };
+    let scope = sample_scope(42);
+    assert!(!indep_session.accepts_rebound(&HostBootstrapProof {
+        host_cid: VMADDR_CID_HOST,
+        host_proof: scope.host_proof(&key).unwrap(),
+        key,
+        scope,
+    }));
     let temp_pooled = PooledReadState::new_retired();
     assert_eq!(
         try_reconnect_pooled_with_dialer(
-            Ok(CacheProfileSelection::Staged(sample_doc(
-                key_path.to_str().unwrap(),
-                origin_binding,
-            ))),
+            Ok(CacheProfileSelection::Staged(staged)),
             origin_binding,
             extent,
             &indep_session,
             &temp_pooled,
-            |_| Ok(MockVsockStream(cli_refuse)),
+            |_| -> Result<MockVsockStream, String> { panic!("independent session must not dial") },
         )
         .unwrap_err(),
-        "reconnect_activation_refused"
+        "reconnect_profile_changed"
     );
-    stop_refuse.store(true, Ordering::Release);
-    let _ = peer_refuse.join();
+    assert_eq!(temp_pooled.active_epoch(), 0);
+    assert!(indep_session.spawns_independent_worker());
 
     // Background reconnect worker fails once ("host restarting"), then connects cleanly on attempt 2!
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -508,7 +515,6 @@ fn retired_pooled_session_rebinds_fresh_epoch_after_cooldown_and_serves_hits() {
     let stop_bg = Arc::clone(&stop);
 
     let reconnect_worker = PooledReconnectWorker::spawn_with_dialer(
-        profile_path,
         origin_binding.into(),
         extent,
         Duration::from_millis(25),
@@ -548,6 +554,7 @@ fn retired_pooled_session_rebinds_fresh_epoch_after_cooldown_and_serves_hits() {
         std::thread::sleep(Duration::from_millis(15));
     }
     let rebound_epoch = session.active_epoch();
+    assert_eq!(session.scope().unwrap().epoch, rebound_epoch);
     assert!(
         rebound_epoch > initial_epoch,
         "expected rebound epoch > {initial_epoch}, got {rebound_epoch}"
@@ -620,4 +627,384 @@ fn retired_pooled_session_rebinds_fresh_epoch_after_cooldown_and_serves_hits() {
     handle.shutdown();
     sched.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn handshake_requires_bounded_reads_and_writes_before_sending() {
+    struct RefuseDeadline(bool);
+    impl std::io::Read for RefuseDeadline {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("unbounded stream must not read")
+        }
+    }
+    impl std::io::Write for RefuseDeadline {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("unbounded stream must not write")
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl ramshared_ipc::vsock::VsockStreamTrait for RefuseDeadline {
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            assert!(timeout.is_some());
+            if self.0 {
+                Err(std::io::Error::other("unsupported"))
+            } else {
+                Ok(())
+            }
+        }
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            assert!(timeout.is_some());
+            Err(std::io::Error::other("unsupported"))
+        }
+        fn shutdown_both(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for (read, expected) in [
+        (true, "pooled read timeout"),
+        (false, "pooled write timeout"),
+    ] {
+        let result = ramshared_wsl2d::pooled_cache::connector::handshake_and_wrap(
+            RefuseDeadline(read),
+            CacheGuestRole::SecondaryGuest,
+            DEFAULT_POOLED_CACHE_PORT,
+            [1; 32],
+            [2; 32],
+            4096,
+            [3; 32],
+        );
+        assert!(matches!(result, Err(reason) if reason.starts_with(expected)));
+    }
+}
+
+#[test]
+fn a_valid_challenge_cannot_publish_a_stream_with_missing_steady_deadlines() {
+    use ramshared_ipc::cache_wire::{CacheHostChallenge, write_host_challenge};
+    use ramshared_ipc::vsock::VsockStreamTrait;
+    use ramshared_wsl2d::pooled_cache::connector::handshake_and_wrap;
+    use std::io::{Cursor, Read, Write};
+
+    struct FailingStream {
+        challenge: Cursor<Vec<u8>>,
+        failure: &'static str,
+    }
+    impl Read for FailingStream {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.challenge.read(buffer)
+        }
+    }
+    impl Write for FailingStream {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            if self.failure == "finish" && self.challenge.position() > 0 {
+                return Err(std::io::Error::other("finish refused"));
+            }
+            Ok(buffer.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl VsockStreamTrait for FailingStream {
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            if self.failure == "read" && self.challenge.position() > 0 {
+                assert_eq!(timeout, Some(Duration::from_millis(20)));
+                return Err(std::io::Error::other("steady read refused"));
+            }
+            Ok(())
+        }
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            if self.failure == "write" && self.challenge.position() > 0 {
+                assert_eq!(timeout, Some(Duration::from_millis(20)));
+                return Err(std::io::Error::other("steady write refused"));
+            }
+            Ok(())
+        }
+        fn shutdown_both(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let scope = sample_scope(3);
+    let key = [0x42; 32];
+    let mut challenge = Vec::new();
+    write_host_challenge(
+        &mut challenge,
+        &CacheHostChallenge {
+            accepted: true,
+            epoch: scope.epoch,
+            runtime_id: scope.runtime_id,
+            host_nonce: scope.host_nonce,
+            host_proof: scope.host_proof(&key).unwrap(),
+        },
+    )
+    .unwrap();
+    for (failure, expected) in [
+        ("finish", "write client finish"),
+        ("read", "pooled read timeout"),
+        ("write", "pooled write timeout"),
+    ] {
+        let stream = FailingStream {
+            challenge: Cursor::new(challenge.clone()),
+            failure,
+        };
+        let result = handshake_and_wrap(
+            stream,
+            scope.role,
+            DEFAULT_POOLED_CACHE_PORT,
+            key,
+            scope.origin_fingerprint,
+            scope.extent_bytes,
+            scope.guest_nonce,
+        );
+        let Err(reason) = result else {
+            panic!("accepted failed {failure}")
+        };
+        assert!(reason.starts_with(expected), "{reason}");
+    }
+}
+
+#[test]
+fn reconnect_retries_a_disconnect_but_stops_after_a_rejected_host_proof() {
+    use ramshared_ipc::cache_wire::{CacheHostChallenge, write_host_challenge};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let dir = unique_temp_dir("retry-class");
+    let key_path = dir.join("pooled.key");
+    let key = [0x26; 32];
+    std::fs::write(&key_path, key).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let origin = "5039dca1-61a0-41ff-aa08-221f49326a1b";
+    let doc = sample_doc(key_path.to_str().unwrap(), origin);
+    let scope = sample_scope(19);
+    let session = Arc::new(
+        GuestCacheSession::from_boot_selection(
+            Ok(CacheProfileSelection::Staged(doc.clone())),
+            origin,
+            &[],
+            Some(HostBootstrapProof {
+                host_cid: VMADDR_CID_HOST,
+                host_proof: scope.host_proof(&key).unwrap(),
+                key,
+                scope,
+            }),
+        )
+        .unwrap(),
+    );
+    let pooled = Arc::new(PooledReadState::new_retired());
+    let invalid_peer = || {
+        let (guest, mut host) = UnixStream::pair().unwrap();
+        write_host_challenge(
+            &mut host,
+            &CacheHostChallenge {
+                accepted: true,
+                epoch: 20,
+                runtime_id: [1; 16],
+                host_nonce: [2; 32],
+                host_proof: [3; 32],
+            },
+        )
+        .unwrap();
+        (MockVsockStream(guest), host)
+    };
+    let (invalid, _held_peer) = invalid_peer();
+    let mut invalid = Some(invalid);
+    let (tx, rx) = channel();
+    let mut attempts = 0;
+    let worker = PooledReconnectWorker::spawn_with_dialer(
+        origin.into(),
+        65536,
+        Duration::from_millis(15),
+        session.clone(),
+        pooled.clone(),
+        move |_, _| {
+            attempts += 1;
+            tx.send(attempts).unwrap();
+            if attempts == 1 {
+                let (guest, peer) = UnixStream::pair().unwrap();
+                drop(peer);
+                return Ok(MockVsockStream(guest));
+            }
+            invalid.take().ok_or_else(|| "unexpected retry".into())
+        },
+    );
+    let bound = Duration::from_secs(3);
+    assert_eq!(rx.recv_timeout(bound).unwrap(), 1);
+    assert_eq!(rx.recv_timeout(bound).unwrap(), 2);
+    assert_eq!(rx.recv_timeout(bound), Err(RecvTimeoutError::Disconnected));
+    drop(worker);
+    assert_eq!(
+        session.status(None).reason.as_deref(),
+        Some("host bootstrap HMAC proof mismatch")
+    );
+    assert_eq!(pooled.active_epoch(), 0);
+    assert!(session.scope().is_none());
+
+    // A refusal at startup cannot turn into a new dial through the background worker.
+    let (invalid, _boot_peer) = invalid_peer();
+    let (boot, client) = connect_boot_pooled_with_dialer(
+        Ok(CacheProfileSelection::Staged(doc)),
+        origin,
+        &[],
+        65536,
+        |_| Ok(invalid),
+    )
+    .unwrap();
+    assert!(client.is_none());
+    let (tx, rx) = channel();
+    let worker = PooledReconnectWorker::spawn_with_dialer(
+        origin.into(),
+        65536,
+        Duration::from_millis(10),
+        Arc::new(boot),
+        pooled,
+        move |_, _| {
+            tx.send(()).unwrap();
+            Err::<MockVsockStream, _>("unexpected dial".into())
+        },
+    );
+    assert_eq!(rx.recv_timeout(bound), Err(RecvTimeoutError::Disconnected));
+    drop(worker);
+    std::fs::remove_file(key_path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn failed_dial_cannot_replace_or_retire_a_newer_pool() {
+    use std::sync::mpsc::channel;
+    let dir = unique_temp_dir("late-dial");
+    let key_path = dir.join("pooled.key");
+    let key = [0x53; 32];
+    std::fs::write(&key_path, key).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let origin = "5039dca1-61a0-41ff-aa08-221f49326a1b";
+    let doc = sample_doc(key_path.to_str().unwrap(), origin);
+    let selected = || Ok(CacheProfileSelection::Staged(doc.clone()));
+    let session =
+        Arc::new(GuestCacheSession::from_boot_selection(selected(), origin, &[], None).unwrap());
+    let pooled = Arc::new(PooledReadState::new_retired());
+    let replace = |state: &PooledReadState| {
+        let (guest, host) = UnixStream::pair().unwrap();
+        assert!(state.rebind_client(8, StreamPooledClient::new(sample_scope(8), guest)));
+        host
+    };
+    let mut peer = None;
+    assert_eq!(
+        try_reconnect_pooled_with_dialer(selected(), origin, 65536, &session, &pooled, |_| {
+            peer = Some(replace(&pooled));
+            Err::<MockVsockStream, _>("late host failure".into())
+        })
+        .unwrap_err(),
+        "reconnect_superseded"
+    );
+    assert_eq!(pooled.active_epoch(), 8);
+    assert_eq!(
+        try_reconnect_pooled_with_dialer(
+            selected(),
+            origin,
+            65536,
+            &session,
+            &pooled,
+            |_| -> Result<MockVsockStream, String> { panic!("active binding must skip dialing") }
+        )
+        .unwrap_err(),
+        "reconnect_superseded"
+    );
+    pooled.retire_epoch();
+    drop(peer);
+    let (tx, rx) = channel();
+    let concurrent = pooled.clone();
+    let worker = PooledReconnectWorker::spawn_with_dialer(
+        origin.into(),
+        65536,
+        Duration::from_millis(10),
+        session.clone(),
+        pooled.clone(),
+        move |_, _| {
+            tx.send(replace(&concurrent)).unwrap();
+            Err::<MockVsockStream, _>("superseded background attempt".into())
+        },
+    );
+    let _peer = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(worker);
+    assert_eq!(pooled.active_epoch(), 8);
+    assert_eq!(
+        session.status(None).reason.as_deref(),
+        Some("host_cache_endpoint_absent")
+    );
+    std::fs::remove_file(key_path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn malformed_challenge_is_refused_and_truncated_challenge_is_reported() {
+    use ramshared_wsl2d::pooled_cache::connector::handshake_and_wrap;
+    use std::io::Write;
+    for bytes in [1, 512] {
+        let (guest, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&vec![0xEE; bytes]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let result = handshake_and_wrap(
+            MockVsockStream(guest),
+            CacheGuestRole::SecondaryGuest,
+            DEFAULT_POOLED_CACHE_PORT,
+            [1; 32],
+            [2; 32],
+            4096,
+            [3; 32],
+        );
+        let Err(detail) = result else {
+            panic!("invalid challenge accepted")
+        };
+        assert!(detail.starts_with("read host challenge:"), "{detail}");
+    }
+}
+
+#[test]
+fn shutdown_during_dial_discards_late_results_and_joins_without_another_retry() {
+    use std::sync::mpsc::channel;
+    let dir = unique_temp_dir("stop-dial");
+    let key_path = dir.join("pooled.key");
+    std::fs::write(&key_path, [0x35; 32]).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let origin = "5039dca1-61a0-41ff-aa08-221f49326a1b";
+    let doc = sample_doc(key_path.to_str().unwrap(), origin);
+    let session = Arc::new(
+        GuestCacheSession::from_boot_selection(
+            Ok(CacheProfileSelection::Staged(doc)),
+            origin,
+            &[],
+            None,
+        )
+        .unwrap(),
+    );
+    let pooled = Arc::new(PooledReadState::new_retired());
+    let (started, entered) = channel();
+    let (release, finish) = channel();
+    let limit = Duration::from_secs(3);
+    let worker = PooledReconnectWorker::spawn_with_dialer(
+        origin.to_string(),
+        65536,
+        Duration::from_millis(10),
+        session.clone(),
+        pooled.clone(),
+        move |_, _| {
+            started.send(()).unwrap();
+            finish.recv_timeout(limit).unwrap();
+            Err::<MockVsockStream, _>("late dial failure".into())
+        },
+    );
+    entered.recv_timeout(limit).unwrap();
+    worker.request_stop();
+    worker.request_stop();
+    release.send(()).unwrap();
+    drop(worker);
+    assert!(entered.try_recv().is_err());
+    assert_eq!(
+        session.status(None).reason.as_deref(),
+        Some("host_cache_endpoint_absent")
+    );
+    assert_eq!(pooled.active_epoch(), 0);
+    std::fs::remove_file(key_path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

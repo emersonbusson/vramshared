@@ -24,14 +24,13 @@ use super::super::package_selector::{
 };
 use super::super::package_source::DeclaredBundle;
 use super::super::package_stage_journal::cleanup_staged_members;
-use super::super::package_tree::rollback::observe_owned_root;
 use super::super::transition::{
     CustomerTransitionGuard, OperationOwner, PackagePending, acquire_transition, read_pending,
 };
 use super::super::{CustomerError, CustomerReason, CustomerState};
 use super::{INSTALL_RESERVE_BYTES, InstallEnvironment, resolve_bundle_dir};
 use crate::cascade::boot_policy_effect::BootPolicyHost;
-use crate::installed_image::observe_installed_input_bundle_digest;
+use crate::installed_image::{observe_installed_input_bundle_digest, verify_release_manifest};
 
 mod drain;
 pub(super) use drain::recovered_request;
@@ -108,7 +107,11 @@ fn reconcile_complete(
             )
         })?;
     if let Some(effect) = inspect_effect_journal(&env.transition)? {
-        if effect.pending != *pending || effect.phase != SelectorEffectPhase::Verified {
+        if effect.pending != *pending
+            || effect.phase != SelectorEffectPhase::Verified
+            || observe_installed_input_bundle_digest(&env.selector_path()).as_deref()
+                != Some(pending.new_hash.as_str())
+        {
             return Err(fs_error(
                 CustomerReason::RecoveryRequired,
                 "NBD_INSTALL_REASON=RECONCILE_COMPLETE_UNSUPPORTED_WITHOUT_SEALED_SELECTOR",
@@ -150,10 +153,9 @@ fn reconcile_complete(
             },
         )?;
     }
-    // Recovering package preparation does not publish the selector.
-    // Bind completion to the verified input of the release actually selected.
-    if observe_installed_input_bundle_digest(&env.selector_path()).as_deref()
-        != Some(pending.new_hash.as_str())
+    if verify_release_manifest(&env.selector_path()).is_none()
+        || observe_installed_input_bundle_digest(&env.selector_path()).as_deref()
+            != Some(pending.new_hash.as_str())
     {
         return Err(fs_error(
             CustomerReason::RecoveryRequired,
@@ -175,17 +177,45 @@ fn reconcile_rollback(
     pending: &PackagePending,
     stdout: &mut dyn Write,
 ) -> Result<(), CustomerError> {
-    if pending
-        .target_release
-        .as_deref()
-        .is_some_and(|version| !super::super::transition::is_single_component_release_name(version))
-    {
-        return Err(super::super::transition::recovery_refusal(
-            "pending target release is not a single path component",
-        ));
-    }
-    let tree = observe_owned_root(guard, pending, &env.releases_dir())?;
-    if inspect_effect_journal(&env.transition)?.is_some() {
+    let effect = inspect_effect_journal(&env.transition)?;
+    let candidate = match pending.target_release.as_deref() {
+        Some(version) => {
+            if !super::super::transition::is_single_component_release_name(version) {
+                return Err(super::super::transition::recovery_refusal(
+                    "pending target release is not a single path component",
+                ));
+            }
+            Some(env.releases_dir().join(version))
+        }
+        None => None,
+    };
+    let tree = super::super::package_tree::rollback::observe_owned_root(
+        guard,
+        pending,
+        &env.releases_dir(),
+    )?;
+    if let Some(record) = effect.as_ref() {
+        if tree
+            .as_ref()
+            .is_some_and(|root| root.identity() != record.target_identity)
+        {
+            return Err(super::super::transition::recovery_refusal(
+                "selector and rollback tree identities disagree",
+            ));
+        }
+        let selector = env.selector_path();
+        if record.pending != *pending
+            || record.selector != selector
+            || candidate.as_ref()
+                != selector
+                    .parent()
+                    .map(|parent| parent.join(&record.target))
+                    .as_ref()
+        {
+            return Err(super::super::transition::recovery_refusal(
+                "selector effect does not own the candidate release",
+            ));
+        }
         let _ = reconcile_selector(guard, pending, SelectorRecoveryAction::Rollback, None, None)?;
     }
     if let Some(tree) = tree {

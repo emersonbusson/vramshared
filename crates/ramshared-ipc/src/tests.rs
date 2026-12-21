@@ -153,7 +153,7 @@ fn frame_rejects_unknown_message_type() {
     ));
 }
 
-/// DT-2: the current protocol maximum is legal; larger types are refused.
+/// contract requirement: the current protocol maximum is legal; larger types are refused.
 #[test]
 fn frame_accepts_handshake_finish_and_rejects_type_above_max() {
     let finish_hdr = VsockFrameHeader::new(MSG_HANDSHAKE_FINISH, 0, 1);
@@ -510,7 +510,7 @@ fn hmac_long_secret_and_length_mismatch_are_handled() {
     assert!(!verify_hmac(&long_secret, data, &mac[..16]));
 }
 
-/// DT-3: nonces come from the OS CSPRNG and must be fresh and non-zero.
+/// contract requirement: nonces come from the OS CSPRNG and must be fresh and non-zero.
 #[test]
 fn random_nonce_is_fresh_and_nonzero() {
     let a = random_nonce().expect("OS CSPRNG nonce");
@@ -520,7 +520,7 @@ fn random_nonce_is_fresh_and_nonzero() {
     assert_ne!(a, b, "two nonces must not collide");
 }
 
-/// DT-3: empty identity claims and all-zero nonces are refused, and a
+/// contract requirement: empty identity claims and all-zero nonces are refused, and a
 /// verifier returns `false` (never a panic) when the transcript itself is
 /// unusable.
 #[test]

@@ -24,7 +24,7 @@ use super::*;
 /// names the deployed authority, never a source checkout.
 pub(super) const WINDOWS_HOST_LAUNCHER: &str =
     "/mnt/c/ProgramData/RamShared/bin/ramshared-host-launch.exe";
-/// Host path the payload seal and the scheduled-task action name (DT-12).
+/// Host path the payload seal and the scheduled-task action name.
 pub(super) const HOST_LAUNCHER_WINDOWS_PATH: &str =
     "C:\\ProgramData\\RamShared\\bin\\ramshared-host-launch.exe";
 /// Stable refusal token for a host call that would otherwise allocate a
@@ -179,7 +179,7 @@ pub(super) fn resolve_windows_elevation_boundary() -> Result<String, CascadeErro
 ///
 /// The vector is one launcher invocation, never a shell and never
 /// `powershell.exe -Command`: either of those would interpret the host path
-/// and regress DT-1. The launcher passes each element through
+/// and regress contract requirement. The launcher passes each element through
 /// `CommandLineToArgvW` quoting, so the VHDX path stays one opaque argument.
 pub(super) fn host_disk_mount_argv(
     boundary: &HostBoundary,
@@ -210,7 +210,7 @@ pub(super) fn host_disk_mount_argv(
 /// missing Windows elevation boundary never issues a mount that cannot succeed.
 /// Attach the sealed origin device if it is not already present.
 ///
-/// Custody (ITEM-6): this is the `ramshared ensure-origin` mutation entrypoint,
+/// Custody: this is the `ramshared ensure-origin` mutation entrypoint,
 /// so it takes [`crate::customer::transition::OperationOwner::Selection`]
 /// custody before the attach. Nested callers (a gate that already holds a
 /// guard) use [`ensure_sealed_origin_attached_from`], which never acquires.
@@ -336,7 +336,7 @@ where
     Ok(())
 }
 
-/// Absolute Windows PowerShell. DT-12: the action and the ensure call name an
+/// Absolute Windows PowerShell. contract requirement: the action and the ensure call name an
 /// absolute interpreter, never `PowerShell.exe` resolved through `PATH` —
 /// which is both a hijack surface and an unsealed identity.
 const WINDOWS_POWERSHELL_PROGRAM: &str =
@@ -355,7 +355,7 @@ const ORIGIN_MOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The vector is one windowless launcher invocation, never a shell and never
 /// `powershell.exe -Command`. `-File` binds each following argv element as a
 /// script parameter, so the distro, SID and task name the sealed document
-/// authorized are never re-lexed as PowerShell source — the DT-1 rule that
+/// authorized are never re-lexed as PowerShell source — the contract requirement rule that
 /// keeps a host path (or a name) opaque. The payload then re-checks those
 /// values against the same sealed document before it touches Task Scheduler.
 fn host_guardian_ensure_argv(
@@ -388,7 +388,7 @@ fn host_guardian_ensure_argv(
     )
 }
 
-/// Ensure the sealed guardian producer is running for this guest (DT-19).
+/// Ensure the sealed guardian producer is running for this guest.
 ///
 /// This is the boot-path entry point behind the `ensure-guardian` verb and the
 /// twin of [`ensure_sealed_origin_attached`]. On a guest-only restart (Windows
@@ -399,7 +399,7 @@ fn host_guardian_ensure_argv(
 /// disables a task and never writes a health proof: the guest must still never
 /// mint its own verification.
 ///
-/// Custody (ITEM-6): this is the `ramshared ensure-guardian` mutation
+/// Custody: this is the `ramshared ensure-guardian` mutation
 /// entrypoint, so it takes [`crate::customer::transition::OperationOwner::Selection`]
 /// custody before the host call — the same custody as `ensure-origin`.
 pub fn ensure_sealed_guardian_running() -> Result<(), CascadeError> {

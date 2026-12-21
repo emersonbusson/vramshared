@@ -6,6 +6,64 @@
 // File: crates/ramshared-wsl2d/src/main_tests/worker_set.rs
 //! Collection lifecycle: real creators/processes, synthetic adapter authority.
 use super::*;
+use crate::worker_recovery::RecoveryAdmission;
+
+#[test]
+fn guest_pressure_preserves_live_lease_retry_cooldown() {
+    let (backend, mut runtime, mut starter) = respawn_fixture(true, true);
+    for _ in 0..WORKER_RESPAWN_MAX_CONSECUTIVE {
+        runtime.budget.note_spawn_failed();
+    }
+    let mut workers = WorkerSet::new(vec![runtime]);
+    let authority: worker_startup::StartupAuthority = Arc::new(|| true);
+    let guarded = RecoveryAdmission {
+        host_authorized: true,
+        pressure_allows_launch: false,
+    };
+
+    workers.recover_with_authority(&mut starter, &backend, guarded, Arc::clone(&authority));
+    let started = workers
+        .iter_mut()
+        .next()
+        .unwrap()
+        .budget
+        .cooldown_started_at
+        .expect("cooldown time includes the pressure wait");
+    workers.recover_with_authority(
+        &mut starter,
+        &backend,
+        RecoveryAdmission {
+            pressure_allows_launch: true,
+            ..guarded
+        },
+        Arc::clone(&authority),
+    );
+    assert!(
+        workers.iter_mut().all(|member| member.startup.is_none()),
+        "fresh healthy pressure evidence must not reset a live lease's retry budget"
+    );
+    assert_eq!(starter.attempts.load(Ordering::Acquire), 0);
+    let runtime = workers.iter_mut().next().unwrap();
+    assert_eq!(runtime.budget.cooldown_started_at, Some(started));
+    assert_eq!(backend.cache_state(), OriginCacheState::Unavailable);
+    backend.write_at(0, &[0x73; 4096]).unwrap();
+    let mut data = [0; 4096];
+    backend.read_at(0, &mut data).unwrap();
+    assert_eq!(data, [0x73; 4096]);
+    assert_eq!(backend.origin_state(), DurableOriginState::Ready);
+
+    runtime.budget.cooldown_started_at =
+        Some(Instant::now() - crate::worker_recovery::WORKER_RESPAWN_COOLDOWN);
+    workers.recover_with_authority(&mut starter, &backend, guarded, authority);
+    let runtime = workers.iter_mut().next().unwrap();
+    assert!(runtime.startup.is_none());
+    assert!(runtime.budget.allows_respawn());
+    recover_and_settle(&mut starter, &backend, runtime, true);
+    assert_eq!(starter.attempts.load(Ordering::Acquire), 1);
+    assert_eq!(backend.cache_state(), OriginCacheState::Active);
+    backend.read_at(0, &mut data).unwrap();
+    assert_eq!(data, [0x73; 4096]);
+}
 use crate::worker_set::WorkerSet;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -234,6 +292,9 @@ fn lease_loss_marks_and_cancels_every_pending_member() {
             "lease loss skipped a later member"
         );
         assert!(worker.startup.as_ref().unwrap().is_cancelled());
+        // Authority revocation cancels custody without a failed launch.
+        assert_eq!(worker.budget.respawns_since_healthy, 0);
+        worker.budget.note_spawn_failed();
         assert_eq!(worker.budget.respawns_since_healthy, 1);
     }
     drop((first_gate, second_gate));

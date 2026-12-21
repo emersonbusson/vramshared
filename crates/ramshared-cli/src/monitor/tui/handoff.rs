@@ -29,7 +29,7 @@ const HANDOFF_MAX_HISTORY_SAMPLES: usize = 180;
 
 /// Display-only TUI continuity snapshot transferred across an in-place update `exec`.
 ///
-/// Mirrors `PREVIOUS_RELEASE_HINT_ENV` (SPEC DT-4 / NFR-6): never names an executable,
+/// Mirrors `PREVIOUS_RELEASE_HINT_ENV`: never names an executable,
 /// never establishes install identity, and fails closed to clean defaults if malformed
 /// or oversized.
 #[derive(Clone, Serialize, Deserialize)]
@@ -89,6 +89,7 @@ fn clamp_history(history: &mut DashHistory, limit: usize) {
         &mut history.ram,
         &mut history.gpu,
         &mut history.zram_saved,
+        &mut history.zram_cpu_pct,
         &mut history.cache_saved,
         &mut history.cache_held,
         &mut history.cache_hit_rate,
@@ -189,7 +190,7 @@ pub(in crate::monitor) fn reexec_command_with_handoff(
     let mut command = Command::new(executable);
     command.arg0(argv0).args(args);
     if let Some(from) = previous_release {
-        // Display-only (SPEC DT-4 / NFR-6). The next process reads it to name
+        // Display-only. The next process reads it to name
         // the transition; it cannot choose which executable runs.
         command.env(PREVIOUS_RELEASE_HINT_ENV, from);
     }

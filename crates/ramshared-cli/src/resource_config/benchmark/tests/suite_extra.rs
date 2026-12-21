@@ -481,3 +481,97 @@ fn lease_custody_and_worker_sample_prechecks_refuse_invalid_states() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+fn synthetic_volume_result(
+    id: &str,
+    seq_mibs: f64,
+    small_us: f64,
+    cleanup_verified: bool,
+) -> crate::resource_config::benchmark::VolumeBenchmarkResult {
+    crate::resource_config::benchmark::VolumeBenchmarkResult {
+        filesystem_uuid: id.into(),
+        device_identity: format!("dev-{id}"),
+        stable_id: format!("{id}@dev-{id}"),
+        display_name: id.into(),
+        sequential_mibs_per_sec: vec![seq_mibs; 3],
+        sequential_median_mibs_per_sec: seq_mibs,
+        sequential_stddev_mibs_per_sec: 0.0,
+        small_write_sample_count: 768,
+        small_write_median_us: small_us,
+        small_write_p99_us: small_us * 1.5,
+        small_write_stddev_us: 0.0,
+        total_bytes_written: PER_VOLUME_WRITE_CAP_BYTES,
+        readback_hashes: vec!["00".into(); 3],
+        cleanup_verified,
+    }
+}
+
+#[test]
+fn reject_invalid_or_split_metrics() {
+    let empty = recommend_leader(BenchmarkUseCase::Origin, &[]);
+    assert_eq!(empty.status, "no_volumes");
+    assert!(empty.recommended_stable_id.is_none());
+
+    for bad in [
+        synthetic_volume_result("a", f64::NAN, 100.0, true),
+        synthetic_volume_result("a", 0.0, 100.0, true),
+        synthetic_volume_result("a", 500.0, 0.0, true),
+        synthetic_volume_result("a", 500.0, 100.0, false),
+    ] {
+        let rec = recommend_leader(BenchmarkUseCase::Origin, std::slice::from_ref(&bad));
+        assert_eq!(rec.status, "invalid");
+        assert!(rec.recommended_stable_id.is_none());
+    }
+
+    // Shared 111/100 boundary vectors must tie identically to ramshared-winsvc in both orders.
+    let oh = synthetic_volume_result("a", 111.0, 100.0, true);
+    let ol = synthetic_volume_result("b", 100.0, 100.0, true);
+    for pair in [[oh.clone(), ol.clone()], [ol, oh]] {
+        let rec = recommend_leader(BenchmarkUseCase::Origin, &pair);
+        assert_eq!(rec.status, "tie");
+        assert!(rec.recommended_stable_id.is_none());
+    }
+
+    let sf = synthetic_volume_result("a", 500.0, 100.0, true);
+    let ss = synthetic_volume_result("b", 500.0, 111.0, true);
+    for pair in [[sf.clone(), ss.clone()], [ss, sf]] {
+        let rec = recommend_leader(BenchmarkUseCase::Swap, &pair);
+        assert_eq!(rec.status, "tie");
+        assert!(rec.recommended_stable_id.is_none());
+    }
+
+    // Split secondary win must tie.
+    let fast_seq = synthetic_volume_result("a", 2000.0, 300.0, true);
+    let fast_lat = synthetic_volume_result("b", 500.0, 100.0, true);
+    assert_eq!(
+        recommend_leader(
+            BenchmarkUseCase::Origin,
+            &[fast_seq.clone(), fast_lat.clone()]
+        )
+        .status,
+        "tie"
+    );
+    assert_eq!(
+        recommend_leader(BenchmarkUseCase::Swap, &[fast_seq, fast_lat]).status,
+        "tie"
+    );
+}
+
+#[test]
+fn rank_unambiguous_pair_in_both_orders() {
+    let ow = synthetic_volume_result("a", 112.0, 100.0, true);
+    let ol = synthetic_volume_result("b", 100.0, 100.0, true);
+    for pair in [[ow.clone(), ol.clone()], [ol, ow]] {
+        let rec = recommend_leader(BenchmarkUseCase::Origin, &pair);
+        assert_eq!(rec.status, "recommended");
+        assert_eq!(rec.recommended_stable_id.as_deref(), Some("a@dev-a"));
+    }
+
+    let sw = synthetic_volume_result("a", 500.0, 100.0, true);
+    let sl = synthetic_volume_result("b", 500.0, 112.0, true);
+    for pair in [[sw.clone(), sl.clone()], [sl, sw]] {
+        let rec = recommend_leader(BenchmarkUseCase::Swap, &pair);
+        assert_eq!(rec.status, "recommended");
+        assert_eq!(rec.recommended_stable_id.as_deref(), Some("a@dev-a"));
+    }
+}

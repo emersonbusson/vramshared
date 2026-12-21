@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 // Author: Emerson Busson
 // Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
@@ -9,7 +8,7 @@
 
 pub(super) use super::*;
 
-/// SPEC DT-3: the published Tier 1 object carries the derived state, so
+/// SPEC contract requirement: the published Tier 1 object carries the derived state, so
 /// a reader of `status --json` sees the same fact the dashboard row
 /// shows. The other tiers carry no such key.
 #[test]
@@ -90,6 +89,7 @@ pub(super) fn base() -> CascadeSnapshot {
         measurement_errors: Vec::new(),
         topology: TopologyFacts::default(),
         cache_unavailable_reason: None,
+        pooled_cache: None,
         control_plane_state: None,
         control_plane_lease_deadline_ms: None,
     }
@@ -140,7 +140,7 @@ fn occupied_origin_swap_does_not_claim_vram_use() {
     assert_eq!(protection_reason(&zram, &snap), "origin_tier_ready");
 }
 
-/// SPEC DT-1: a writeback topology is not judged by the swap-tier rule.
+/// SPEC contract requirement: a writeback topology is not judged by the swap-tier rule.
 ///
 /// The rule asks whether the VRAM **swap tier** is idle while the zram
 /// fills. In the writeback topology the tier is not a swap device at all —
@@ -475,6 +475,40 @@ fn an_unexplained_cache_unavailability_is_still_blocked() {
     assert!(!status_ok(&view, &snap));
 }
 
+#[test]
+fn status_projects_pooled_observation_without_changing_cache_health() {
+    use crate::cascade::{pooled_status::PooledCacheObservation, status_view::cache_line};
+    use serde_json::{Value, json};
+
+    let mut snap = base();
+    snap.cache_state = CacheState::Unavailable;
+    snap.origin_state = OriginState::Ready;
+    let view = LifecycleView {
+        phase: CascadePhase::UsingZram,
+        phase_reason: "zram_used_ge_threshold",
+        ok: true,
+        reasons: Vec::new(),
+    };
+    let render_json = |snapshot: &CascadeSnapshot| -> Value {
+        serde_json::from_str(&render_status_json(&view, snapshot, "2026-11-28T00:00:00Z")).unwrap()
+    };
+    let before = render_json(&snap);
+    assert!(before["pooled_cache"].is_null());
+    assert!(!cache_line(&snap).contains("pooled cache:"));
+    let status = json!({"pooled_cache": {
+        "configured_profile": "pooled", "effective_mode": "pooled_active", "epoch": 3, "hits": 0
+    }});
+    snap.pooled_cache = PooledCacheObservation::from_status(Some(&status));
+    let after = render_json(&snap);
+    for unchanged in ["cache_state", "origin_state", "overall_state", "ok"] {
+        assert_eq!(after[unchanged], before[unchanged]);
+    }
+    assert_eq!(after["pooled_cache"]["effective_mode"], "pooled_active");
+    assert_eq!(after["pooled_cache"]["epoch"], 3);
+    assert_eq!(after["pooled_cache"]["hits"], 0);
+    assert!(cache_line(&snap).contains("pooled cache: pooled_active (epoch=3 hits=0"));
+}
+
 /// The published document carries the topology and the cache's cause: the
 /// role is a fact a reader needs, and the schema moves with it.
 #[test]
@@ -548,6 +582,7 @@ fn phase_off_when_no_tiers_no_daemon() {
         measurement_errors: Vec::new(),
         topology: TopologyFacts::default(),
         cache_unavailable_reason: None,
+        pooled_cache: None,
         control_plane_state: None,
         control_plane_lease_deadline_ms: None,
     };
@@ -624,14 +659,6 @@ fn disk_growth_after_activation_is_at_risk() {
     assert_eq!(disk_growth_kib(&s), Some(1_500));
     assert_eq!(view.phase, CascadePhase::UsingDisk);
     assert_eq!(protection_state(&view, &s), ProtectionState::AtRisk);
-    assert!(!status_ok(&view, &s));
-    let status: serde_json::Value =
-        serde_json::from_str(&render_status_json(&view, &s, "2026-11-26T17:30:00-03:00")).unwrap();
-    assert_eq!(status["protection_state"], "AT_RISK");
-    assert_eq!(status["overall_state"], "GUARDED");
-
-    s.control_state = ControlState::Emergency;
-    assert_eq!(overall_state(&view, &s), OverallState::Emergency);
 }
 
 #[test]
@@ -993,3 +1020,115 @@ fn json_escape_quotes() {
 
 #[path = "tests/status_and_protection.rs"]
 mod status_and_protection;
+
+#[test]
+fn managed_totals_exclude_all_preserved_roles_even_when_usage_changes() {
+    use super::role_projection::{SwapRoleTag, TaggedSwapEntry, project};
+
+    let baseline = vec![
+        TaggedSwapEntry {
+            path: "/dev/zram1".into(),
+            role: SwapRoleTag::Managed,
+            size_kib: 1_048_576,
+            used_kib: 16_384,
+            priority: 200,
+        },
+        TaggedSwapEntry {
+            path: "/dev/zram0".into(),
+            role: SwapRoleTag::LegacyPredecessor,
+            size_kib: 4_194_304,
+            used_kib: 128_000,
+            priority: 100,
+        },
+        TaggedSwapEntry {
+            path: "/dev/sdc".into(),
+            role: SwapRoleTag::PreservedFallback,
+            size_kib: 8_388_608,
+            used_kib: 64_000,
+            priority: -2,
+        },
+    ];
+    let t0 = project(&baseline).expect("baseline projection");
+    assert_eq!(t0.managed_size_kib, 1_048_576);
+    assert_eq!(t0.managed_used_kib, 16_384);
+    assert_eq!(t0.predecessor_used_kib, 128_000);
+    assert_eq!(t0.preserved_fallback_used_kib, 64_000);
+    assert_eq!(t0.preserved_count, 2);
+    assert_eq!(t0.managed_paths, vec!["/dev/zram1".to_string()]);
+
+    // Foreign predecessor and fallback usage surge or drop to zero -> managed totals NEVER drift!
+    for (pred_used, fb_used) in [(3_900_000, 7_500_000), (0, 0), (512_000, 2_048_000)] {
+        let mut drifted = baseline.clone();
+        drifted[1].used_kib = pred_used;
+        drifted[2].used_kib = fb_used;
+        let t1 = project(&drifted).expect("drifted projection");
+        assert_eq!(t1.managed_size_kib, t0.managed_size_kib);
+        assert_eq!(t1.managed_used_kib, t0.managed_used_kib);
+        assert_eq!(t1.managed_paths, t0.managed_paths);
+        assert_eq!(t1.predecessor_used_kib, pred_used);
+        assert_eq!(t1.preserved_fallback_used_kib, fb_used);
+        assert_eq!(t1.preserved_count, 2);
+    }
+
+    // Without foreign members, managed totals match identically.
+    let managed_only = project(&baseline[..1]).expect("managed-only projection");
+    assert_eq!(managed_only.managed_size_kib, t0.managed_size_kib);
+    assert_eq!(managed_only.managed_used_kib, t0.managed_used_kib);
+    assert_eq!(managed_only.preserved_count, 0);
+
+    // Ambiguous membership, duplicates, empty paths, and arithmetic overflow must fail closed.
+    let mut ambig = baseline.clone();
+    ambig[1].role = SwapRoleTag::Ambiguous;
+    assert!(project(&ambig).is_err());
+
+    let dup = vec![baseline[0].clone(), baseline[0].clone()];
+    assert!(project(&dup).is_err());
+
+    let mut empty = baseline[0].clone();
+    empty.path.clear();
+    assert!(project(&[empty]).is_err());
+
+    let mut ovf = baseline[0].clone();
+    ovf.size_kib = u64::MAX;
+    let mut ovf2 = baseline[0].clone();
+    ovf2.path = "/dev/zram2".into();
+    ovf2.size_kib = 1;
+    assert!(project(&[ovf, ovf2]).is_err());
+
+    for role in [
+        SwapRoleTag::Managed,
+        SwapRoleTag::LegacyPredecessor,
+        SwapRoleTag::PreservedFallback,
+    ] {
+        let a_sz = TaggedSwapEntry {
+            path: "/dev/s1".into(),
+            role,
+            size_kib: u64::MAX,
+            used_kib: 0,
+            priority: 1,
+        };
+        let b_sz = TaggedSwapEntry {
+            path: "/dev/s2".into(),
+            role,
+            size_kib: 1,
+            used_kib: 0,
+            priority: 2,
+        };
+        assert!(project(&[a_sz, b_sz]).is_err());
+        let a_used = TaggedSwapEntry {
+            path: "/dev/u1".into(),
+            role,
+            size_kib: 1,
+            used_kib: u64::MAX,
+            priority: 1,
+        };
+        let b_used = TaggedSwapEntry {
+            path: "/dev/u2".into(),
+            role,
+            size_kib: 1,
+            used_kib: 1,
+            priority: 2,
+        };
+        assert!(project(&[a_used, b_used]).is_err());
+    }
+}

@@ -479,7 +479,7 @@ fn status_json_fallback_swap_is_witness_backed_by_a_listed_tier() {
     );
 }
 
-// ── RF-10 display honesty (DT-6) ────────────────────────────────────
+// ── contract requirement display honesty ────────────────────────────────────
 
 #[test]
 fn status_text_reports_off_and_blocked_without_live_daemon() {
@@ -527,6 +527,7 @@ fn status_text_reports_off_and_blocked_without_live_daemon() {
         measurement_errors: Vec::new(),
         topology: TopologyFacts::default(),
         cache_unavailable_reason: None,
+        pooled_cache: None,
         control_plane_state: None,
         control_plane_lease_deadline_ms: None,
     };
@@ -553,11 +554,11 @@ fn status_text_reports_off_and_blocked_without_live_daemon() {
     assert!(!overall.is_ok(), "half cascade without daemon is not ok");
 }
 
-// ── RF-10 / DT-6 release coherence ──────────────────────────────────
+// ── contract requirement / contract requirement release coherence ──────────────────────────────────
 
 #[test]
 fn stale_fleet_is_never_reported_healthy() {
-    // DT-6: a running supervisor on a previous release is enforcing a
+    // contract requirement: a running supervisor on a previous release is enforcing a
     // different contract than the installed one. `HEALTHY` next to that is
     // the defect this campaign exists to close — not a cosmetic issue.
     //
@@ -656,6 +657,7 @@ fn status_json_never_publishes_active_without_live_daemon() {
         measurement_errors: Vec::new(),
         topology: TopologyFacts::default(),
         cache_unavailable_reason: None,
+        pooled_cache: None,
         control_plane_state: None,
         control_plane_lease_deadline_ms: None,
     };

@@ -410,7 +410,7 @@ pub(super) fn run_systemctl_observed_state(bin: &str, unit: &str) -> String {
 ///
 /// No selected release means there is no installed image to disagree with, so
 /// the fleet is vacuously coherent: a source-tree run must not be permanently
-/// blocked by DT-6. An unreadable observation is `Unknown`, never `Coherent`.
+/// blocked by contract requirement. An unreadable observation is `Unknown`, never `Coherent`.
 pub(crate) fn observe_release_coherence() -> ReleaseCoherence {
     match super::selector::selected_release_observation(Path::new(PRODUCT_ROOT)) {
         Ok(selected) => {

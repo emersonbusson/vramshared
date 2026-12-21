@@ -140,7 +140,7 @@ fn serve_threads_defaults_to_four_and_refuses_out_of_range() {
     assert_eq!(default.serve_threads, 4);
 
     let one = AppArgs::parse_from(&daemon_argv(&["ramsharedd", "--serve-threads", "1"]))
-        .expect("N = 1 is the serialized rollback (DT-4)");
+        .expect("N = 1 is the serialized rollback");
     assert_eq!(one.serve_threads, 1);
 
     let max = AppArgs::parse_from(&daemon_argv(&["ramsharedd", "--serve-threads", "16"]))
@@ -174,7 +174,7 @@ fn serve_threads_defaults_to_four_and_refuses_out_of_range() {
     );
 }
 
-/// DT-7 check (b), ITEM-5: the runtime is bound to what the seal verified.
+/// contract requirement check (b), verification item: the runtime is bound to what the seal verified.
 /// These inequalities can fail — a resolver that undercuts the minimum or
 /// drops the percentage trips them.
 #[test]
@@ -229,7 +229,7 @@ fn enforcement_binding_matches_verified_seal() {
     assert!(err.contains("sealed percent"), "{err}");
 }
 
-/// DT-8, ITEM-5: an override below the sealed authority fails startup on
+/// contract requirement, verification item: an override below the sealed authority fails startup on
 /// the existing failure path (`ExitCode::from(1)`), not a new exit class.
 #[test]
 fn low_reserve_override_fails_startup() {
@@ -267,7 +267,7 @@ fn low_reserve_override_fails_startup() {
     assert_eq!(ok.sealed_percent, base.sealed_percent);
 }
 
-/// DT-10: a raise-only override that actually raises the enforced result
+/// contract requirement: a raise-only override that actually raises the enforced result
 /// is logged as `lab-override-raise`; one that the percentage share already
 /// covers is logged `sealed-manifest` with "(override subsumed)". The log
 /// never claims the floor moved when it did not.

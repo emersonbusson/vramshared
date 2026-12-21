@@ -5,9 +5,9 @@
 # LinkedIn: https://www.linkedin.com/in/emersonbusson
 # Source: https://github.com/emersonbusson/vramshared
 # File: scripts/p0/measure-psi.sh
-# P0 ITEM-1 — samples /proc/pressure/memory (`some` and `full` lines) at 1 Hz, in CSV.
+# P0 verification item — samples /proc/pressure/memory (`some` and `full` lines) at 1 Hz, in CSV.
 # Usage: measure-psi.sh [DURATION_s] [OUT_csv]
-# SPEC: docs/memory-broker/SPECv2.md ITEM-1 (P0 gate; PRD §10). No product dependency.
+# Contract: docs/memory-broker/SPECv2.md verification item (P0 gate; PRD §10). No product dependency.
 # Invariant: the output feeds P0-RESULTS.md.
 set -euo pipefail
 
@@ -18,7 +18,7 @@ LOG_PREFIX="[p0-psi]"
 
 log() { echo "$LOG_PREFIX $*" >&2; }
 
-# Preflight: without CONFIG_PSI the file does not exist — the broker depends on PSI (DT-15).
+# Preflight: without CONFIG_PSI the file does not exist — the broker depends on PSI.
 [ -r "$PSI" ] || {
 	log "ERROR: $PSI is unreadable. Kernel without CONFIG_PSI/PSI_DEFAULT_DISABLED? PSI is required."
 	exit 1

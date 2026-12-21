@@ -285,7 +285,7 @@ sealed_pct = int(sys.argv[3])
 legacy_sparse = int(sys.argv[4])
 legacy_hard = int(sys.argv[5])
 capacity_mib = total_mib
-# configured = max(min_floor, floor(capacity * pct / 100))  (DT-2)
+# configured = max(min_floor, floor(capacity * pct / 100))
 share = (capacity_mib * sealed_pct) // 100
 configured = max(sealed_min, share)
 # enforced = max(configured, ceil(capacity/5), runtime) — runtime unknown here
@@ -304,7 +304,7 @@ print(f"legacy_sparse_floor_mib={legacy_sparse}")
 print(f"legacy_hard_term_mib={legacy_hard}")
 print(f"legacy_enforced_floor_mib={legacy_enforced}")
 print(f"floor_delta_mib={enforced - legacy_enforced}")
-print(f"legacy_hardcoded_term_present=yes  # origin_cache .max(2 GiB) before DT-6")
+print(f"legacy_hardcoded_term_present=yes  # origin_cache .max(2 GiB) before contract requirement")
 PY
 }
 
@@ -437,7 +437,7 @@ record = {
         "Read-only snapshot: the harness allocates nothing. Floor arithmetic is "
         "computed from the sealed constants at the measured capacity "
         "(configured = max(2048 MiB, floor(capacity * 20 / 100)); enforced also "
-        "takes ceil(capacity/5)). The legacy comparison keeps the pre-DT-6 "
+        "takes ceil(capacity/5)). The legacy comparison keeps the pre-contract requirement "
         "hardcoded 1536 MiB worker default and the 2 GiB origin_cache term. "
         "Host-private raw samples, no in-repo SHA-256 artifacts, so this is "
         "explicitly legacy-unqualified: not a baseline, not a regression PASS, "

@@ -173,7 +173,7 @@ pub(crate) fn probe_kernel_capabilities(
             resolve_config_only(kconfig_text.as_deref(), "CONFIG_BLK_DEV_UBLK"),
             CapabilityState::Supported
         );
-    // SPEC §DT-2: ublk on WSL2 stays explicitly lab-gated while freeze gate is open.
+    // Contract: contract requirement: ublk on WSL2 stays explicitly lab-gated while freeze gate is open.
     let ublk = match (ublk_present, platform) {
         (true, RuntimePlatform::Wsl2) => UblkState::PresentLabGatedWsl2,
         (true, RuntimePlatform::NativeLinux) => UblkState::PresentNativeCandidate,

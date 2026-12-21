@@ -6,6 +6,7 @@
 // File: crates/ramshared-wsl2d/src/main_tests/startup_recovery.rs
 //! Startup-delay and authority-loss origin-serving regressions.
 use super::*;
+use crate::worker_recovery::RecoveryAdmission;
 
 #[test]
 fn lease_loss_revokes_restricted_group_without_origin_io() {
@@ -279,7 +280,7 @@ fn lease_return_cannot_accept_startup_cancelled_by_prior_loss() {
     }
     assert!(runtime.supervisor.is_none());
     assert_eq!(starter.attempts.load(Ordering::Acquire), 1);
-    assert_eq!(runtime.budget.respawns_since_healthy, 1);
+    assert_eq!(runtime.budget.respawns_since_healthy, 0);
     assert_eq!(backend.cache_state(), OriginCacheState::Unavailable);
     assert!(runtime.lease_lost_release);
 }
@@ -383,11 +384,15 @@ fn revoked_supervisor_during_startup_never_reactivates_cache() {
     let gate = Arc::clone(&healthy);
     let authority: worker_startup::StartupAuthority =
         Arc::new(move || gate.load(Ordering::Acquire));
+    let admission = RecoveryAdmission {
+        host_authorized: true,
+        pressure_allows_launch: true,
+    };
     super::super::worker_recovery::recover_isolated_gpu_worker_guarded(
         &mut starter,
         &backend,
         &mut runtime,
-        true,
+        admission,
         Arc::clone(&authority),
     );
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -400,13 +405,94 @@ fn revoked_supervisor_during_startup_never_reactivates_cache() {
             &mut starter,
             &backend,
             &mut runtime,
-            true,
+            admission,
             Arc::clone(&authority),
         );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_ne!(backend.cache_state(), OriginCacheState::Active);
     assert!(runtime.supervisor.is_none());
+}
+
+#[test]
+fn pressure_cancelled_startup_preserves_retry_and_origin() {
+    for revoked_in_creator in [false, true] {
+        let (backend, mut runtime, mut starter) = respawn_fixture(true, true);
+        let previous_attempts = WORKER_RESPAWN_MAX_CONSECUTIVE - 1;
+        for _ in 0..previous_attempts {
+            runtime.budget.note_spawn_failed();
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        starter.handshake_gate = Some(Arc::new(StartupDelay {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        }));
+        let live = Arc::new(AtomicBool::new(true));
+        let observed = Arc::clone(&live);
+        let authority: worker_startup::StartupAuthority =
+            Arc::new(move || observed.load(Ordering::Acquire));
+        let admitted = RecoveryAdmission {
+            host_authorized: true,
+            pressure_allows_launch: true,
+        };
+        let guarded = RecoveryAdmission {
+            pressure_allows_launch: false,
+            ..admitted
+        };
+        let recover =
+            |starter: &mut RespawnTestStarter, runtime: &mut IsolatedWorkerRuntime, sample| {
+                worker_recovery::recover_isolated_gpu_worker_guarded(
+                    starter,
+                    &backend,
+                    runtime,
+                    sample,
+                    Arc::clone(&authority),
+                );
+            };
+        recover(&mut starter, &mut runtime, admitted);
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        backend.write_at(0, &[0x3e; 4096]).unwrap();
+        live.store(false, Ordering::Release);
+        if !revoked_in_creator {
+            recover(&mut starter, &mut runtime, guarded);
+            let startup = runtime.startup.as_ref().unwrap();
+            assert!(startup.is_cancelled());
+            assert!(!startup.is_quiescent());
+        }
+        release_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !runtime.startup.as_ref().unwrap().is_quiescent() {
+            assert!(Instant::now() < deadline, "creator did not retire");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        live.store(true, Ordering::Release);
+        while runtime.startup.is_some() {
+            assert!(Instant::now() < deadline, "cancelled handoff did not clear");
+            recover(&mut starter, &mut runtime, admitted);
+        }
+        assert_eq!(
+            runtime.budget.respawns_since_healthy, previous_attempts,
+            "revoked in creator: {revoked_in_creator}"
+        );
+        assert!(runtime.budget.allows_respawn());
+        assert!(runtime.supervisor.is_none());
+        assert_eq!(starter.attempts.load(Ordering::Acquire), 1);
+        assert_eq!(backend.cache_state(), OriginCacheState::Unavailable);
+        assert_eq!(backend.origin_state(), DurableOriginState::Ready);
+        let mut data = [0; 4096];
+        backend.read_at(0, &mut data).unwrap();
+        assert_eq!(data, [0x3e; 4096]);
+
+        starter.handshake_gate = None;
+        recover_and_settle(&mut starter, &backend, &mut runtime, true);
+        assert_eq!(starter.attempts.load(Ordering::Acquire), 2);
+        assert_eq!(runtime.budget.respawns_since_healthy, previous_attempts + 1);
+        assert_eq!(backend.cache_state(), OriginCacheState::Active);
+        backend.read_at(0, &mut data).unwrap();
+        assert_eq!(data, [0x3e; 4096]);
+    }
 }
 
 #[test]
@@ -423,14 +509,18 @@ fn worker_set_rejects_handoff_after_supervisor_becomes_unhealthy() {
     let gate = Arc::clone(&healthy);
     let authority: worker_startup::StartupAuthority =
         Arc::new(move || gate.load(Ordering::Acquire));
-    workers.recover_with_authority(&mut starter, &backend, true, Arc::clone(&authority));
+    let admission = RecoveryAdmission {
+        host_authorized: true,
+        pressure_allows_launch: true,
+    };
+    workers.recover_with_authority(&mut starter, &backend, admission, Arc::clone(&authority));
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     healthy.store(false, Ordering::Release);
     release_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while workers.iter_mut().any(|member| member.startup.is_some()) {
         assert!(Instant::now() < deadline);
-        workers.recover_with_authority(&mut starter, &backend, true, Arc::clone(&authority));
+        workers.recover_with_authority(&mut starter, &backend, admission, Arc::clone(&authority));
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_ne!(backend.cache_state(), OriginCacheState::Active);

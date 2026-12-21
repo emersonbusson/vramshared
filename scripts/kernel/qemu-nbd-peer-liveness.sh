@@ -32,8 +32,8 @@
 #   s5 reconnect and restart          — fresh connect + swapon works
 #   s6 serving-rate leg (opt-in)      — the product's origin path in a
 #                                       guest, served by the serve pool
-#                                       (SPEC wsl2-nbd-serving-throughput,
-#                                       ITEM-4): tier vs fallback 4 KiB
+#                                       (design contract,
+#                                       verification item): tier vs fallback 4 KiB
 #                                       rates in one run, p50 at N=1/N=4.
 #                                       Needs KVM, three virtio disks and
 #                                       the switch_root flow below; without
@@ -1360,7 +1360,7 @@ S6
 cat > "$IRD/s9.sh" <<'S9'
 #!/bin/busybox sh
 . /origin_env.sh
-# The v2 go/no-go (SPEC zram-writeback-vram-tier DT-3): the tier as zram's
+# The v2 go/no-go: the tier as zram's
 # writeback target. Leg A measures the compressed spill (rate, ratio,
 # overflow); leg B throttles the tier and asks whether reclaim continues.
 # BACKING (ktest.backing) selects the device under test: the product's NBD
@@ -1385,7 +1385,7 @@ setup_zram() {
   echo 1 > /sys/class/zram-control/hot_add 2>/dev/null
   [ -b /dev/zram0 ] && log "zram_hot_add=OK" || { log "zram_hot_add=FAIL"; return 1; }
   # The kernel refuses backing_dev on an initialized device: the product's
-  # order is backing_dev -> comp_algorithm -> disksize (DT-2).
+  # order is backing_dev -> comp_algorithm -> disksize.
   BERR=$($BB sh -c "echo $BACKING > /sys/block/zram0/backing_dev" 2>&1)
   [ -z "$BERR" ] || { log "zram_backing_dev=FAIL err=$BERR"; return 1; }
   log "zram_backing_dev=OK"
@@ -1535,7 +1535,7 @@ S11
 cat > "$IRD/s10.sh" <<'S10'
 #!/bin/busybox sh
 . /origin_env.sh
-# ITEM-4: the SIGBUS exposure of the writeback topology, measured. The
+# verification item: the SIGBUS exposure of the writeback topology, measured. The
 # daemon (the tier) dies while pages are spilled; the hot pages (in the
 # zram's RAM) must survive, and the spilled pages (on the dead tier) are
 # the bounded exposure. The verdict is the exposure class, not a rate.
@@ -1608,7 +1608,7 @@ S10
 cat > "$IRD/s7.sh" <<'S7'
 #!/bin/busybox sh
 . /origin_env.sh
-# The swap-path leg (SPEC wsl2-nbd-serving-throughput ITEM-4's parity
+# The swap-path leg (design contract verification item's parity
 # question, the verified test case shape): tier vs fallback as swap devices. The
 # clean swap-cache copies are evicted with the cgroup's memory.reclaim,
 # which drops clean pages without generating writeback, so the touch that
@@ -1794,7 +1794,7 @@ abort_scenario() {
   exit 1
 }
 daemon_pids() { $BB pidof ramsharedd 2>/dev/null || true; }
-# Anti-self-swap assertion (SPEC tier-architecture-v2 DT-4, verified test case): at
+# Anti-self-swap assertion: at
 # steady state under pressure the daemon that serves the tier must have no
 # swapped pages. Sampled after the pressure has been armed and the re-lock
 # interval has passed; a nonzero sample is a failure, not a flake.

@@ -70,18 +70,18 @@ foreach ($forbidden in @(
 }
 # Coupling gate: the viewer's supported schema must be the schema the product
 # publishes. The producer of truth is the `render_status_json` emit in
-# `crates/ramshared-cli/src/cascade/lifecycle.rs` (SPEC
-# `cascade-lifecycle-observability` DT-4). Reading the emit rather than
+# `crates/ramshared-cli/src/cascade/lifecycle/render.rs` (SPEC
+# `cascade-lifecycle-observability` contract requirement). Reading the emit rather than
 # restating the number here is what makes this a gate and not a second copy of
 # the claim: if either side moves alone, this fails instead of the viewer
 # silently refusing the live document again.
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$producer = Join-Path $repoRoot "crates/ramshared-cli/src/cascade/lifecycle.rs"
+$producer = Join-Path $repoRoot "crates/ramshared-cli/src/cascade/lifecycle/render.rs"
 if (-not (Test-Path -LiteralPath $producer -PathType Leaf)) {
     throw "ramshared_wsl_status: producer emit is missing at $producer"
 }
 $producerSource = Get-Content -Raw -LiteralPath $producer
-$producerMatch = [regex]::Match($producerSource, 'schema_version\\?":(\d+)')
+$producerMatch = [regex]::Match($producerSource, 'schema_version[\\]?"\s*:\s*(\d+)')
 if (-not $producerMatch.Success) {
     throw "ramshared_wsl_status: producer emit does not declare a schema_version"
 }

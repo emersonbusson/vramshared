@@ -22,6 +22,7 @@ use std::time::Instant;
 use std::time::Duration;
 
 mod adapter_identity;
+pub mod carveout_policy;
 pub mod codec;
 pub mod device_codec;
 mod frame_lru;
@@ -35,13 +36,18 @@ mod slab_backing;
 pub mod slab_pool;
 pub mod worker_telemetry;
 pub use adapter_identity::{GpuAdapterIdentity, format_luid};
+pub use carveout_policy::{
+    CARVEOUT_CHUNK_BYTES, CARVEOUT_DISPLAY_FLOOR_MIN_BYTES, CARVEOUT_TRIAL_CEILING_BYTES,
+    CarveoutRefusal, CarveoutReservePolicy, CarveoutTargetBreakdown, HostPlacementAuthority,
+    MIN_CARVEOUT_ADMITTED_BYTES, ReserveMode, VerifiedSample,
+};
 pub use codec::{
     CodecAlignments, CodecChunkResult, CodecId, CodecStatus, FakeCodec, GpuCacheCodec,
     VramOutputReservation, VramSpan, crc32,
 };
 pub use device_codec::{
     CODEC_SUBDEADLINE, CodecError, CompressedPageMeta, GpuDeviceCodec, MAX_BATCH_PAGES,
-    MAX_COMPRESSED_LEN, PAGE_BYTES, PageDecodeStatus, ReferenceLz4Codec,
+    MAX_COMPRESSED_LEN, PAGE_BYTES, PageDecodeStatus, ReferenceLz4Codec, lz4_compress_into,
 };
 pub use gpu_budget::{
     GPU_BUDGET_MAX_AGE_MS, GpuBudgetSnapshot, GpuBudgetSource, GpuBudgetTelemetry,
@@ -94,7 +100,7 @@ impl fmt::Display for VramError {
 
 impl std::error::Error for VramError {}
 
-/// An allocated VRAM memory region. Synchronous operations (wipe/zeroing is blocking, DT-17/§11).
+/// An allocated VRAM memory region. Synchronous operations (wipe/zeroing is blocking, contract requirement/§11).
 ///
 /// **Thread Affinity:** The implementation can be thread-local (CUDA is). It must be used on the
 /// same thread that allocated it. This is why the daemon handles all VRAM I/O on a single thread.
@@ -106,7 +112,7 @@ pub trait VramMemory {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Fills the entire region with zeroes (secure wipe + synchronize). DT-17/§11.
+    /// Fills the entire region with zeroes (secure wipe + synchronize). contract requirement/§11.
     fn zero(&mut self) -> Result<(), VramError>;
     /// Reads `dst.len()` bytes starting at `off`.
     fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<(), VramError>;
@@ -128,14 +134,14 @@ pub trait VramProvider {
     /// Allocates `bytes` of VRAM. The region is released when dropped (RAII).
     fn alloc(&self, bytes: usize) -> Result<Self::Mem<'_>, VramError>;
 
-    /// Returns free and total VRAM capacities in bytes (used by the residency canary — DT-3/9/11).
+    /// Returns free and total VRAM capacities in bytes (used by the residency canary — contract requirement/9/11).
     fn mem_info(&self) -> Result<(u64, u64), VramError>;
 
-    /// Optional GPU cache codec capability (DT-2 / RF-7).
+    /// Optional GPU cache codec capability.
     ///
     /// Returns `None` unless the provider's optional runtime is loaded **and**
     /// the selected adapter supports it. The worker calls this only when
-    /// compression is explicitly enabled (DT-9); an absent capability means
+    /// compression is explicitly enabled; an absent capability means
     /// raw-only operation. Adding compression methods to raw `VramMemory` is
     /// deliberately avoided — the capability is a separate opt-in surface.
     fn cache_codec(&self) -> Option<&dyn GpuCacheCodec<Self::Mem<'_>>> {
@@ -546,7 +552,7 @@ mod tests {
     #[test]
     fn from_published_status_refuses_a_malformed_sample() {
         // A field that will not parse is no sample. Fabricating one would be a
-        // second budget producer by the back door (DT-6).
+        // second budget producer by the back door.
         let wrong_type = serde_json::json!({ "gpu_budget": "not-an-object" });
         assert!(GpuBudgetTelemetry::from_published_status(&wrong_type).is_none());
 

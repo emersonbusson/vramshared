@@ -265,14 +265,7 @@ fn inherit_and_admit_scope_enforce_lease_and_origin_custody() {
         .is_err()
     );
 
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("local/tests")
-        .join(format!("worker-admit-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = &fixture.0;
     let origin_manifest_path = dir.join("native-origin.toml");
     let encoded_origin = origin.manifest.encode().unwrap();
     std::fs::write(&origin_manifest_path, encoded_origin).unwrap();
@@ -318,5 +311,4 @@ fn inherit_and_admit_scope_enforce_lease_and_origin_custody() {
     .unwrap()
     .unwrap();
     drop(admitted);
-    std::fs::remove_dir_all(dir).unwrap();
 }

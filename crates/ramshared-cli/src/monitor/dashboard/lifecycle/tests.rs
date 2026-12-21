@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -55,6 +56,7 @@ fn clean_off_observation() -> Observation {
         },
         gpu: None,
         tier_devices: TierDeviceNames::default(),
+        zram_cpu: None,
         operation_progress: None,
         top_processes: Vec::new(),
         errors: Vec::new(),
@@ -118,10 +120,13 @@ fn not_installed_standby_and_installing_render_calm_guided_views_en_and_ptbr() {
 
     let (pt_pre, _) = render_frame(&off, &meta(false), Language::PtBr);
     assert!(
-        pt_pre.contains("NÃO INSTALADO — configuração pendente"),
+        pt_pre.contains(crate::monitor::pt_br::EXPECTED_PREINSTALL),
         "{pt_pre}"
     );
-    assert!(!pt_pre.contains("não medido"), "{pt_pre}");
+    assert!(
+        !pt_pre.contains(crate::monitor::pt_br::EXPECTED_MISSING),
+        "{pt_pre}"
+    );
 
     // 2. Standby (installed, cleanly stopped): yellow header, calm guidance.
     assert_eq!(
@@ -278,6 +283,15 @@ fn faults_ghost_swap_live_daemon_and_stale_samples_refuse_non_live_views() {
         header_verdict(&live_op, pres, Language::En).map(|(w, _, c)| (w, c)),
         Some(("STOPPING", Color::Yellow))
     );
+    live_op.operation_progress.as_mut().unwrap().kind = OperationKind::ReleaseInstall;
+    for (language, expected) in [(Language::En, "UPGRADING"), (Language::PtBr, "ATUALIZANDO")] {
+        assert_eq!(
+            header_verdict(&live_op, pres, language).map(|(word, _, _)| word),
+            Some(expected)
+        );
+    }
     live_op.status.insert("ghost".into(), json!(true));
+    assert!(header_verdict(&live_op, pres, Language::En).is_none());
+    live_op.operation_progress.as_mut().unwrap().kind = OperationKind::Teardown;
     assert!(header_verdict(&live_op, pres, Language::En).is_none());
 }

@@ -29,7 +29,7 @@ $ErrorActionPreference = "Stop"
 #
 # Producer of truth: the `render_status_json` emit in
 # `crates/ramshared-cli/src/cascade/lifecycle.rs`, whose wire contract is
-# `Documentation/architecture/three-tier-cascade.rst` DT-4
+# `Documentation/architecture/three-tier-cascade.rst` contract requirement
 # (the current `schema_version` is 5: the tier role and the cache cause sit
 # beside the state they qualify). The monitor heartbeat flattens that status
 # document into itself, so the version this file gates on is the status

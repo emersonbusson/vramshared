@@ -122,7 +122,7 @@ fn daemon_publishes_live_worker_telemetry() {
         parsed["gpu_budget"].get("gpu_utilization").is_none(),
         "utilization must not be nested inside the budget object"
     );
-    // DT-8: cache occupancy is published beside the adapter budget and is
+    // contract requirement: cache occupancy is published beside the adapter budget and is
     // never the same field as the physical `vram_cached_kib`.
     assert_eq!(
         parsed["gpu_cache"]["logical_cached_bytes"],

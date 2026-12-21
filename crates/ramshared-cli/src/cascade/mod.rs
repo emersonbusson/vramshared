@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/cascade/mod.rs
-//! Orchestration of the zram→VRAM→VHDX cascade (SPEC §6.2–6.4). Runs as root.
+//! Orchestration of the zram→VRAM→VHDX cascade. Runs as root.
 //!
 //! **Anti-hang contract (invariant checkWSL freeze):**
 //! 1. **Never** kill `ramsharedd` while any managed swap (nbd/ublk/zram) is still
@@ -75,11 +75,11 @@ pub(crate) const ORIGIN_CONFIG_FILE: &str = "/etc/ramshared/origin.conf";
 /// reader's own (it predates the descriptor fix); it is named here so the
 /// check and the read enforce the same number.
 pub(in crate::cascade) const SEALED_ORIGIN_CONFIG_MAX_BYTES: u64 = 65_536;
-/// Host cascade sizing policy (DT-3), shared with `boot` and `resource_config`.
+/// Host cascade sizing policy, shared with `boot` and `resource_config`.
 pub(crate) const CASCADE_CONF_FILE: &str = "/etc/ramshared/cascade.conf";
 pub(in crate::cascade) const DEFAULT_PHYSICAL_CACHE_CAP_MIB: u64 = 1024;
 pub(in crate::cascade) const SUPERVISOR_STATUS_FILE: &str = "/run/ramshared/supervisor-state.json";
-pub(in crate::cascade) const CONTROL_STATUS_MAX_AGE_MS: u64 = 15_000;
+pub(crate) const CONTROL_STATUS_MAX_AGE_MS: u64 = 15_000;
 pub(in crate::cascade) const SUPERVISOR_ACTION_ERROR_MAX_BYTES: usize = 128 * 1024;
 pub(in crate::cascade) const SAFE_MODE_FILE: &str = "/var/lib/ramshared/safe-mode.json";
 // Guardian health/status locations are derived from the sealed selected-distro
@@ -179,15 +179,16 @@ mod sealed_identity;
 
 mod lifecycle;
 pub(in crate::cascade) use crate::release_coherence::observe_release_coherence;
+pub(crate) use lifecycle::CacheState;
 pub(in crate::cascade) use lifecycle::{
-    CacheState, CascadeSnapshot, ControlState, DemoteSnapshot, GuardianState, LifecycleView,
-    OriginState, TierSample, TopologyFacts, active_threshold_kib_from_env, derive_lifecycle,
+    CascadeSnapshot, ControlState, DemoteSnapshot, GuardianState, LifecycleView, OriginState,
+    TierSample, TopologyFacts, active_threshold_kib_from_env, derive_lifecycle,
     fallback_swap_occupancy_kib, overall_state, protection_reason, protection_state,
     render_status_json, status_ok,
 };
 
 /// Customer-mutation custody admission shared by every cascade mutation
-/// entrypoint (ITEM-6). Nested lifecycle calls borrow the already held guard.
+/// entrypoint. Nested lifecycle calls borrow the already held guard.
 mod mutation_guard;
 
 pub mod boot;
@@ -196,17 +197,17 @@ mod preparation_process;
 mod relay_health;
 
 /// The posture decision bound to the activation token (SPEC
-/// wsl2-transparent-tier-service DT-1..DT-3). Pure: no device is touched.
+/// wsl2-transparent-tier-service contract requirement..contract requirement). Pure: no device is touched.
 pub(crate) mod posture;
 
 /// Bounded readers for the runtime health documents and the additive
-/// `status --json` fragments (SPEC wsl2-transparent-tier-service ITEM-7).
+/// `status --json` fragments.
 mod health_documents;
 
 /// Verified root-published non-secret status summary for unprivileged `status`/`top` readers.
 pub(crate) mod root_status_cache;
 
-/// The boot-policy enablement effect (ITEM-6). Consumes the decided
+/// The boot-policy enablement effect. Consumes the decided
 /// [`crate::customer::service::BootPolicyPlan`] and changes only what a future
 /// boot may do; it never stops a live tier.
 pub(crate) mod boot_policy_effect;
@@ -262,21 +263,22 @@ pub(in crate::cascade) use sealed_origin::{
     control_plane_status_is_current, sealed_origin_test_fixture,
 };
 
+pub(crate) mod pooled_status;
 mod snapshot;
+pub(crate) use snapshot::cache_state_from_status;
 #[allow(unused_imports)]
 pub(in crate::cascade) use snapshot::{
     PressureGate, alloc_bound_kib, budget_record_and_headroom, cache_event_counters, cache_record,
-    cache_state_from_status, cache_unavailable_reason_from_status, device_basename,
-    gpu_budget_telemetry_invalid_or_stale, gpu_cache_telemetry_invalid_or_stale,
-    gpu_utilization_telemetry_invalid_or_stale, pressure_gate_from_snapshot, pressure_refusals,
-    stress_continuation_from_snapshot, stress_readiness_from_snapshot, topology_facts,
-    utilization_record,
+    cache_unavailable_reason_from_status, device_basename, gpu_budget_telemetry_invalid_or_stale,
+    gpu_cache_telemetry_invalid_or_stale, gpu_utilization_telemetry_invalid_or_stale,
+    pressure_gate_from_snapshot, pressure_refusals, stress_continuation_from_snapshot,
+    stress_readiness_from_snapshot, topology_facts, utilization_record,
 };
 pub use snapshot::{
     build_cascade_snapshot, stress_continuation, stress_readiness, writeback_posture_active,
 };
 
-mod status_view;
+pub(crate) mod status_view;
 pub use status_view::status;
 #[allow(unused_imports)]
 pub(in crate::cascade) use status_view::{
@@ -289,7 +291,7 @@ pub(crate) use status_view::{
     current_daemon_instance_id, preparation_is_off, status_json_document,
 };
 
-mod cascade_io;
+pub(crate) mod cascade_io;
 pub use boot::{BootConfig, BootError};
 pub use cascade_io::{
     down, down_plan, down_recover_released_peer, ensure_sealed_guardian_running,

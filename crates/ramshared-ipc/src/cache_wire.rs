@@ -6,7 +6,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-ipc/src/cache_wire.rs
 //! Bounded binary data-lane codec and mutual proof for pooled Hyper-V VRAM cache.
-//! SPEC: the protocol specification §DT-3, §DT-4.
 
 use std::io::{Read, Write};
 

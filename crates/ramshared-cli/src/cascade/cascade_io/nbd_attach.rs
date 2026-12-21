@@ -115,7 +115,7 @@ pub(super) struct NbdAttachConfig<'a> {
     pub(super) connections: u32,
     pub(super) swap_dev: &'a str,
     /// Whether the tier becomes a swap device. The writeback topology
-    /// (SPEC zram-writeback-vram-tier DT-1) makes the tier zram's
+    /// makes the tier zram's
     /// `backing_dev` instead: swapping it in would put the tier's own
     /// pages on the tier.
     pub(super) swap_the_tier: bool,
@@ -326,7 +326,7 @@ fn reconcile_uncertain_nbd_attach<R: CommandRunner>(
 ///   for a slice the server does not serve. An attach that omits `-N` is not a
 ///   shorthand for "the" export; it is a peer that named nothing, which the
 ///   server is right to refuse.
-/// - **memory-broker DT-14** — `-timeout 30` and never `-persist`. A dropped
+/// - **memory-broker contract requirement** — `-timeout 30` and never `-persist`. A dropped
 ///   server must fail the I/O instead of parking the kernel device in D-state,
 ///   and a reconnect must never silently re-bind a device the lifecycle no
 ///   longer owns.

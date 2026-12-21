@@ -17,7 +17,6 @@ use crate::readiness::{SurfaceSelection, TransportKind, capacity::effective_capa
 use ramshared_config::native_origin::identity_hash;
 use ramshared_tier::nbd_readiness::LowerTierSink;
 use ramshared_tier::nbd_readiness::minimum_lower_tier_bytes;
-use std::os::unix::fs::PermissionsExt;
 const GIB: u64 = 1 << 30;
 struct Fixture {
     plan: SetupPlan,
@@ -193,20 +192,8 @@ fn cache_apply_revalidates_every_member_and_lower_sink() {
 #[test]
 fn cache_apply_is_idempotent_and_refuses_stale_approval_or_held_generation() {
     use super::super::transition::{TransitionPaths, acquire_transition};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("local/tests/cache_issuer")
-        .join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = crate::budget_observer::tests::Fixture::new();
+    let root = directory.0.clone();
     let f = Fixture::new();
     let paths = TransitionPaths::under(&root);
     let guard = acquire_transition(OperationOwner::Setup, &paths).unwrap();
@@ -268,27 +255,14 @@ fn cache_apply_is_idempotent_and_refuses_stale_approval_or_held_generation() {
     assert!(previous(&guard).is_err());
     drop(guard);
     drop(held);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn cache_apply_with_lease_bundle_and_owner_refusals() {
     use super::super::transition::{TransitionPaths, acquire_transition};
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("local/tests/cache_issuer_host")
-        .join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = crate::budget_observer::tests::Fixture::new();
+    let root = directory.0.clone();
 
     // Sealed release bundle lookup via installed_daemon_at
     assert!(installed_daemon_at(Path::new("ramshared")).is_err());
@@ -535,5 +509,4 @@ fn cache_apply_with_lease_bundle_and_owner_refusals() {
     }
     drop(check_guard);
     drop(lease);
-    std::fs::remove_dir_all(root).unwrap();
 }

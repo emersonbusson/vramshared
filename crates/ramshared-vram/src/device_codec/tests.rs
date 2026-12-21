@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-vram/src/device_codec/tests.rs
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 use super::*;
 
 fn compressible_page(seed: u8) -> [u8; PAGE_BYTES] {
@@ -289,4 +289,97 @@ fn reference_codec_covers_trait_defaults_bounds_rollback_and_frame_cap() {
     );
     assert_eq!(rollback_tickets, [None, None]);
     assert_eq!(max_pool.logical_pages_cached(), 0);
+}
+
+#[test]
+fn bounded_lz4_matches_reference_and_epoch_exhaustion_retires_slots() {
+    let mut table = Box::new([0usize; 4096]);
+    let mut scratch = [0u8; PAGE_BYTES];
+    let mut decoded = [0u8; PAGE_BYTES];
+
+    // Corpus boundary cases: 0, 1, 12, 13, PAGE_BYTES, PAGE_BYTES + 1, truncated dst.
+    assert!(lz4_compress_into(&[], &mut table, &mut scratch).is_none());
+    assert!(lz4_compress_into(&[7u8; 1], &mut table, &mut scratch).is_none());
+    assert!(lz4_compress_into(&[7u8; 12], &mut table, &mut scratch).is_none());
+    assert!(lz4_compress_into(&[7u8; PAGE_BYTES + 1], &mut table, &mut scratch).is_none());
+    let zero_page = [0u8; PAGE_BYTES];
+    assert!(lz4_compress_into(&zero_page, &mut table, &mut []).is_none());
+    assert!(lz4_compress_into(&zero_page, &mut table, &mut [0u8; 4]).is_none());
+    let len13 = lz4_compress_into(&[0xAB; 13], &mut table, &mut scratch);
+    assert_eq!(len13, lz4_compress_block(&[0xAB; 13]).map(|v| v.len()));
+
+    // Deterministic 4,096-case property suite (seed 0x5A17D312): exact match with
+    // allocating reference encoder, cutoff <= 3071, round-trip decode, zero buffer growth.
+    let mut state = 0x5A17_D312u64;
+    let mut compressible_hits = 0usize;
+    let mut incompressible_hits = 0usize;
+    for case in 0..4096usize {
+        let mut page = [0u8; PAGE_BYTES];
+        let mode = case % 4;
+        for (i, byte) in page.iter_mut().enumerate() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = match mode {
+                0 => (state >> 56) as u8,                         // high-entropy random
+                1 => ((i / 32) ^ ((state >> 60) as usize)) as u8, // structured compressible
+                2 => {
+                    if i % 128 < 96 {
+                        (case & 0xFF) as u8
+                    } else {
+                        (state >> 48) as u8
+                    }
+                }
+                _ => ((i % 16) as u8).wrapping_add((case % 7) as u8),
+            };
+        }
+        let expected = lz4_compress_block(&page);
+        let actual = lz4_compress_into(&page, &mut table, &mut scratch);
+        match (expected, actual) {
+            (Some(exp), Some(len)) => {
+                compressible_hits += 1;
+                assert!(len <= LZ4_MAX_ENCODED_BYTES);
+                assert_eq!(&scratch[..len], exp.as_slice(), "case {case}");
+                lz4_decompress_block(&scratch[..len], &mut decoded).expect("decode must succeed");
+                assert_eq!(decoded, page, "roundtrip case {case}");
+                // Corrupting length or trailing token fails closed.
+                if len > 2 {
+                    assert!(lz4_decompress_block(&scratch[..len - 1], &mut decoded).is_err());
+                }
+            }
+            (None, None) => {
+                incompressible_hits += 1;
+            }
+            (exp, act) => panic!(
+                "cutoff mismatch on case {case}: exp={:?} act={:?}",
+                exp.map(|v| v.len()),
+                act
+            ),
+        }
+    }
+    assert!(compressible_hits > 1000 && incompressible_hits > 500);
+
+    // Epoch exhaustion retires slots permanently and refuses epoch wrap/reuse.
+    let mut pool = VramSlabPool::new(1).unwrap();
+    let t1 = pool.alloc_sub_slot(SlabClass::Raw4096).unwrap();
+    let mut t1_committed = t1;
+    pool.commit(
+        &mut t1_committed,
+        SlotEncoding::Raw,
+        PAGE_BYTES as u16,
+        0x1234,
+    )
+    .unwrap();
+    let meta_before = pool.known_total_metadata_bytes();
+    pool.set_next_epoch_for_test(u64::MAX);
+    // Invalidating at u64::MAX must retire the slot instead of wrapping epoch to 0.
+    assert!(pool.invalidate(&t1_committed));
+    assert_eq!(pool.logical_pages_cached(), 0);
+    assert!(pool.lookup(&t1_committed).is_err());
+    // Metadata map must not grow on exhaustion retirement.
+    assert_eq!(pool.known_total_metadata_bytes(), meta_before);
+    // Re-allocating after the single frame retired with exhausted epoch must fail closed!
+    let err = pool.alloc_sub_slot(SlabClass::Raw4096).unwrap_err();
+    assert!(matches!(
+        err,
+        SlabError::Overflow | SlabError::FrameOutOfRange
+    ));
 }

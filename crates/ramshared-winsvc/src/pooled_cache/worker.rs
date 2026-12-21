@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/pooled_cache/worker.rs
 //! Isolated host GPU cache worker slot custody, generation fencing, and quarantine.
-//! SPEC: the protocol specification §DT-7, §DT-9.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -131,7 +130,7 @@ impl<B: GpuWorkerBackend> OwnedGpuWorker<B> {
             .map(|since| now.saturating_duration_since(since))
     }
 
-    /// Quarantine the worker on timeout/hang; credits stay charged until context exit (DT-9).
+    /// Quarantine the worker on timeout/hang; credits stay charged until context exit.
     pub fn quarantine(&mut self, now: Instant) {
         if !self.quarantined {
             self.quarantined = true;
@@ -219,7 +218,7 @@ impl<B: GpuWorkerBackend> OwnedGpuWorker<B> {
             return Err(fault);
         }
         if crc32c(dst) != expected_crc {
-            // Poison-pill invalidation before fallback (KRYPTON-15 / DT-9).
+            // Poison-pill invalidation before fallback (KRYPTON-15 / contract requirement).
             self.index.remove(&key);
             self.slots[slot_idx].key = None;
             self.slots[slot_idx].needs_scrub = true;
@@ -266,7 +265,7 @@ impl<B: GpuWorkerBackend> OwnedGpuWorker<B> {
         summary
     }
 
-    /// Reclaim up to `target_bytes` of lower-priority guest slots for WSL2 demand (DT-8).
+    /// Reclaim up to `target_bytes` of lower-priority guest slots for WSL2 demand.
     pub fn evict_role_bytes(
         &mut self,
         role: CacheGuestRole,

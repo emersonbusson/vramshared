@@ -8,7 +8,7 @@ Source: https://github.com/emersonbusson/vramshared
 File: drivers/windows/ramshared/ramshared.vcxproj
 -->
 <!--
-  RamShared StorPort virtual miniport — WDK/EWDK build surface (SPEC ITEM-5 / H4 / DT-14).
+  RamShared StorPort virtual miniport — WDK/EWDK build surface.
   Open with Visual Studio + WDK or EWDK command prompt:
     msbuild ramshared.vcxproj /p:Configuration=Release /p:Platform=x64
   TreatWarningAsError + /W4 /WX required.

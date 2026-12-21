@@ -336,9 +336,17 @@ fn pressure_release_recovers_real_candidate_under_live_supervisor() {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         let now = crate::control_requests::unix_time_ms().unwrap();
-        let allowed = workers.pressure_recovery_allowed(&daemon, now);
+        let pressure_allows_launch = workers.pressure_recovery_allowed(&daemon, now);
         let authority = workers.startup_authority(&daemon, None);
-        workers.recover_with_authority(&mut starter, &backend, allowed, authority);
+        workers.recover_with_authority(
+            &mut starter,
+            &backend,
+            crate::worker_recovery::RecoveryAdmission {
+                host_authorized: true,
+                pressure_allows_launch,
+            },
+            authority,
+        );
         workers.finish_pressure_recovery_if_active(&backend);
         read.fill(0);
         nbd_request(&mut nbd, 0, &mut read);

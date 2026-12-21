@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/pooled_cache.rs
 //! Dual-guest pooled VRAM read-cache supervisor, bounded queues, and scheduling.
-//! SPEC: the protocol specification §DT-3, §DT-8, §DT-10, §DT-11.
 
 pub mod allocation;
 pub mod cuda_backend;
@@ -160,7 +159,7 @@ impl<B: GpuWorkerBackend> PoolSupervisor<B> {
     }
 
     /// Associate a dynamically observed WSL2 runtime ID when no WSL2 session is active
-    /// and the candidate does not collide with the enrolled secondary guest VM GUID (DT-3).
+    /// and the candidate does not collide with the enrolled secondary guest VM GUID.
     pub fn bind_dynamic_wsl_runtime_id(
         &mut self,
         runtime_id: [u8; 16],
@@ -498,7 +497,7 @@ impl<B: GpuWorkerBackend> PoolSupervisor<B> {
         now: Instant,
     ) -> ScheduledReply {
         let wsl_waiting = !self.wsl.lookups.is_empty() || !self.wsl.offers.is_empty();
-        // Evict secondary lending before growing WSL2 when WSL2 asks for capacity (DT-8).
+        // Evict secondary lending before growing WSL2 when WSL2 asks for capacity.
         if role == CacheGuestRole::Wsl2
             && self.admission.charged_for(CacheGuestRole::SecondaryGuest) > 0
         {

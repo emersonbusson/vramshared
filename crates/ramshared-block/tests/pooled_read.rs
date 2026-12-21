@@ -73,8 +73,10 @@ struct MockPooledClient {
     pages: Mutex<HashMap<(u64, u64, u64), [u8; POOLED_PAGE_BYTES]>>,
     fault: Mutex<FaultMode>,
     accept_offers: AtomicBool,
+    transport_closed: AtomicBool,
     poisoned_epochs: Mutex<Vec<u64>>,
     lookup_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+    close_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl MockPooledClient {
@@ -83,8 +85,10 @@ impl MockPooledClient {
             pages: Mutex::new(HashMap::new()),
             fault: Mutex::new(FaultMode::Normal),
             accept_offers: AtomicBool::new(true),
+            transport_closed: AtomicBool::new(false),
             poisoned_epochs: Mutex::new(Vec::new()),
             lookup_hook: Mutex::new(None),
+            close_hook: Mutex::new(None),
         }
     }
 }
@@ -172,7 +176,43 @@ impl PooledCacheClient for SharedClient {
 
     fn close_poisoned(&self, epoch: u64) {
         self.0.poisoned_epochs.lock().unwrap().push(epoch);
+        if let Some(hook) = self.0.close_hook.lock().unwrap().take() {
+            hook();
+        }
     }
+
+    fn is_transport_closed(&self) -> bool {
+        self.0.transport_closed.load(Ordering::Acquire)
+    }
+}
+
+#[test]
+fn pooled_offer_closure_retires_once_and_preserves_origin() {
+    let origin = SharedOrigin(Arc::new(MemOrigin::new(16 * 1024)));
+    let client = SharedClient(Arc::new(MockPooledClient::new()));
+    let backend = AuthoritativeOriginBackend::new(origin, DisabledCache, 16 * 1024, 4096)
+        .unwrap()
+        .with_pooled_read(PooledReadState::new(19, client.clone()));
+    let data = [0x2a; POOLED_PAGE_BYTES];
+    backend.write_at(0, &data).unwrap();
+    let mut out = [0; POOLED_PAGE_BYTES];
+    client.0.accept_offers.store(false, Ordering::Release);
+    backend.read_at(0, &mut out).unwrap();
+    assert_eq!(out, data);
+    let state = backend.pooled_read().unwrap();
+    assert_eq!(
+        state.active_epoch(),
+        19,
+        "an ordinary offer refusal keeps the lease"
+    );
+    client.0.transport_closed.store(true, Ordering::Release);
+    for _ in 0..2 {
+        backend.read_at(0, &mut out).unwrap();
+        assert_eq!(out, data);
+    }
+    assert_eq!(state.active_epoch(), 0);
+    assert_eq!(state.telemetry().quarantined_slots, 0);
+    assert_eq!(*client.0.poisoned_epochs.lock().unwrap(), vec![19]);
 }
 
 #[test]
@@ -463,6 +503,18 @@ fn authoritative_origin_trait_delegation_telemetry_and_offer_slot_saturation() {
     assert!(failing.write_at(0, &page_a).is_err());
     assert!(failing.flush().is_err());
 
+    let pooled_failing =
+        AuthoritativeOriginBackend::new(FailingOrigin, DisabledCache, 64 * 1024, 4096)
+            .unwrap()
+            .with_pooled_read(PooledReadState::new(
+                19,
+                SharedClient(Arc::new(MockPooledClient::new())),
+            ));
+    assert!(pooled_failing.read_at(0, &mut read_buf).is_err());
+    let failed_read = pooled_failing.pooled_read().unwrap().telemetry();
+    assert_eq!(failed_read.origin_fallbacks, 0);
+    assert_eq!(failed_read.origin_fallback_bytes, 0);
+
     // 3. Failing BestEffortCache triggers clean origin fallback and cache unavailability.
     struct FailingCache;
     impl BestEffortCache for FailingCache {
@@ -585,6 +637,36 @@ fn authoritative_origin_trait_delegation_telemetry_and_offer_slot_saturation() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+#[test]
+fn pooled_origin_bytes_count_complete_wide_and_page_reads() {
+    let wide_bytes = 256 * 1024;
+    let origin = SharedOrigin(Arc::new(MemOrigin::new(wide_bytes)));
+    let client = SharedClient(Arc::new(MockPooledClient::new()));
+    let backend = AuthoritativeOriginBackend::new(origin, DisabledCache, wide_bytes as u64, 4096)
+        .unwrap()
+        .with_pooled_read(PooledReadState::new(19, client));
+    let data = [0x2a; POOLED_PAGE_BYTES];
+    backend.write_at(0, &data).unwrap();
+
+    let mut wide = vec![0; wide_bytes];
+    backend.read_at(0, &mut wide).unwrap();
+    assert_eq!(&wide[..POOLED_PAGE_BYTES], &data);
+    let mut page = [0; POOLED_PAGE_BYTES];
+    backend.read_at(0, &mut page).unwrap();
+    assert_eq!(page, data);
+    backend.read_at(0, &mut page).unwrap();
+    assert_eq!(page, data);
+    assert!(backend.read_at(wide_bytes as u64, &mut page).is_err());
+
+    let telemetry = backend.pooled_read().unwrap().telemetry();
+    assert_eq!(telemetry.hits, 1);
+    assert_eq!(telemetry.origin_fallbacks, 2);
+    assert_eq!(
+        telemetry.origin_fallback_bytes,
+        (wide_bytes + POOLED_PAGE_BYTES) as u64
+    );
 }
 
 #[test]
@@ -753,4 +835,49 @@ fn pooled_offer_transport_close_retires_epoch_and_rebind_restores_hits_cleanly()
     backend.read_at(0, &mut out).unwrap();
     backend.read_at(0, &mut out).unwrap();
     assert_eq!(pooled.telemetry().hits, 2);
+}
+
+#[test]
+fn retirement_during_old_client_close_cannot_resurrect_a_detached_epoch() {
+    let old = SharedClient(Arc::new(MockPooledClient::new()));
+    let pooled = Arc::new(PooledReadState::new(11, old.clone()));
+    let weak = Arc::downgrade(&pooled);
+    *old.0.close_hook.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade().unwrap().retire_epoch();
+    }));
+    let next = SharedClient(Arc::new(MockPooledClient::new()));
+    let installed = pooled.rebind_client(12, next.clone());
+    assert_eq!(pooled.active_epoch(), 0);
+    assert!(!installed);
+    assert_eq!(*next.0.poisoned_epochs.lock().unwrap(), [12]);
+    assert!(pooled.rebind_client(13, SharedClient(Arc::new(MockPooledClient::new()))));
+    assert_eq!(pooled.active_epoch(), 13);
+}
+
+#[test]
+fn pooled_reconnect_preserves_the_two_millisecond_lookup_budget() {
+    assert_eq!(
+        ramshared_block::isolated_origin::DEFAULT_POOLED_LOOKUP_BUDGET,
+        Duration::from_millis(2)
+    );
+}
+
+#[test]
+fn reconnect_fences_a_late_handshake_across_epoch_reuse() {
+    let pool = PooledReadState::new_retired();
+    let first = pool.retired_incarnation().unwrap();
+    let client = || SharedClient(Arc::new(MockPooledClient::new()));
+    assert!(!pool.reconnect_if_unchanged(first, 0, client()));
+    let winner = client();
+    assert!(pool.reconnect_if_unchanged(first, 8, winner.clone()));
+    assert!(pool.retired_incarnation().is_none());
+    assert!(!pool.reconnect_if_unchanged(first, 9, client()));
+    assert!(winner.0.poisoned_epochs.lock().unwrap().is_empty());
+    assert_eq!(pool.active_epoch(), 8);
+    pool.retire_epoch();
+    assert!(!pool.reconnect_if_unchanged(first, 8, client()));
+    let next = pool.retired_incarnation().unwrap();
+    assert_ne!(first, next);
+    assert!(pool.reconnect_if_unchanged(next, 8, client()));
+    assert_eq!(pool.active_epoch(), 8);
 }

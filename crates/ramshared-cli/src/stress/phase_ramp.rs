@@ -37,7 +37,6 @@ use super::measure::{
 use super::model::{GpuCacheRunTelemetry, WaveSummary};
 use super::runner::StressEnvironment;
 use super::waves::{STRESS_PAGE_BYTES, chunk_sha256, fill_page_for_profile, tier2_target_met};
-#[cfg(test)]
 pub(super) use super::waves::{fill_deterministic_compressible_page, verify_sampled_chunk_pages};
 use super::{
     BARE_METAL_MULTI_TIER_FLOOR_MB, CASCADE_RAMP_LIMIT_PCT, MIN_ALLOCATION_STEP_KIB,

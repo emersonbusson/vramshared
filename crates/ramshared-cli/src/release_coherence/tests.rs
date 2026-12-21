@@ -609,7 +609,7 @@ fn joint_move_names_a_unit_that_did_not_come_back() {
 }
 
 /// The effect surface has no force. A unit that will not stop is left
-/// running and named — never escalated into (SPEC DT-7).
+/// running and named — never escalated into.
 #[test]
 fn joint_move_does_not_escalate_when_a_unit_will_not_stop() {
     let plan = JointMovePlan {

@@ -85,6 +85,7 @@ fn compressed_oversize_update_splits_and_raw_compressed_entry_roundtrips_with_cr
             address: SlabSpan {
                 slab_index: raw_addr.slab_index,
                 span: valid_span,
+                generation: raw_addr.generation,
             },
         },
     });
@@ -113,6 +114,7 @@ fn compressed_oversize_update_splits_and_raw_compressed_entry_roundtrips_with_cr
             address: SlabSpan {
                 slab_index: 999,
                 span: valid_span,
+                generation: 1,
             },
         },
     });

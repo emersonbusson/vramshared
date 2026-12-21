@@ -97,7 +97,7 @@ fn starting_writeback_daemon(fixture: &TestDir) -> PathBuf {
         )
 }
 
-/// SPEC zram-writeback-vram-tier DT-1/DT-2: the writeback mode makes
+/// design contract contract requirement/contract requirement: the writeback mode makes
 /// the tier zram's `backing_dev` and keeps the tier out of the swap
 /// table. The zram is bound after the attach (the tier device must
 /// exist first) and the spill pump travels with the daemon's spawn.
@@ -118,7 +118,7 @@ fn zram_writeback_mode_writes_backing_dev_once_and_keeps_overflow_swap() {
     let socket = paths.socket.to_string_lossy().into_owned();
     // The writeback mode's order: the tier must exist before zram can
     // be bound to it, so the attach comes first and the zram's setup
-    // follows (DT-1/DT-2).
+    // follows.
     let runner = ScriptedRunner::new(vec![
         (
             "modprobe nbd nbds_max=1 max_part=0".into(),
@@ -207,7 +207,7 @@ fn zram_writeback_mode_writes_backing_dev_once_and_keeps_overflow_swap() {
 }
 
 /// The pump's configuration travels with the daemon's spawn: the daemon
-/// owns the kernel-side writeback of the tier's cold pages (SPEC DT-8).
+/// owns the kernel-side writeback of the tier's cold pages.
 #[test]
 fn the_writeback_mode_spawns_the_daemon_with_the_spill_pump() {
     let command = build_daemon_command(
@@ -684,6 +684,244 @@ fn bounded_daemon_log_rotates_oversized_file_and_refuses_symlinks() {
     }
     assert_eq!(fs::read_to_string(&target).expect("read target"), "keep\n");
     assert_eq!(fs::read_to_string(&fb2).expect("read fb2"), "safe-fb\n");
+}
+
+#[test]
+fn stack_requires_positive_readback_and_keeps_backing_on_residual_page() {
+    use std::time::Duration;
+
+    use crate::cascade::cascade_io::stack_budget::{
+        FreshMemory, StackRequest, admit, worst_case_zram_bytes,
+    };
+    use crate::runtime::host_memory::{
+        HostObservationError, observe_host_with, parse_windows_host_memory_json,
+        validate_executable_path,
+    };
+    use crate::runtime::zram_sysfs::ZramSysfs;
+    use ramshared_tier::memory_headroom::{
+        CgroupIdentity, CgroupSample, HostSample, HostScope, MemorySample,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    let now = 20_000u64;
+
+    let ok_host = HostSample {
+        physical: MemorySample {
+            total_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+            sampled_at_unix_ms: now - 500,
+        },
+        commit_total_bytes: 8 * GIB,
+        commit_limit_bytes: 20 * GIB,
+    };
+    let ok_mem = FreshMemory {
+        guest: MemorySample {
+            total_bytes: 12 * GIB,
+            available_bytes: 6 * GIB,
+            sampled_at_unix_ms: now - 500,
+        },
+        host: HostScope::Wsl(ok_host),
+        cgroups: Some(vec![CgroupSample {
+            identity: CgroupIdentity {
+                device: 1,
+                inode: 1,
+            },
+            limit_bytes: Some(10 * GIB),
+            current_bytes: Some(2 * GIB),
+            sampled_at_unix_ms: now - 500,
+        }]),
+        now_unix_ms: now,
+    };
+    let ok_req = StackRequest {
+        host_policy_floor_bytes: 2 * GIB,
+        guest_pending_bytes: 128 * MIB,
+        host_pending_bytes: 128 * MIB,
+        fixed_costs_bytes: 64 * MIB,
+        approved_increment_bytes: 4 * GIB,
+        page_size_bytes: 4096,
+        logical_zram_bytes: GIB,
+        backing_free_bytes: 2 * GIB,
+        teardown_safe_capacity_bytes: 2 * GIB,
+    };
+
+    // 1. Positive admission under proven fresh guest + host physical + commit + cgroup headroom.
+    let limits = admit(&ok_mem, &ok_req).expect("proven bound admits bounded stack");
+    assert!(limits.mem_limit_bytes > 0);
+    assert_eq!(limits.mem_limit_bytes % 4096, 0);
+    assert!(limits.worst_case_storage_bytes <= limits.mem_limit_bytes);
+    assert_eq!(
+        limits.worst_case_storage_bytes,
+        worst_case_zram_bytes(GIB).expect("worst case")
+    );
+
+    // 2. Refuse exhausted Windows commit despite abundant physical RAM!
+    let mut commit_exhausted = ok_mem.clone();
+    commit_exhausted.host = HostScope::Wsl(HostSample {
+        commit_total_bytes: 19 * GIB,
+        commit_limit_bytes: 20 * GIB,
+        ..ok_host
+    });
+    assert!(admit(&commit_exhausted, &ok_req).is_err());
+
+    // 3. Refuse missing cgroup/host observation, stale sample, tight cgroup, oversized worst-case,
+    //    insufficient backing/teardown capacity, and invalid request sizes.
+    let mut missing_cg = ok_mem.clone();
+    missing_cg.cgroups = None;
+    assert!(admit(&missing_cg, &ok_req).is_err());
+
+    let mut stale = ok_mem.clone();
+    stale.guest.sampled_at_unix_ms = now - 6_000;
+    assert!(admit(&stale, &ok_req).is_err());
+
+    let mut tight_cg = ok_mem.clone();
+    tight_cg.cgroups = Some(vec![CgroupSample {
+        identity: CgroupIdentity {
+            device: 1,
+            inode: 1,
+        },
+        limit_bytes: Some(2 * GIB),
+        current_bytes: Some(2 * GIB - 16 * MIB),
+        sampled_at_unix_ms: now - 100,
+    }]);
+    assert!(admit(&tight_cg, &ok_req).is_err());
+
+    let mut huge_zram = ok_req;
+    huge_zram.logical_zram_bytes = 4 * GIB;
+    assert!(admit(&ok_mem, &huge_zram).is_err());
+
+    let mut low_backing = ok_req;
+    low_backing.backing_free_bytes = 512 * MIB;
+    assert!(admit(&ok_mem, &low_backing).is_err());
+
+    let mut bad_req = ok_req;
+    bad_req.page_size_bytes = 3000;
+    assert!(admit(&ok_mem, &bad_req).is_err());
+    assert!(worst_case_zram_bytes(u64::MAX).is_err());
+    let mut ovf_guest = ok_req;
+    ovf_guest.guest_pending_bytes = u64::MAX;
+    assert!(admit(&ok_mem, &ovf_guest).is_err());
+    let mut ovf_host = ok_req;
+    ovf_host.host_pending_bytes = u64::MAX;
+    assert!(admit(&ok_mem, &ovf_host).is_err());
+    let mut zero_round = ok_req;
+    zero_round.page_size_bytes = 64 * MIB;
+    zero_round.approved_increment_bytes = 64 * MIB + 1024;
+    zero_round.fixed_costs_bytes = 64 * MIB;
+    assert!(admit(&ok_mem, &zero_round).is_err());
+
+    // 4. Positive ZramSysfs::set_mem_limit write + readback; zero refused.
+    let fixture = TestDir::new();
+    let zdir = fixture.path.join("zram7");
+    fs::create_dir_all(&zdir).expect("create zram7 sysfs");
+    fs::write(zdir.join("mem_limit"), "0\n").expect("seed mem_limit");
+    let sysfs = ZramSysfs::open_root(&fixture.path, 7).expect("open zram7 sysfs");
+    assert!(sysfs.set_mem_limit(0).is_err());
+    let observed = sysfs
+        .set_mem_limit(limits.mem_limit_bytes)
+        .expect("positive mem_limit write and readback");
+    assert_eq!(observed, limits.mem_limit_bytes);
+    assert_eq!(
+        fs::read_to_string(zdir.join("mem_limit"))
+            .expect("read mem_limit")
+            .trim(),
+        limits.mem_limit_bytes.to_string()
+    );
+    assert!(ZramSysfs::open_root(&fixture.path, 99).is_err());
+    // Symlinked mem_limit fails closed without writing target.
+    let linked_dir = fixture.path.join("zram8");
+    fs::create_dir_all(&linked_dir).expect("create zram8");
+    let link_target = fixture.path.join("unrelated");
+    fs::write(&link_target, "0\n").expect("seed unrelated");
+    std::os::unix::fs::symlink(&link_target, linked_dir.join("mem_limit")).expect("symlink");
+    let sysfs8 = ZramSysfs::open_root(&fixture.path, 8).expect("open zram8");
+    assert!(sysfs8.set_mem_limit(4096).is_err());
+
+    // 5. Host memory JSON parser, executable custody, and bounded 1-retry deadline.
+    let json = format!(
+        "{{\"total_bytes\":{},\"available_bytes\":{},\"commit_total_bytes\":{},\"commit_limit_bytes\":{}}}",
+        16 * GIB,
+        8 * GIB,
+        8 * GIB,
+        20 * GIB
+    );
+    let parsed_host = parse_windows_host_memory_json(json.as_bytes(), now - 100, now)
+        .expect("parse valid host sample");
+    assert_eq!(parsed_host.physical.total_bytes, 16 * GIB);
+    assert!(parse_windows_host_memory_json(b"{}", now - 100, now).is_none());
+    assert!(parse_windows_host_memory_json(json.as_bytes(), 0, now).is_none());
+    assert!(parse_windows_host_memory_json(json.as_bytes(), now + 1, now).is_none());
+    assert!(parse_windows_host_memory_json(&vec![b' '; 5000], now - 100, now).is_none());
+    assert!(validate_executable_path(Path::new("/tmp/fake-powershell")).is_err());
+    assert!(validate_executable_path(Path::new("relative/powershell.exe")).is_err());
+    let _ = validate_executable_path(Path::new(crate::runtime::host_memory::POWERSHELL_BIN));
+    let bad_avail = br#"{"total_bytes":100,"available_bytes":200,"commit_total_bytes":10,"commit_limit_bytes":100}"#;
+    assert!(parse_windows_host_memory_json(bad_avail, now - 10, now).is_none());
+    let bad_commit = br#"{"total_bytes":100,"available_bytes":50,"commit_total_bytes":200,"commit_limit_bytes":100}"#;
+    assert!(parse_windows_host_memory_json(bad_commit, now - 10, now).is_none());
+    // Two slow probes both exceed fresh_cap -> DeadlineExceeded.
+    assert_eq!(
+        observe_host_with(Instant::now() + Duration::from_secs(2), |_| Ok((
+            ok_host,
+            Duration::from_secs(5)
+        ))),
+        Err(HostObservationError::DeadlineExceeded)
+    );
+    assert!(
+        !HostObservationError::UnsupportedPlatform
+            .to_string()
+            .is_empty()
+    );
+    assert!(
+        !HostObservationError::UnverifiableExecutable
+            .to_string()
+            .is_empty()
+    );
+    assert!(
+        !HostObservationError::DeadlineExceeded
+            .to_string()
+            .is_empty()
+    );
+    assert!(!HostObservationError::ProbeFailed.to_string().is_empty());
+    assert!(!HostObservationError::MalformedSample.to_string().is_empty());
+
+    let mut attempts = 0usize;
+    let warmed = observe_host_with(Instant::now() + Duration::from_secs(2), |_| {
+        attempts += 1;
+        let elapsed = if attempts == 1 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(100)
+        };
+        Ok((ok_host, elapsed))
+    })
+    .expect("warm retry succeeds inside deadline");
+    assert_eq!(attempts, 2);
+    assert_eq!(warmed.commit_limit_bytes, 20 * GIB);
+    assert_eq!(
+        observe_host_with(Instant::now() - Duration::from_millis(1), |_| Ok((
+            ok_host,
+            Duration::ZERO
+        ))),
+        Err(HostObservationError::DeadlineExceeded)
+    );
+
+    // 6. Residual page refusal preserves backing device without detach!
+    let nbd = bound_device_fixture("/dev/nbd0", ManagedDeviceKind::Nbd);
+    let zram = bound_device_fixture("/dev/zram1", ManagedDeviceKind::Zram);
+    let binding = lifecycle_binding_fixture(vec![nbd.clone(), zram.clone()]);
+    let swaps = parse_proc_swaps(
+        "Filename Type Size Used Priority\n/dev/nbd0 partition 1024 4 100\n/dev/zram1 partition 512 4 200\n",
+    )
+    .expect("residual page swap fixture");
+    let plan = plan_nbd_lifecycle(&binding, &swaps, &[nbd, zram]).expect("plan");
+    let executor = RecordingNbdLifecycleExecutor::new(true);
+    assert!(execute_nbd_lifecycle_plan(&plan, &executor).is_err());
+    assert_eq!(
+        executor.calls(),
+        vec!["swapoff /dev/nbd0"],
+        "residual page swapoff refusal must never detach NBD or reset zram"
+    );
 }
 
 #[test]

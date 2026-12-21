@@ -23,7 +23,7 @@ fn authority_lease(now_ms: u64, ttl_ms: u64) -> LeaseToken {
     }
 }
 
-/// ITEM-3: lease loss denies cache admission while the verified origin
+/// verification item: lease loss denies cache admission while the verified origin
 /// path stays available. Failure would be cache accepted without a live
 /// lease, or origin I/O refused while the origin identity is intact.
 #[test]
@@ -85,7 +85,7 @@ fn lease_expiry_revokes_cache_and_keeps_verified_origin() {
     );
 }
 
-/// RF-3 / matrix: a vsock disconnect triggers safe mode and fails cache
+/// contract requirement / matrix: a vsock disconnect triggers safe mode and fails cache
 /// admission closed while the verified origin path remains.
 #[test]
 fn vsock_disconnect_triggers_safe_mode() {
@@ -128,7 +128,7 @@ fn vsock_disconnect_triggers_safe_mode() {
     );
 }
 
-/// SPEC native-vsock ITEM-3 / DT-9: the production composition without a
+/// SPEC native-vsock verification item / contract requirement: the production composition without a
 /// reachable peer is `origin_only` — the cache is refused and the verified
 /// origin path stays available. This is the live face on a host with no
 /// Windows vsock peer.
@@ -146,7 +146,7 @@ fn control_plane_composition_without_a_peer_is_origin_only() {
         let authority = admission.authority.lock().expect("authority");
         assert!(
             authority.admit_cache(unix_time_ms().unwrap_or(0)).is_err(),
-            "DT-9: no peer means no cache admission"
+            "contract requirement: no peer means no cache admission"
         );
         assert!(
             authority.origin().is_some(),
@@ -172,7 +172,7 @@ fn control_plane_composition_without_a_peer_is_origin_only() {
             .expect("authority")
             .admit_origin_io()
             .is_ok(),
-        "the verified origin stays available (RF-3)"
+        "the verified origin stays available"
     );
 }
 
@@ -218,7 +218,7 @@ fn composed_cache_admission_follows_the_authority() {
     assert!(admission.admit_cache().is_err());
 }
 
-/// RF-6 / matrix: a connection failure never grants a lease. There is no
+/// contract requirement / matrix: a connection failure never grants a lease. There is no
 /// file fallback that could mint authority after a failed connect.
 #[test]
 fn connection_failure_never_grants_lease() {
@@ -255,7 +255,7 @@ fn connection_failure_never_grants_lease() {
     assert_eq!(granted.expect("connected mint succeeds").lease_id, 7);
 }
 
-/// ITEM-3 companion: losing the origin identity blocks every I/O path.
+/// verification item companion: losing the origin identity blocks every I/O path.
 #[test]
 fn origin_identity_loss_blocks_io() {
     let now_ms = 42u64;
@@ -401,7 +401,7 @@ fn the_guest_re_opens_its_accept_window_until_a_lease_is_minted() {
 
 #[test]
 fn permanent_fallback_is_noted_once() {
-    // SPEC swap-drain-safety RF-8: the fallback announcement is a transition,
+    // design contract contract requirement: the fallback announcement is a transition,
     // not per-job traffic. One note per dead-worker episode.
     let (_backend, mut runtime, _starter) = respawn_fixture(true, true);
     assert!(note_permanent_fallback(&mut runtime));
@@ -414,7 +414,7 @@ fn permanent_fallback_is_noted_once() {
 
 #[test]
 fn pressure_release_runs_only_while_serving() {
-    // SPEC swap-drain-safety RF-9: a release is an act on a serving cache.
+    // design contract contract requirement: a release is an act on a serving cache.
     // Once off, there is nothing to revoke and nothing to announce.
     assert!(matches!(
         OriginCacheState::Active,
@@ -440,7 +440,7 @@ fn pressure_release_runs_only_while_serving() {
 
 #[test]
 fn origin_probe_is_rate_limited() {
-    // SPEC swap-drain-safety RF-10: the recovery probe reads a block and
+    // design contract contract requirement: the recovery probe reads a block and
     // fsyncs it; on the per-job path that is an fsync per NBD request.
     let interval = std::time::Duration::from_secs(1);
     let mut last: Option<std::time::Instant> = None;

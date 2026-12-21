@@ -5,8 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-block/src/gpu_cache_worker/slab_pages.rs
 //! Page-indexed normal I/O over the device slab codec.
-use std::io::Write;
-
 use super::*;
 use ramshared_vram::device_codec::{CodecError, MAX_BATCH_PAGES, PAGE_BYTES, PageDecodeStatus};
 
@@ -157,7 +155,8 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                     bridge.invalidate_ticket(ticket);
                 }
                 if matches!(result, Err(CodecError::DeadlineExceeded)) {
-                    self.disable_after_codec_deadline("compression");
+                    self.compressed.note_codec_timeout();
+                    self.disabled = true;
                 }
                 self.invalidate_device_pages(offset, end);
                 return false;
@@ -177,20 +176,6 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         true
     }
 
-    pub(super) fn disable_after_codec_deadline(&mut self, operation: &'static str) {
-        self.compressed.note_codec_timeout();
-        if self.disabled {
-            return;
-        }
-        self.disabled = true;
-        // The worker can exit before its next telemetry heartbeat.
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "[ramsharedd] GPU worker codec deadline exceeded: operation={operation} pid={}",
-            std::process::id()
-        );
-    }
-
     pub(super) fn read_device_pages(&mut self, offset: u64, len: usize) -> Option<Vec<u8>> {
         if self.device_codec_reservation == 0
             || !offset.is_multiple_of(PAGE_BYTES as u64)
@@ -199,37 +184,74 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         {
             return None;
         }
+        let mut out = vec![0u8; len];
+        self.read_device_pages_into(offset, &mut out).then_some(out)
+    }
+
+    /// Reads device-compressed pages directly into caller-owned bounded storage
+    /// using fixed stack scratch arrays per batch (no per-read ticket vector).
+    pub(super) fn read_device_pages_into(&mut self, offset: u64, dst: &mut [u8]) -> bool {
+        if self.device_codec_reservation == 0
+            || !offset.is_multiple_of(PAGE_BYTES as u64)
+            || !dst.len().is_multiple_of(PAGE_BYTES)
+            || dst.is_empty()
+        {
+            return false;
+        }
+        let total_pages = dst.len() / PAGE_BYTES;
         let first = offset / PAGE_BYTES as u64;
-        let tickets: Vec<_> = (0..len / PAGE_BYTES)
-            .map(|i| self.slab_pages.get(&(first + i as u64)).cloned())
-            .collect::<Option<_>>()?;
-        let bridge = self.slab_bridge.as_mut()?;
-        let mut result = Vec::with_capacity(len);
-        for (batch_index, batch) in tickets.chunks(MAX_BATCH_PAGES).enumerate() {
-            let mut pages = vec![[0; PAGE_BYTES]; batch.len()];
-            let mut status = vec![PageDecodeStatus::InvalidTicket; batch.len()];
-            if let Err(error) = bridge.recover_batch(batch, &mut pages, &mut status, |_| {
-                Err("origin fallback required".into())
-            }) {
-                for (index, ticket) in batch.iter().enumerate() {
-                    if bridge.pool().lookup(ticket).is_err() {
-                        let page = first + (batch_index * MAX_BATCH_PAGES + index) as u64;
-                        self.slab_pages.remove(&page);
-                        self.slab_frame_pages.remove(&(ticket.frame_idx, page));
+        for i in 0..total_pages {
+            if !self.slab_pages.contains_key(&(first + i as u64)) {
+                return false;
+            }
+        }
+        let mut written = 0usize;
+        let mut batch_start = 0usize;
+        while batch_start < total_pages {
+            let count = (total_pages - batch_start).min(MAX_BATCH_PAGES);
+            let mut batch_tickets = Vec::with_capacity(count);
+            for i in 0..count {
+                let page_key = first + (batch_start + i) as u64;
+                let Some(ticket) = self.slab_pages.get(&page_key).copied() else {
+                    return false;
+                };
+                batch_tickets.push(ticket);
+            }
+            let mut pages = vec![[0u8; PAGE_BYTES]; count];
+            let mut status = [PageDecodeStatus::InvalidTicket; MAX_BATCH_PAGES];
+            let recover_res = {
+                let Some(bridge) = self.slab_bridge.as_mut() else {
+                    return false;
+                };
+                bridge.recover_batch(&batch_tickets, &mut pages, &mut status[..count], |_| {
+                    Err("origin fallback required".into())
+                })
+            };
+            if let Err(error) = recover_res {
+                if let Some(bridge) = self.slab_bridge.as_ref() {
+                    for (index, ticket) in batch_tickets.iter().enumerate() {
+                        if bridge.pool().lookup(ticket).is_err() {
+                            let page = first + (batch_start + index) as u64;
+                            self.slab_pages.remove(&page);
+                            self.slab_frame_pages.remove(&(ticket.frame_idx, page));
+                        }
                     }
                 }
                 if matches!(error, CodecError::DeadlineExceeded) {
-                    self.disable_after_codec_deadline("decompression");
+                    self.compressed.note_codec_timeout();
+                    self.disabled = true;
                 }
-                return None;
+                return false;
             }
-            if status.iter().any(|s| *s != PageDecodeStatus::Ok) {
-                return None;
+            if status[..count].iter().any(|s| *s != PageDecodeStatus::Ok) {
+                return false;
             }
-            for page in pages {
-                result.extend_from_slice(&page);
+            for page in &pages {
+                dst[written..written + PAGE_BYTES].copy_from_slice(page);
+                written += PAGE_BYTES;
             }
+            batch_start += count;
         }
-        Some(result)
+        true
     }
 }

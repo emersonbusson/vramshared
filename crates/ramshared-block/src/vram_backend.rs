@@ -5,8 +5,8 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-block/src/vram_backend.rs
 //! `VramBackend` — binds a region of VRAM (`ramshared_vram::VramMemory`) to the
-//! [`BlockBackend`] trait. Promoted from `ramshared-wsl2d` (SPEC windows-swap-driver
-//! ITEM-2 / DT-6) so Linux daemon and Windows service share one adapter.
+//! [`BlockBackend`] trait. Promoted from `ramshared-wsl2d` (design contract
+//! verification item / contract requirement) so Linux daemon and Windows service share one adapter.
 //!
 
 use ramshared_vram::{VramError, VramMemory};

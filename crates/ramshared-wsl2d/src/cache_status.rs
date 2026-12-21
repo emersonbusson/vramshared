@@ -125,7 +125,7 @@ fn apply_critical_reclaim(
     critical_reclaim: bool,
     startup_pending: bool,
 ) -> Vec<(usize, bool)> {
-    // RF-9: a release is an act on a **serving** cache. Once it is off there
+    // contract requirement: a release is an act on a **serving** cache. Once it is off there
     // is nothing to revoke and nothing to announce; the unconditional call
     // turned every loop pass into a "revoked" line.
     if !critical_reclaim {
@@ -195,20 +195,18 @@ fn snapshot(
         pooled_session,
     } = context;
     let pooled_cache = pooled_session.map(|session| {
-        let pooled_tel = cache.pooled_read().map(|p| {
-            let tel = p.telemetry();
-            if p.active_epoch() == 0 && session.active_epoch() != 0 {
-                session.retire_to_origin_only("pooled_epoch_retired");
-            } else if tel.quarantined_slots as usize
-                >= ramshared_block::isolated_origin::POOLED_STAGING_SLOTS
-                && session.active_epoch() != 0
-            {
-                p.retire_epoch();
-                session.retire_to_origin_only("lookup_slots_quarantined");
-            }
-            tel
-        });
-        session.status(pooled_tel)
+        // Projection must never retire a newly rebound connection using an old sample.
+        let pooled = cache.pooled_read();
+        let mut status = session.status(pooled.map(|state| state.telemetry()));
+        if status.effective_mode == ramshared_wsl2d::pooled_cache::EffectiveCacheMode::PooledActive
+            && pooled.is_none_or(|state| state.active_epoch() != status.epoch)
+        {
+            status.effective_mode =
+                ramshared_wsl2d::pooled_cache::EffectiveCacheMode::PooledOriginOnly;
+            status.epoch = 0;
+            status.reason = Some("pooled_epoch_retired".into());
+        }
+        status
     });
     let host_memory = control_admission.and_then(ControlPlaneCacheAdmission::host_memory);
     let host_storage = control_admission.and_then(ControlPlaneCacheAdmission::host_storage);
@@ -230,7 +228,7 @@ fn snapshot(
     // as absence — never as a zero-percent idle sample the driver did not
     // report.
     let gpu_utilization = cache.gpu_utilization_telemetry();
-    // DT-8: cache occupancy is published beside the adapter budget, never
+    // contract requirement: cache occupancy is published beside the adapter budget, never
     // merged into it and never labelled as RAM.
     let gpu_cache = cache.cache_telemetry();
     let gpu_headroom_kib = unix_time_ms().and_then(|now| {
@@ -261,7 +259,7 @@ fn snapshot(
             && origin_cache_runtime_ok(cache.origin_state(), cache.cache_state()),
         origin_state: cache.origin_state().as_str(),
         cache_state: cache.cache_state().as_str(),
-        // SPEC DT-3: the cause beside the state. `None` publishes as `null`
+        // SPEC contract requirement: the cause beside the state. `None` publishes as `null`
         // — the daemon said nothing about the cache's ability to serve, which
         // is not the same news as a published cause.
         cache_unavailable_reason: worker.unavailable_reason.map(str::to_string),
@@ -359,13 +357,13 @@ pub(super) struct OriginCacheStatus {
     pub(super) gpu_budget: Option<GpuBudgetTelemetry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cache_members: Option<Vec<ramshared_block::cache_group::CacheMemberStatus>>,
-    /// Adapter busy time over the driver's trailing sample window (DT-8
+    /// Adapter busy time over the driver's trailing sample window (contract requirement
     /// sibling of the budget). `None` is "not measured", never measured idle.
     pub(super) gpu_utilization: Option<GpuUtilizationTelemetry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) host_gpu_activity:
         Option<ramshared_vram::host_gpu_activity::HostGpuActivityTelemetry>,
-    /// Cache occupancy and codec health (DT-8). Logical cache bytes are cache
+    /// Cache occupancy and codec health. Logical cache bytes are cache
     /// occupancy in the worker's address space, never guest or host RAM.
     pub(super) gpu_cache: Option<WorkerCacheTelemetry>,
     /// Last host-memory sample received on the authenticated heartbeat. This
@@ -405,7 +403,7 @@ pub(super) struct OriginCacheStatus {
     /// either the `critical_reclaim` policy zero or a target that really is
     /// empty — never a sub-KiB remainder floor.
     pub(super) cache_target_kib: u64,
-    /// Serve-pool worker count configured for this runtime (DT-6). Published
+    /// Serve-pool worker count configured for this runtime. Published
     /// beside the origin counters so a serving rate is derivable from one
     /// document (NFR-3).
     pub(super) serve_threads: usize,

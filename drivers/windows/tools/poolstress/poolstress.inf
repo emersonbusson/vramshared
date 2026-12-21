@@ -4,7 +4,7 @@
 ; LinkedIn: https://www.linkedin.com/in/emersonbusson
 ; Source: https://github.com/emersonbusson/vramshared
 ; File: drivers/windows/tools/poolstress/poolstress.inf
-; poolstress — VM-only test driver INF (test-signing). SPEC ITEM-8 / RNF-6.
+; poolstress — VM-only test driver INF (test-signing). SPEC verification item / RNF-6.
 ; Do NOT submit for attestation. Do NOT install on daily host.
 
 [Version]

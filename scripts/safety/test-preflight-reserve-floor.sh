@@ -5,9 +5,9 @@
 # LinkedIn: https://www.linkedin.com/in/emersonbusson
 # Source: https://github.com/emersonbusson/vramshared
 # File: scripts/safety/test-preflight-reserve-floor.sh
-# test-preflight-reserve-floor.sh — ITEM-5 of gpu-reserve-floor-authority.
+# test-preflight-reserve-floor.sh — verification item of gpu-reserve-floor-authority.
 #
-# Named test `preflight_refuses_below_sealed_floor` (DT-8): the preflight gate
+# Named test `preflight_refuses_below_sealed_floor`: the preflight gate
 # must refuse a reserve-floor override below the sealed authority instead of
 # clamping it up. A raise-only override at or above the seal must be accepted.
 #
@@ -44,14 +44,14 @@ for name in SEALED_RESERVE_MIN_MIB SEALED_RESERVE_PERCENT; do
   }
 done
 
-# The clamp-to-a-low-default reader must be gone (DT-8). Match the
+# The clamp-to-a-low-default reader must be gone. Match the
 # assignment form only — the explanatory comment above is allowed to quote it.
 if grep -Eq '^[[:space:]]*MIN_VRAM_FREE_MIB=.*:-256' "$preflight"; then
   echo "preflight still defaults the reserve floor to 256 MiB" >&2
   exit 1
 fi
 if ! grep -Fq 'raise-only' "$preflight"; then
-  echo "preflight must state the raise-only rule (DT-8)" >&2
+  echo "preflight must state the raise-only rule" >&2
   exit 1
 fi
 
@@ -64,7 +64,7 @@ run_gate() {
 
 # invariant check— refusal plus legitimate pass, both directions.
 
-# 1. Below the seal: refused with the raise-only diagnostic (DT-8).
+# 1. Below the seal: refused with the raise-only diagnostic.
 below=$(run_gate 128)
 grep -Fq 'is below the sealed authority' <<<"$below" || {
   echo "an override below the seal must be refused, got: $below" >&2
@@ -98,7 +98,7 @@ grep -Fq 'is not numeric' <<<"$junk" || {
   exit 1
 }
 
-# 5. DT-8 raise-only: a value at or above the seal is accepted and is what the
+# 5. contract requirement raise-only: a value at or above the seal is accepted and is what the
 #    gate enforces. The gate then fails on the missing binary; the refusal
 #    must NOT be the reserve-floor one, which proves the override was honored.
 honored=$(run_gate 3072)
@@ -106,7 +106,7 @@ if grep -Fq 'is below the sealed authority' <<<"$honored"; then
   echo "a raise-only override at 3072 MiB must be honored: $honored" >&2
   exit 1
 fi
-# The alias name is accepted under the same raise-only rule (DT-8).
+# The alias name is accepted under the same raise-only rule.
 alias_out=$(env -u RAMSHARED_MIN_VRAM_FREE_MIB -u MIN_VRAM_HEADROOM_MIB \
   MIN_VRAM_HEADROOM_MIB=4096 \
   bash "$preflight" "$root/target/debug/__no_such_ramsharedd__" 2>&1 || true)

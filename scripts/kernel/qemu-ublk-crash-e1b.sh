@@ -36,7 +36,7 @@
 #     caught SIGBUS; 0 = reread ok/NO-FAULT; 137 = OOM) and whether init+bystander survived.
 #
 # Does NOT run on host (real WSL2) — only in transient qemu, RAM-only, without -hda, same
-# non-destructive pattern as qemu-ublk-daemon.sh (DT-29, security and benchmark guidelines). No sudo.
+# non-destructive pattern as qemu-ublk-daemon.sh. No sudo.
 #
 # usage: qemu-ublk-crash-e1b.sh [bzImage] [daemon_bin] [ublk_drv.ko]
 # exit 0 = experiment produced a verdict; 1 = inconclusive (setup did not complete).

@@ -235,7 +235,6 @@ fn maybe_attach_pooled_cache(
     let pooled_session = Arc::new(pooled_session);
     let pooled_reconnect = backend.pooled_read_arc().map(|pooled_arc| {
         ramshared_wsl2d::pooled_cache::connector::PooledReconnectWorker::spawn(
-            profile_path.to_path_buf(),
             origin_binding.to_string(),
             size,
             Arc::clone(&pooled_session),

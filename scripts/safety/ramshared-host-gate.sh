@@ -92,11 +92,11 @@ install -d -m 0711 "$(dirname -- "$guest_gate")"
 rm -f -- "$lease"
 rm -f -- "$origin_candidate"
 
-# DT-4/DT-5: the classifier runs first in the unit's ExecStart. The gate reads
+# contract requirement/contract requirement: the classifier runs first in the unit's ExecStart. The gate reads
 # its document instead of re-deriving a verdict, and it never writes `clean`
 # itself. Absence, a malformed document, a foreign boot, a refused verdict, or
 # a `clean` document whose own counts contradict it is a hardware refusal:
-# exit 78 so DT-14 does not retry a deterministic refusal.
+# exit 78 so contract requirement does not retry a deterministic refusal.
 hardware_verdict=
 if [[ -f $hardware_health && ! -L $hardware_health ]]; then
   size=$(stat -c %s -- "$hardware_health" 2>/dev/null || echo 0)

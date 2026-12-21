@@ -8,7 +8,7 @@
 // File: crates/ramshared-cli/src/readiness/capacity.rs
 //! Physical-VRAM capacity authority.
 //!
-//! (DT-3, DT-7). One place turns a published GPU budget sample into the figure
+//!. One place turns a published GPU budget sample into the figure
 //! readiness is allowed to report: **admission headroom**, not adapter
 //! inventory. Source, age and headroom are always reported together; a refused
 //! sample is `effective_bytes: None`, never a zero that reads as measured empty
@@ -86,7 +86,10 @@ impl CapacityObservation {
             .budget
             .trusted_available_at(proof.observed_at_unix_ms, GPU_BUDGET_MAX_AGE_MS)?;
         (self.source == CapacitySource::DriverReported
-            && self.provider != Some(GpuProviderKind::SoftwareAdapter)
+            && !matches!(
+                self.provider,
+                Some(GpuProviderKind::SoftwareAdapter | GpuProviderKind::D3d12)
+            )
             && self.age_ms
                 == proof
                     .observed_at_unix_ms
@@ -115,7 +118,7 @@ impl CapacityObservation {
 /// publisher and the cascade already hold, not a second policy.
 ///
 /// A software adapter never produces a physical-VRAM figure regardless of how
-/// fresh or well-formed its sample is (DT-7).
+/// fresh or well-formed its sample is.
 pub(crate) fn effective_capacity(
     budget: Option<&GpuBudgetTelemetry>,
     now_unix_ms: u64,
@@ -127,7 +130,10 @@ pub(crate) fn effective_capacity(
 
     let age_ms = now_unix_ms.checked_sub(budget.sampled_at_unix_ms);
 
-    if matches!(provider, Some(GpuProviderKind::SoftwareAdapter)) {
+    if matches!(
+        provider,
+        Some(GpuProviderKind::SoftwareAdapter | GpuProviderKind::D3d12)
+    ) {
         return CapacityObservation {
             source: CapacitySource::ProviderLocalEstimate,
             age_ms,
@@ -213,7 +219,7 @@ mod tests {
     }
 
     /// A refused sample never becomes a zero figure that reads as measured
-    /// empty capacity (AUD-39 / DT-7).
+    /// empty capacity (AUD-39 / contract requirement).
     #[test]
     fn refused_sample_is_unknown_not_zero() {
         let now = 1_000_000u64;

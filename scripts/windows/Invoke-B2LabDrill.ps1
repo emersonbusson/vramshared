@@ -7,10 +7,10 @@
 # File: scripts/windows/Invoke-B2LabDrill.ps1
 <#
 .SYNOPSIS
-  ITEM-8 B2 lab drill (VM ONLY): kill backend with pagefile-VRAM Usage > 0.
+  verification item B2 lab drill (VM ONLY): kill backend with pagefile-VRAM Usage > 0.
 
 .DESCRIPTION
-  SPEC windows-swap-driver DT-10 / DEGRADATION-MATRIX B2.
+  design contract contract requirement / DEGRADATION-MATRIX B2.
   Precondition: RamShared LUN mounted, pagefile on that volume with CurrentUsage > 0,
   WinDriveBackend (lab) holding the disk.
 
@@ -87,7 +87,7 @@ if (-not $pf -or $pf.AllocatedBaseSize -le 0) {
 $usagePct = if ($pf.AllocatedBaseSize -gt 0) { 100.0 * $pf.CurrentUsage / $pf.AllocatedBaseSize } else { 0 }
 L "PF_PRE=$($pf.Name) a=$($pf.AllocatedBaseSize) u=$($pf.CurrentUsage) pct=$([math]::Round($usagePct,2))"
 if ($pf.CurrentUsage -le 0) {
-    L "INCONCLUSIVO: pagefile alloc>0 but CurrentUsage=0 (DT-21 not met for B2)"
+    L "INCONCLUSIVO: pagefile alloc>0 but CurrentUsage=0"
     $log | Set-Content (Join-Path $ArtifactDir "b2-inconclusive.txt")
     exit 3
 }

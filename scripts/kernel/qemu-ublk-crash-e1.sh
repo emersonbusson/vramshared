@@ -10,7 +10,7 @@
 # (qemu-ublk-daemon.sh) does NOT cover: device set up as SWAP under real memory pressure,
 # daemon killed by SIGKILL (not SIGTERM) with I/O potentially in flight.
 #
-# Question that decides the branch (see docs/ublk-teardown-crash-safety/PRD.md):
+# Question that decides the branch (see docs/ublk-teardown-crash-safety/design documentation):
 #   Branch A: /dev/ublkbN disappears in <=~10s, VM remains responsive -> kernel's
 #             `ublk_daemon_monitor_work` (5s poll, ublk_drv.c:1486-1516) is sufficient;
 #             residual risk is only the window + loss of in-flight pages (SIGBUS in owner processes).
@@ -27,7 +27,7 @@
 # moment of the kill (evidence of I/O in flight).
 #
 # Does not run on host (real WSL2) under any circumstances — only inside transient qemu, RAM-only,
-# without -hda, same non-destructive pattern as qemu-ublk-daemon.sh (DT-29,
+# without -hda, same non-destructive pattern as qemu-ublk-daemon.sh (contract requirement,
 # security and benchmark guidelines). No sudo: qemu runs as a normal user (TCG if
 # /dev/kvm is not writable).
 #

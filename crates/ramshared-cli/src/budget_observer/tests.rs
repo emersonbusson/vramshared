@@ -223,21 +223,29 @@ fn off_observer_does_not_start_from_an_uninstalled_or_unprivileged_cli() {
     assert!(off_budgets(unix_ms().unwrap()).is_none());
 }
 
-pub(super) struct Fixture(pub(super) std::path::PathBuf);
+pub(crate) struct Fixture(pub(crate) std::path::PathBuf);
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("local/tests/budget_observer")
-            .join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::SeqCst)
-            ));
-        std::fs::create_dir_all(&root).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        // A 9p checkout can have writable ancestors. Keep real lease checks
+        // intact by preferring the per-user runtime directory for fixtures.
+        let uid = rustix::process::geteuid().as_raw();
+        let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+        let base = if runtime.is_dir() {
+            runtime
+        } else {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        };
+        let root = base.join(format!(
+            "ramshared-observer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         Self(root)
     }
 }
@@ -461,9 +469,9 @@ fn unprivileged_observer_entrypoints_fail_closed_and_stopped_state_refuses_resta
     while fail_state.failure.lock().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(POLL);
     }
-    assert!(fail_state.failure.lock().unwrap().is_some());
     fail_state.stop.store(true, Ordering::Release);
     handle.join().unwrap();
+    assert!(fail_state.failure.lock().unwrap().is_some());
 
     // Cover panic recovery and `off_budgets_with` telemetry acceptance cleanly.
     let panic_state = state();
@@ -474,7 +482,18 @@ fn unprivileged_observer_entrypoints_fail_closed_and_stopped_state_refuses_resta
             panic!("simulated observer panic")
         });
     });
+    // If the lease is refused the panic hook is never reached. Stop the
+    // retry loop before joining and keep the missing panic observable.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !panic_handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    let finished = panic_handle.is_finished();
+    if !finished {
+        panic_state.stop.store(true, Ordering::Release);
+    }
     panic_handle.join().unwrap();
+    assert!(finished, "observer never reached the panic fixture");
     assert!(panic_state.stop.load(Ordering::Acquire));
 
     let accepted = off_budgets_with(

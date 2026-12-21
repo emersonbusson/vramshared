@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -255,6 +256,7 @@ fn active_cache_observation() -> Observation {
         },
         gpu: None,
         tier_devices: TierDeviceNames::default(),
+        zram_cpu: None,
         operation_progress: None,
         top_processes: Vec::new(),
         errors: Vec::new(),
@@ -439,6 +441,7 @@ fn main_dashboard_distinguishes_guest_and_fresh_host_available_memory() {
         "zram_compression".to_string(),
         json!({
             "orig_data_bytes": 2u64 * GIB,
+            "backed_data_bytes": 0_u64,
             "compr_data_bytes": 1100u64 * MIB,
             "mem_used_bytes": 1120u64 * MIB,
             "huge_pages": 24500u64,
@@ -522,6 +525,7 @@ fn compression_summary_keeps_only_complete_fields() {
         "zram_compression".into(),
         json!({
             "orig_data_bytes": 2u64 * GIB,
+            "backed_data_bytes": 0_u64,
             "compr_data_bytes": 1100u64 * MIB,
             "mem_used_bytes": 1120u64 * MIB,
             "huge_pages": 24500u64,
@@ -544,6 +548,7 @@ fn compression_summary_keeps_only_complete_fields() {
         "zram_compression".into(),
         json!({
             "orig_data_bytes": u64::MAX,
+            "backed_data_bytes": 0_u64,
             "compr_data_bytes": 0u64
         }),
     );
@@ -1048,6 +1053,57 @@ fn matched_host_activity_survives_cache_off() {
 }
 
 #[test]
+fn main_gpu_panel_names_the_missing_worker_budget_beside_live_host_activity() {
+    let mut observation = wddm_observation();
+    observation.gpu = None;
+    observation
+        .status
+        .insert("cache_state".into(), json!("UNAVAILABLE"));
+    let missing_budget_pt = format!(
+        "Orçamento de VRAM do worker: {}",
+        text(Language::PtBr).not_measured
+    );
+    for (language, budget, activity, ambiguous) in [
+        (
+            Language::En,
+            "Worker VRAM budget: not measured",
+            "Host WDDM VideoEncode",
+            "GPU: unavailable",
+        ),
+        (
+            Language::PtBr,
+            missing_budget_pt.as_str(),
+            "WDDM host VideoEncode",
+            "GPU: indisponível",
+        ),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(148, 42)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &observation,
+                    &DashHistory::default(),
+                    &metadata(),
+                    language,
+                    Screen::Main,
+                );
+            })
+            .unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(output.contains(budget), "{budget}");
+        assert!(output.contains(activity), "{activity}");
+        assert!(!output.contains(ambiguous), "{ambiguous}");
+    }
+}
+
+#[test]
 fn activity_meter_handles_windows_clock_ahead_of_guest() {
     let mut observation = wddm_observation();
     let sample = observation.status.get_mut("host_gpu_activity").unwrap();
@@ -1244,4 +1300,306 @@ fn main_dashboard_renders_live_idle_stale_and_unmeasured_gpu_busy() {
         gpu_busy_line(&observation, Language::PtBr, 58),
         format!(" {}", text(Language::PtBr).gpu_busy)
     );
+}
+
+#[test]
+fn zram_ratio_line_separates_zero_resident_from_unmeasured() {
+    let mut observation = active_cache_observation();
+
+    // Legitimate: spilled zero-resident ZRAM (all data written back to origin)
+    // renders `zram 0 B` in both locales.
+    observation.status.insert(
+        "zram_compression".to_string(),
+        json!({
+            "orig_data_bytes": 4_096_000u64,
+            "backed_data_bytes": 4_096_000u64,
+            "compr_data_bytes": 0u64,
+            "same_pages": 0u64
+        }),
+    );
+    assert_eq!(zram_ratio_line(&observation, Language::En), "zram 0 B");
+    assert_eq!(zram_ratio_line(&observation, Language::PtBr), "zram 0 B");
+
+    // Legitimate: resident compressed payload computes exact ratio excluding backed bytes.
+    observation.status.insert(
+        "zram_compression".to_string(),
+        json!({
+            "orig_data_bytes": 4_000_000u64,
+            "backed_data_bytes": 1_000_000u64,
+            "compr_data_bytes": 1_000_000u64,
+            "same_pages": 0u64
+        }),
+    );
+    assert_eq!(zram_ratio_line(&observation, Language::En), "zram 3.00:1");
+    let sample = observation.status.get_mut("zram_compression").unwrap();
+    sample["mem_used_bytes"] = json!(1_100_000u64);
+    let detail = zram_engine_panel::extract_zram_metrics(&observation).unwrap();
+    assert_eq!(detail.orig_bytes, 3_000_000);
+    assert_eq!(detail.backed_bytes, 1_000_000);
+    let sample = observation.status.get_mut("zram_compression").unwrap();
+    sample["backed_data_bytes"] = json!(null);
+    assert!(zram_engine_panel::extract_zram_metrics(&observation).is_none());
+    assert_eq!(
+        zram_ratio_line(&observation, Language::En),
+        text(Language::En).not_measured
+    );
+
+    // Missing or malformed zram_compression keeps the localized fallback.
+    observation.status.remove("zram_compression");
+    assert_eq!(
+        zram_ratio_line(&observation, Language::En),
+        text(Language::En).not_measured
+    );
+    assert_eq!(
+        zram_ratio_line(&observation, Language::PtBr),
+        text(Language::PtBr).not_measured
+    );
+}
+
+#[test]
+fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
+    let mut observation = active_cache_observation();
+    observation
+        .status
+        .insert("cache_state".into(), json!("OFF"));
+    observation.status.remove("gpu_cache");
+    observation.status.remove("vram_cached_kib");
+    observation.status.remove("cache_hits");
+    observation.status.remove("cache_fallback_reads");
+    observation.status.remove("origin_cache_io");
+    observation.status.insert(
+        "capacity".into(),
+        json!({
+            "guaranteed_kib": null,
+            "cache_target_kib": null,
+            "logical_capacity_kib": null,
+            "vram_cached_kib": null,
+            "gpu_headroom_kib": null,
+            "ssd_origin_written_kib": null,
+            "fallback_swap_used_kib": 1_677_721u64
+        }),
+    );
+    observation.status.insert(
+        "zram_compression".into(),
+        json!({
+            "orig_data_bytes": 9_859_207_168u64,
+            "backed_data_bytes": 0u64,
+            "compr_data_bytes": 2_876_058_604u64,
+            "mem_used_bytes": 2_950_598_656u64,
+            "huge_pages": 50_911u64,
+            "same_pages": 25_835u64,
+            "compressor": "zstd"
+        }),
+    );
+    let mut history = DashHistory::default();
+    let sample_t0 = crate::monitor::observations::parse_zram_cpu_stat(
+        "zram0",
+        "10000 0 80000 100 20000 0 160000 200 0 280 300 0 0 0 0 0 0",
+        12,
+    )
+    .expect("valid sysfs stat");
+    assert!(crate::monitor::observations::parse_zram_cpu_stat("zram0", "bad line", 12).is_none());
+    assert!(
+        crate::monitor::observations::parse_zram_cpu_stat("zram0", "1 2 3 4 5 6 7 8 9 10 11", 0)
+            .is_none()
+    );
+    let mut obs_t0 = observation.clone();
+    obs_t0.epoch_ms = 10_000;
+    obs_t0.zram_cpu = Some(sample_t0);
+    history.push_observation(&obs_t0);
+
+    // Second frame +1,000 ms later: +120 ms read CPU + 240 ms write CPU = 360 ms / 1,000 ms
+    // = 36.0% of 1 core = 3.0% of a 12-CPU host!
+    let sample_t1 = crate::monitor::observations::parse_zram_cpu_stat(
+        "zram0",
+        "20000 0 160000 220 30000 0 240000 440 0 600 660 0 0 0 0 0 0",
+        12,
+    )
+    .expect("valid sysfs stat t1");
+    observation.epoch_ms = 11_000;
+    observation.zram_cpu = Some(sample_t1.clone());
+    history.push_observation(&observation);
+    let rate = history
+        .last_zram_cpu_rate
+        .expect("computed live ZRAM CPU rate");
+    assert!((rate.host_cpu_pct - 3.0).abs() < 0.01, "{rate:?}");
+    assert!((rate.core_cpu_pct - 36.0).abs() < 0.01, "{rate:?}");
+    // Refusal: counter reset / non-advancing timestamp never fabricates CPU%.
+    assert!(
+        crate::monitor::render::compute_zram_cpu_rate(11_000, &sample_t1, 11_000, &sample_t1)
+            .is_none()
+    );
+
+    let render_for = |lang: Language| {
+        let mut terminal = Terminal::new(TestBackend::new(130, 38)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &observation,
+                    &history,
+                    &metadata(),
+                    lang,
+                    Screen::Main,
+                )
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(130)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Legitimate (EN & PT-BR): replaces empty `ORIGIN CACHE (VRAM)` `not measured`
+    // grid with detailed live ZRAM savings, ZRAM CPU%, anatomy, tiers, and RamShared guards.
+    let en = render_for(Language::En);
+    assert!(
+        en.contains("ZRAM & CASCADE ENGINE (NO GPU VRAM CACHE)"),
+        "{en}"
+    );
+    assert!(en.contains("3.43:1"), "{en}");
+    assert!(en.contains("zstd"), "{en}");
+    assert!(en.contains("ZRAM CPU"), "{en}");
+    assert!(en.contains("3.0%"), "{en}");
+    assert!(en.contains("36.0% 1c"), "{en}");
+    assert!(en.contains("50911"), "{en}");
+    assert!(en.contains("swapoff-first"), "{en}");
+    assert!(!en.contains("ORIGIN CACHE (VRAM)"), "{en}");
+
+    let pt = render_for(Language::PtBr);
+    assert!(
+        pt.contains("ZRAM E MOTOR DA CASCATA (SEM CACHE VRAM)"),
+        "{pt}"
+    );
+    assert!(pt.contains("3,43:1"), "{pt}");
+    assert!(pt.contains("3,0%"), "{pt}");
+    assert!(pt.contains("economizados"), "{pt}");
+    assert!(pt.contains("CAMADAS CASCATA"), "{pt}");
+
+    // Refusal: when GPU VRAM cache IS active, ORIGIN CACHE (VRAM) stays intact.
+    let active_obs = active_cache_observation();
+    let mut terminal = Terminal::new(TestBackend::new(130, 38)).expect("terminal");
+    terminal
+        .draw(|frame| {
+            draw(
+                frame,
+                &active_obs,
+                &history,
+                &metadata(),
+                Language::En,
+                Screen::Main,
+            )
+        })
+        .expect("draw");
+    let active_rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(130)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        active_rendered.contains("ORIGIN CACHE (VRAM)"),
+        "{active_rendered}"
+    );
+    assert!(
+        !active_rendered.contains("ZRAM & CASCADE ENGINE"),
+        "{active_rendered}"
+    );
+}
+
+#[test]
+fn dashboard_shows_only_measured_pooled_cache_status() {
+    let mut observation = active_cache_observation();
+    observation
+        .status
+        .insert("cache_state".into(), json!("UNAVAILABLE"));
+    let render = |observation: &Observation, language| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    observation,
+                    &DashHistory::default(),
+                    &metadata(),
+                    language,
+                    Screen::Main,
+                )
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(120)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let without_pool = render(&observation, Language::En);
+    assert!(!without_pool.contains("VRAM pool:"));
+    let mut record = json!({
+        "configured_profile": "pooled", "effective_mode": "pooled_active",
+        "epoch": 8, "hits": 0
+    });
+    observation
+        .status
+        .insert("pooled_cache".into(), record.clone());
+    let active = render(&observation, Language::En);
+    assert!(
+        active.contains("VRAM pool: ACTIVE · epoch 8 · hits 0"),
+        "{active}"
+    );
+    assert!(
+        active.contains("Independent GPU cache: UNAVAILABLE"),
+        "{active}"
+    );
+
+    observation
+        .status
+        .insert("cache_state".into(), json!("ACTIVE"));
+    let both = render(&observation, Language::En);
+    assert!(
+        both.contains("VRAM pool: ACTIVE · epoch 8 · hits 0"),
+        "{both}"
+    );
+    assert!(both.contains("Independent GPU cache: ACTIVE"), "{both}");
+
+    let mut refresh_failed = observation.clone();
+    crate::monitor::mark_observation_refresh_failed(
+        &mut refresh_failed,
+        std::time::Duration::from_secs(1),
+    );
+    assert!(!render(&refresh_failed, Language::En).contains("VRAM pool:"));
+
+    observation.sample_age_ms = crate::cascade::CONTROL_STATUS_MAX_AGE_MS + 1;
+    assert!(!render(&observation, Language::En).contains("VRAM pool:"));
+    observation.sample_age_ms = 0;
+    record["epoch"] = json!(0);
+    observation
+        .status
+        .insert("pooled_cache".into(), record.clone());
+    assert!(!render(&observation, Language::En).contains("VRAM pool:"));
+
+    record["effective_mode"] = json!("pooled_origin_only");
+    record.as_object_mut().unwrap().remove("hits");
+    observation.status.insert("pooled_cache".into(), record);
+    let origin_only = render(&observation, Language::PtBr);
+    let language = Language::PtBr;
+    let labels = text(language);
+    let expected = format!(
+        "{}: {} · {} 0 · {} {}",
+        dashboard_phrase(language, DashboardPhrase::PooledCacheLabel),
+        dashboard_phrase(language, DashboardPhrase::PooledOriginOnly),
+        dashboard_phrase(language, DashboardPhrase::PooledEpoch),
+        labels.hits,
+        labels.not_measured
+    );
+    assert!(origin_only.contains(&expected), "{origin_only}");
 }

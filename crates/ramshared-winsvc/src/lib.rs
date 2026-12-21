@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/src/lib.rs
-//! ramshared-winsvc library surface — pure logic testable on Linux (DT-16).
+//! ramshared-winsvc library surface — pure logic testable on Linux.
 //!
 //! Unsafe is confined to the native Windows driver, host and GPU identity adapters.
 #![cfg_attr(not(windows), forbid(unsafe_code))]

@@ -18,7 +18,7 @@ use super::install_lifecycle::ActivationOutcome;
 use super::install_tokens::{EnrollmentOutcome, valid_release_token_segment};
 use super::install_units::{LegacyUnitApproval, parse_legacy_unit_approval};
 use super::package_selector::{SelectorRecoveryAction, SinkWitness};
-use super::release_ordering::AutoUpdatePolicy;
+use super::release_ordering::{AutoUpdatePolicy, ReleaseOrder};
 use super::{CustomerError, CustomerReason, CustomerState};
 use crate::cascade::posture::{Posture, parse_binding};
 use crate::installed_image::valid_sha256;
@@ -48,6 +48,7 @@ pub(super) struct InstallRequest {
     pub(super) enroll_default: bool,
     pub(super) no_enroll: bool,
     pub(super) no_activate: bool,
+    pub(super) allow_legacy_zram_predecessor: bool,
     pub(super) bundle_root: Option<PathBuf>,
     pub(super) target_release: Option<String>,
     pub(super) running: Option<String>,
@@ -56,6 +57,17 @@ pub(super) struct InstallRequest {
     pub(super) policy: Option<PathBuf>,
     pub(super) legacy_unit_approvals: Vec<LegacyUnitApproval>,
     pub(super) json: bool,
+}
+
+impl InstallRequest {
+    pub(super) fn check_predecessor_custody(&self) -> Result<(), CustomerError> {
+        if self.allow_legacy_zram_predecessor {
+            return Err(bad_arg(
+                "NBD_INSTALL_REASON=LEGACY_PREDECESSOR_CUSTODY_UNAVAILABLE",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn bad_arg(detail: impl Into<String>) -> CustomerError {
@@ -119,6 +131,7 @@ struct ArgState {
     enroll_default: bool,
     no_enroll: bool,
     no_activate: bool,
+    allow_legacy_zram_predecessor: bool,
     json: bool,
     approved_version: Option<String>,
     approved_manifest_sha256: Option<String>,
@@ -156,6 +169,7 @@ impl ArgState {
             "--enroll-default" => &mut self.enroll_default,
             "--no-enroll" => &mut self.no_enroll,
             "--no-activate" => &mut self.no_activate,
+            "--allow-legacy-zram-predecessor" => &mut self.allow_legacy_zram_predecessor,
             "--json" => &mut self.json,
             _ => return Ok(false),
         };
@@ -307,6 +321,16 @@ impl ArgState {
                 return Err(bad_arg("NBD_INSTALL_REASON=POSTURE_MISSING"));
             }
         }
+        if self.allow_legacy_zram_predecessor
+            && (!matches!(mode, InstallMode::Apply)
+                || !self.no_enroll
+                || !self.no_activate
+                || self.enroll_default)
+        {
+            return Err(bad_arg(
+                "NBD_INSTALL_REASON=LEGACY_PREDECESSOR_REQUIRES_INACTIVE_APPLY",
+            ));
+        }
         Ok(InstallRequest {
             mode,
             approved_version: self.approved_version,
@@ -316,6 +340,7 @@ impl ArgState {
             enroll_default: self.enroll_default,
             no_enroll: self.no_enroll,
             no_activate: self.no_activate,
+            allow_legacy_zram_predecessor: self.allow_legacy_zram_predecessor,
             bundle_root: self.bundle_root,
             target_release: self.target_release,
             running: self.running,
@@ -363,6 +388,29 @@ pub(super) fn write_plan_output(
     let _ = writeln!(stdout, "NBD_INSTALL_RELEASE={release}");
     let _ = writeln!(stdout, "NBD_INSTALL_TARGET={}", target.display());
     let _ = writeln!(stdout, "NBD_INSTALL_SELECTOR={}", selector.display());
+}
+
+pub(super) fn write_auto_update_check(
+    running: Option<&str>,
+    candidate: &str,
+    order: ReleaseOrder,
+    json: bool,
+    stdout: &mut dyn Write,
+) {
+    if json {
+        let doc = serde_json::json!({
+            "running": running,
+            "candidate": candidate,
+            "trust": "verified",
+            "order": order.as_str(),
+            "update_available": order == ReleaseOrder::Newer,
+        });
+        let _ = writeln!(stdout, "{doc}");
+        return;
+    }
+    let _ = writeln!(stdout, "running: {}", running.unwrap_or("none"));
+    let _ = writeln!(stdout, "candidate: {candidate}");
+    let _ = writeln!(stdout, "trust: verified ({})", order.as_str());
 }
 
 pub(super) fn write_auto_update_status(

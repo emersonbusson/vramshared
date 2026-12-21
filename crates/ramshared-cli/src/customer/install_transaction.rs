@@ -149,29 +149,6 @@ pub(crate) fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Writ
     )
 }
 
-#[cfg(test)]
-pub(super) fn run_with(
-    args: &[String],
-    env: &InstallEnvironment,
-    unit_host: &mut dyn UnitHost,
-    boot_host: &impl BootPolicyHost,
-    memory_obs: &mut dyn FnMut() -> Option<MemoryObservation>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> u8 {
-    let mut lifecycle = NoopLifecycleHost;
-    run_with_lifecycle(
-        args,
-        env,
-        unit_host,
-        boot_host,
-        &mut lifecycle,
-        memory_obs,
-        stdout,
-        stderr,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_with_lifecycle(
     args: &[String],
@@ -561,20 +538,7 @@ fn emit_auto_update_check(
             running.unwrap_or("none")
         ),
     );
-    if json {
-        let doc = serde_json::json!({
-            "running": running,
-            "candidate": candidate,
-            "trust": "verified",
-            "order": order.as_str(),
-            "update_available": order == ReleaseOrder::Newer,
-        });
-        let _ = writeln!(stdout, "{doc}");
-        return;
-    }
-    let _ = writeln!(stdout, "running: {}", running.unwrap_or("none"));
-    let _ = writeln!(stdout, "candidate: {candidate}");
-    let _ = writeln!(stdout, "trust: verified ({})", order.as_str());
+    super::install_args::write_auto_update_check(running, candidate, order, json, stdout);
 }
 
 enum AutoUpdateDecision {
@@ -587,7 +551,6 @@ fn authorize_auto_update_upgrade(
     running: Option<&str>,
     enrolled: Option<Posture>,
     candidate: &str,
-    explicit_bundle: bool,
 ) -> Result<AutoUpdateDecision, CustomerError> {
     let current = running.ok_or_else(|| {
         append_auto_update_log(&env.auto_update_log, "REFUSED no-installed-release");
@@ -609,13 +572,10 @@ fn authorize_auto_update_upgrade(
         )
     })?;
     let order = release_is_newer(candidate, current);
-    if order == ReleaseOrder::Equal || (order == ReleaseOrder::Older && !explicit_bundle) {
+    if order == ReleaseOrder::Equal {
         append_auto_update_log(
             &env.auto_update_log,
-            &format!(
-                "UP-TO-DATE running={current} candidate={candidate} order={}",
-                order.as_str(),
-            ),
+            &format!("UP-TO-DATE running={current} candidate={candidate}"),
         );
         return Ok(AutoUpdateDecision::UpToDate(current.to_owned()));
     }
@@ -697,7 +657,6 @@ fn run_auto_update_apply<B: BootPolicyHost>(
         runtime.running.as_deref(),
         runtime.enrolled,
         &validated.candidate,
-        req.bundle_root.is_some(),
     )? {
         AutoUpdateDecision::UpToDate(current) => {
             write_up_to_date_output(&current, &validated.candidate, req.json, stdout);
@@ -784,12 +743,7 @@ fn run_auto_update(
     } else {
         None
     };
-    let active = lock
-        .as_ref()
-        .map(InstallerLock::active_inputs)
-        .transpose()?
-        .flatten();
-    let fetched = if mode == AutoUpdateMode::Apply && active.is_none() {
+    let fetched = if mode == AutoUpdateMode::Apply {
         published_source::fetch_outside_install_lock(req, env, lifecycle, &mut lock)?
     } else {
         None

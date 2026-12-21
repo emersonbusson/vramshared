@@ -13,12 +13,126 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const EXT4_SUPER_MAGIC: i64 = 0xef53;
+const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeFixtureCapabilities {
+    fs_type: i64,
+    sparse_blocks: u64,
+    allocated_blocks: u64,
+}
+
+struct PathCleanupGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl PathCleanupGuard {
+    fn new(root: PathBuf) -> Self {
+        Self { paths: vec![root] }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for PathCleanupGuard {
+    fn drop(&mut self) {
+        for path in self.paths.iter().rev() {
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else if path.exists() || path.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn verify_native_fixture_capabilities(
+    dir: &std::path::Path,
+) -> Result<NativeFixtureCapabilities, String> {
+    let dir_file = File::open(dir).map_err(|err| format!("open fixture dir failed: {err}"))?;
+    let statfs = rustix::fs::fstatfs(&dir_file).map_err(|err| format!("fstatfs failed: {err}"))?;
+    let fs_type = statfs.f_type;
+    if fs_type != EXT4_SUPER_MAGIC && fs_type != XFS_SUPER_MAGIC {
+        return Err(format!(
+            "unsupported fixture filesystem 0x{fs_type:x}; native ext4/XFS required"
+        ));
+    }
+
+    let probe_sparse_path = dir.join(".ramshared-cap-sparse.tmp");
+    let probe_alloc_path = dir.join(".ramshared-cap-alloc.tmp");
+    let cleanup = PathCleanupGuard {
+        paths: vec![probe_sparse_path.clone(), probe_alloc_path.clone()],
+    };
+    let sparse_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe_sparse_path)
+        .map_err(|err| format!("create sparse probe failed: {err}"))?;
+    sparse_file
+        .set_len(8192)
+        .map_err(|err| format!("set_len sparse probe failed: {err}"))?;
+    let sparse_blocks = sparse_file
+        .metadata()
+        .map_err(|err| format!("metadata sparse probe failed: {err}"))?
+        .blocks();
+    if sparse_blocks.saturating_mul(512) >= 8192 {
+        return Err(format!(
+            "fixture filesystem failed sparse-hole precondition: blocks={sparse_blocks}"
+        ));
+    }
+
+    let mut alloc_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe_alloc_path)
+        .map_err(|err| format!("create alloc probe failed: {err}"))?;
+    alloc_file
+        .write_all(&[0x5a; 8192])
+        .map_err(|err| format!("write alloc probe failed: {err}"))?;
+    alloc_file
+        .sync_all()
+        .map_err(|err| format!("sync alloc probe failed: {err}"))?;
+    let allocated_blocks = alloc_file
+        .metadata()
+        .map_err(|err| format!("metadata alloc probe failed: {err}"))?
+        .blocks();
+    if allocated_blocks.saturating_mul(512) < 8192 {
+        return Err(format!(
+            "fixture filesystem failed allocated-block precondition: blocks={allocated_blocks}"
+        ));
+    }
+    rustix::fs::fsetxattr(
+        &alloc_file,
+        "user.ramshared.probe",
+        b"ok",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .map_err(|err| format!("fixture filesystem lacks user xattr support: {err}"))?;
+    drop(sparse_file);
+    drop(alloc_file);
+    drop(cleanup);
+
+    Ok(NativeFixtureCapabilities {
+        fs_type,
+        sparse_blocks,
+        allocated_blocks,
+    })
+}
+
 struct Fixture {
     root: PathBuf,
     path: PathBuf,
     target: ResourceTarget,
     mount: OriginMount,
     uid: u32,
+    cleanup: PathCleanupGuard,
 }
 
 impl Fixture {
@@ -39,6 +153,9 @@ impl Fixture {
             .mode(0o700)
             .create(path.parent().unwrap())
             .unwrap();
+        let cleanup = PathCleanupGuard::new(root.clone());
+        verify_native_fixture_capabilities(&root)
+            .expect("positive native_origin fixture requires a verified ext4/XFS root");
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -69,6 +186,7 @@ impl Fixture {
             target,
             mount,
             uid: stat.stx_uid,
+            cleanup,
         }
     }
 
@@ -76,12 +194,6 @@ impl Fixture {
         NativeOriginVolume::open(&self.mount, self.uid)?
             .verify(&self.target)
             .map(|_| ())
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.root).unwrap();
     }
 }
 
@@ -296,17 +408,17 @@ fn native_origin_identity_hash_binds_each_field_and_unambiguous_boundaries() {
 }
 #[test]
 fn native_origin_capacity_observation_is_bound_to_held_mount() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let custody = NativeOriginVolume::open(&fixture.mount, fixture.uid).unwrap();
     let free = custody.available_bytes().unwrap();
     let stat = rustix::fs::fstatvfs(&custody.root).unwrap();
     assert!(free <= stat.f_blocks * stat.f_frsize);
     let moved = fixture.root.with_extension("moved");
+    fixture.cleanup.track(moved.clone());
     fs::rename(&fixture.root, &moved).unwrap();
     fs::create_dir(&fixture.root).unwrap();
     assert!(custody.available_bytes().is_err());
     assert!(moved.join(MANAGED_ROOT).join("origin/test.img").exists());
-    fs::remove_dir_all(&moved).unwrap();
 }
 
 #[test]
@@ -539,6 +651,78 @@ fn native_creation_proof_rejects_foreign_or_changed_origins() {
     assert_eq!(fs::metadata(&path).unwrap().len(), 8192);
     let (_, recovered) = volume.recover_creation(&request).unwrap();
     assert_eq!(recovered, manifest);
+}
+
+#[test]
+fn unsupported_fixture_root_cannot_qualify_storage() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let shm_root = PathBuf::from("/dev/shm").join(format!(
+        "ramshared-origin-unsupported-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&shm_root).unwrap();
+    let _guard = PathCleanupGuard::new(shm_root.clone());
+    let err = verify_native_fixture_capabilities(&shm_root)
+        .expect_err("tmpfs must be refused before qualifying native storage");
+    assert!(
+        err.contains("unsupported fixture filesystem"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !shm_root.join(".ramshared-cap-sparse.tmp").exists()
+            && !shm_root.join(".ramshared-cap-alloc.tmp").exists(),
+        "refused capability probe must leave zero temporary residue"
+    );
+    drop(_guard);
+    assert!(
+        !shm_root.exists(),
+        "cleanup guard must remove refused fixture root"
+    );
+}
+
+#[test]
+fn verified_native_fixture_exercises_allocated_and_sparse_files() {
+    let mut fixture = Fixture::new();
+    let caps = verify_native_fixture_capabilities(&fixture.root)
+        .expect("verified native fixture root must report ext4/XFS capabilities");
+    assert!(caps.fs_type == EXT4_SUPER_MAGIC || caps.fs_type == XFS_SUPER_MAGIC);
+    assert!(caps.sparse_blocks.saturating_mul(512) < 8192);
+    assert!(caps.allocated_blocks.saturating_mul(512) >= 8192);
+
+    // Positive control: fully allocated file passes NativeOriginVolume verification.
+    fixture.check().expect("allocated native origin must pass");
+
+    // Adverse control: length-only sparse file with a proven hole is refused.
+    fs::remove_file(&fixture.path).unwrap();
+    let sparse = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&fixture.path)
+        .unwrap();
+    sparse.set_len(8192).unwrap();
+    assert!(
+        sparse.metadata().unwrap().blocks().saturating_mul(512) < 8192,
+        "sparse control must have a real hole on the verified filesystem"
+    );
+    if let ResourceTarget::LinuxFileOrigin { inode, .. } = &mut fixture.target {
+        *inode = sparse.metadata().unwrap().ino();
+    }
+    seal(&mut fixture.target);
+    let err = fixture
+        .check()
+        .expect_err("sparse file must fail allocation check");
+    assert!(err.contains("allocation"), "unexpected error: {err}");
+
+    let root_path = fixture.root.clone();
+    drop(fixture);
+    assert!(
+        !root_path.exists(),
+        "fixture drop must leave zero directory residue"
+    );
 }
 
 #[test]

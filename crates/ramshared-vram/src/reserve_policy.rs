@@ -18,7 +18,7 @@
 //! verified host-origin manifest, and applies a raise-only environment
 //! override. The resolved [`ReserveFloorPolicy`] carries no runtime headroom as
 //! a field: [`RUNTIME_FREE_BUFFER_BYTES`] stays the caller's second argument to
-//! `required_free_bytes` / `safe_target_bytes` (DT-1). Callers pass
+//! `required_free_bytes` / `safe_target_bytes`. Callers pass
 //! `configured_reserve_bytes(capacity)` through unchanged.
 //!
 //! The headroom *literal* still lives here, next to the formula that consumes
@@ -35,10 +35,10 @@ const MIB: u64 = 1024 * 1024;
 ///
 /// The helper's internal `capacity.div_ceil(5)` term is left in place and can
 /// never be undercut, so a resealed percentage below 20 can only fail the seal
-/// (DT-2). This constant is the seal-verification threshold.
+///. This constant is the seal-verification threshold.
 pub const SEALED_PERCENT_SAFETY_FLOOR: u64 = 20;
 
-/// Sealed host-origin manifest `gpu_reserve_min_mib` (DT-3).
+/// Sealed host-origin manifest `gpu_reserve_min_mib`.
 ///
 /// The one literal every consumer must read. Sparse-tier admission, the
 /// isolated cache worker, the daemon startup line, the preflight go/no-go gate,
@@ -46,7 +46,7 @@ pub const SEALED_PERCENT_SAFETY_FLOOR: u64 = 20;
 /// of `2048` is a drift hazard the seal cannot detect.
 pub const SEALED_RESERVE_MIN_MIB: u64 = 2048;
 
-/// Sealed host-origin manifest `gpu_reserve_percent` (DT-3).
+/// Sealed host-origin manifest `gpu_reserve_percent`.
 ///
 /// Equal to [`SEALED_PERCENT_SAFETY_FLOOR`] today and required to be
 /// `>=` it by [`ReserveFloorPolicy::from_manifest`]. They stay distinct
@@ -65,7 +65,7 @@ pub const SEALED_RESERVE_PERCENT: u64 = 20;
 /// a usable physical VRAM cache budget and a 256 MiB hysteresis band between
 /// admission and hard-reserve eviction.
 ///
-/// Deliberately **not** a [`ReserveFloorPolicy`] field (DT-1): the policy is
+/// Deliberately **not** a [`ReserveFloorPolicy`] field: the policy is
 /// the configured reserve only, and this stays the caller's second argument to
 /// `required_free_bytes` / `safe_target_bytes` /
 /// [`enforced_free_floor_from_configured`].
@@ -73,7 +73,7 @@ pub const RUNTIME_FREE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The two documented configuration names, both read from the **process
 /// environment** exactly as `ReserveFloorEnv` reads them
-/// (DT-11). Neither name is deprecated in this slice.
+///. Neither name is deprecated in this slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReserveFloorEnv {
     /// `RAMSHARED_MIN_VRAM_FREE_MIB` — an environment override.
@@ -100,7 +100,7 @@ impl ReserveFloorEnv {
     }
 }
 
-/// Parses one override value. An unparsable value is absent (DT-11): a typo
+/// Parses one override value. An unparsable value is absent: a typo
 /// must never silently become a floor.
 ///
 /// Split out from the environment lookup so it is testable without process-env
@@ -113,7 +113,7 @@ fn parse_env_mib(name: &str) -> Option<u64> {
     parse_mib_value(std::env::var(name).ok())
 }
 
-/// The configured-reserve authority (DT-1).
+/// The configured-reserve authority.
 ///
 /// Immutable after resolution. Carries **no** runtime headroom — that is
 /// `RUNTIME_FREE_BUFFER_BYTES` and stays the caller's second argument to
@@ -125,38 +125,38 @@ pub struct ReserveFloorPolicy {
     /// a raise-only override may raise it and never lower it. After an override
     /// this is **not** the sealed value.
     pub min_floor_bytes: u64,
-    /// Always the verified manifest percentage. Never overridable (DT-8).
+    /// Always the verified manifest percentage. Never overridable.
     pub sealed_percent: u64,
 }
 
 /// Refusal raised while resolving the reserve policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReserveFloorError {
-    /// A raise-only override tried to go below the sealed minimum (DT-8).
+    /// A raise-only override tried to go below the sealed minimum.
     OverrideBelowSealed {
         /// The rejected override, in MiB.
         override_mib: u64,
         /// The sealed minimum it was measured against, in MiB.
         sealed_min_mib: u64,
     },
-    /// Both documented names were set to different values (DT-11).
+    /// Both documented names were set to different values.
     ConflictingOverrides {
         /// `RAMSHARED_MIN_VRAM_FREE_MIB`.
         env_mib: u64,
         /// `MIN_VRAM_HEADROOM_MIB`.
         alias_mib: u64,
     },
-    /// `gpu_reserve_percent` below [`SEALED_PERCENT_SAFETY_FLOOR`] (DT-2).
+    /// `gpu_reserve_percent` below [`SEALED_PERCENT_SAFETY_FLOOR`].
     PercentBelowSafetyFloor {
         /// The rejected percentage.
         sealed_percent: u64,
     },
-    /// A sealed manifest field that must be positive was zero (DT-9 case 1).
+    /// A sealed manifest field that must be positive was zero.
     ZeroSealedField {
         /// Which sealed field was zero.
         field: &'static str,
     },
-    /// A checked conversion or arithmetic step overflowed (DT-9).
+    /// A checked conversion or arithmetic step overflowed.
     Overflow,
 }
 
@@ -190,7 +190,7 @@ impl fmt::Display for ReserveFloorError {
 
 impl std::error::Error for ReserveFloorError {}
 
-/// The one three-term free-floor formula (DT-2, DT-4).
+/// The one three-term free-floor formula.
 ///
 /// `max(configured_reserve_bytes, ceil(capacity / 5)) + runtime_headroom_bytes`.
 ///
@@ -208,7 +208,7 @@ impl std::error::Error for ReserveFloorError {}
 /// ceil(capacity / 5)) + runtime_headroom_bytes`.
 ///
 /// Cache targets, physical allocations, broker admission and customer plans
-/// enforce this same floor (DT-2/DT-4). Existing usage does not replace either
+/// enforce this same floor. Existing usage does not replace either
 /// the configured reserve or runtime headroom.
 pub fn enforced_free_floor_from_configured(
     configured_reserve_bytes: u64,
@@ -226,7 +226,7 @@ impl ReserveFloorPolicy {
     /// Infallible and bound to [`SEALED_RESERVE_MIN_MIB`] /
     /// [`SEALED_RESERVE_PERCENT`], so a caller that has no verified manifest
     /// fields in hand still cannot invent them. Callers that *do* hold verified
-    /// fields must use [`Self::from_manifest`] (DT-3) — this constructor is not
+    /// fields must use [`Self::from_manifest`] — this constructor is not
     /// a second source of truth, it is the same two literals.
     ///
     /// Unreachable-failure fallback is `min_floor_bytes: u64::MAX`, the same
@@ -239,10 +239,10 @@ impl ReserveFloorPolicy {
     }
 
     /// Builds the policy from the already-verified host-origin manifest fields
-    /// (DT-3). No new source of truth is introduced.
+    ///. No new source of truth is introduced.
     ///
     /// Refuses `gpu_reserve_min_mib == 0` or `gpu_reserve_percent == 0`
-    /// (DT-9 case 1) and `gpu_reserve_percent < 20` (DT-2).
+    /// and `gpu_reserve_percent < 20`.
     pub fn from_manifest(
         gpu_reserve_min_mib: u64,
         gpu_reserve_percent: u64,
@@ -271,7 +271,7 @@ impl ReserveFloorPolicy {
         })
     }
 
-    /// Applies the raise-only environment override (DT-8).
+    /// Applies the raise-only environment override.
     ///
     /// Writes `min_floor_bytes` only; `sealed_percent` is taken unchanged from
     /// the verified manifest and is never overridable, so
@@ -312,7 +312,7 @@ impl ReserveFloorPolicy {
         })
     }
 
-    /// `max(min_floor_bytes, floor(capacity * sealed_percent / 100))` (DT-2).
+    /// `max(min_floor_bytes, floor(capacity * sealed_percent / 100))`.
     ///
     /// `capacity` is **exactly** the expression the shared helpers already
     /// use — `total_bytes.unwrap_or(budget_bytes).min(budget_bytes)` derived
@@ -321,12 +321,12 @@ impl ReserveFloorPolicy {
     /// [`Self::helper_capacity`] for the one place that expression is named.
     ///
     /// `capacity == 0` is a degenerate query and returns `min_floor_bytes`
-    /// (DT-9 case 2); it is not an error. The value returned is passed
+    ///; it is not an error. The value returned is passed
     /// unchanged as the `configured_reserve_bytes` argument to
     /// `required_free_bytes` / `safe_target_bytes`, which still apply their own
     /// non-negotiable `capacity.div_ceil(5)` safety floor — so a configured
     /// value of `0` is safe and never yields a larger allocation than a
-    /// well-formed one (DT-9 case 3).
+    /// well-formed one.
     pub fn configured_reserve_bytes(&self, capacity: u64) -> u64 {
         if capacity == 0 {
             return self.min_floor_bytes;
@@ -338,7 +338,7 @@ impl ReserveFloorPolicy {
         self.min_floor_bytes.max(share)
     }
 
-    /// The one capacity expression every caller must use (DT-2).
+    /// The one capacity expression every caller must use.
     ///
     /// Mirrors `GpuBudgetSnapshot::{safe_target_bytes, required_free_bytes}`:
     /// `total_bytes.unwrap_or(budget_bytes).min(budget_bytes)`. Named here so a
@@ -348,7 +348,7 @@ impl ReserveFloorPolicy {
         total_bytes.unwrap_or(budget_bytes).min(budget_bytes)
     }
 
-    /// The three-term maximum floor this policy plus the helper enforce (DT-2).
+    /// The three-term maximum floor this policy plus the helper enforce.
     ///
     /// `max(min_floor_bytes, floor(capacity * sealed_percent / 100), ceil(capacity / 5))
     /// + runtime_headroom_bytes`. The first two terms come from the policy; the
@@ -362,7 +362,12 @@ impl ReserveFloorPolicy {
         )
     }
 
-    /// Honest source label for the startup log (DT-10).
+    /// Wraps this verified discrete floor policy into the sealed mode enum.
+    pub const fn into_discrete_mode(self) -> crate::ReserveMode {
+        crate::ReserveMode::Discrete(self)
+    }
+
+    /// Honest source label for the startup log.
     ///
     /// `LabOverrideRaise` only when an override actually raises the enforced
     /// result above the sealed-only result. When the override is **subsumed** by
@@ -381,7 +386,7 @@ impl ReserveFloorPolicy {
     }
 }
 
-/// Where the enforced floor actually came from (DT-10, NFR-3).
+/// Where the enforced floor actually came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReserveFloorSource {
     /// The sealed manifest resolved the floor. Includes an override that was
@@ -479,7 +484,7 @@ mod tests {
         assert_eq!(resolved.sealed_percent, base.sealed_percent);
         // Capacity large enough that the 20% share dominates the raised floor,
         // so this asserts the share is still applied and not dropped by the
-        // override (DT-8). 20 GiB * 20% = 4 GiB > 3072 MiB.
+        // override. 20 GiB * 20% = 4 GiB > 3072 MiB.
         let capacity = 20 * 1024 * MIB;
         let share = capacity * SEALED_PERCENT / 100;
         assert!(share > resolved.min_floor_bytes);
@@ -545,7 +550,7 @@ mod tests {
 
     #[test]
     fn configured_reserve_capacity_matches_helper_capacity() {
-        // DT-2 pins `capacity` to the helpers' own expression. This is a real
+        // contract requirement pins `capacity` to the helpers' own expression. This is a real
         // equality between two independently written expressions, not a
         // tautology over one function.
         // Not a literal `Some`: the point is the `unwrap_or` shape the helper
@@ -732,7 +737,7 @@ mod tests {
 
     #[test]
     fn enforced_free_floor_bytes_matches_required_free_bytes() {
-        // The two named formulas in DT-2/DT-4 must be one formula. This is a
+        // The two named formulas in contract requirement/contract requirement must be one formula. This is a
         // real cross-expression equality: `required_free_bytes` is a method on
         // `GpuBudgetSnapshot` in this crate; `enforced_free_floor_from_configured`
         // is the free function the sparse tier calls because it has no snapshot.
@@ -825,7 +830,7 @@ mod tests {
 
     #[test]
     fn process_env_reader_ignores_junk_and_keeps_valid_mib() {
-        // DT-11: both documented names are read from the process environment;
+        // contract requirement: both documented names are read from the process environment;
         // an unparsable value is treated as absent so a typo never silently
         // becomes a floor. Exercised on the pure parser — this crate forbids
         // `unsafe`, so the process env is not mutated in tests.

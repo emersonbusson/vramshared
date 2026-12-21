@@ -30,7 +30,7 @@ fn eligible_recovery(value: &Value) -> bool {
         return false;
     };
     let streak = match value.get("control_state").and_then(Value::as_str) {
-        Some("HEALTHY") if actions.is_empty() => "healthy_samples",
+        Some("HEALTHY") if healthy_actions(actions) => "healthy_samples",
         Some("GUARDED") if matches!(actions.as_slice(), [close] if confirmed_close(close)) => {
             "cache_recovery_samples"
         }
@@ -47,6 +47,29 @@ fn confirmed_close(action: &Value) -> bool {
         && action.get("action").and_then(Value::as_str) == Some("close_admission")
         && action.get("status").and_then(Value::as_str) == Some("succeeded")
         && action.get("error").is_some_and(Value::is_null)
+}
+
+fn healthy_actions(actions: &[Value]) -> bool {
+    match actions {
+        [] => true,
+        // Recovering an inherited workload freeze has no bearing on the
+        // supervisor's separately measured GPU worker startup headroom.
+        [thaw] if thaw.get("action").and_then(Value::as_str) == Some("thaw_discardable") => {
+            match thaw.get("status").and_then(Value::as_str) {
+                Some("succeeded") => thaw.get("error").is_some_and(Value::is_null),
+                Some("failed") => thaw
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|error| {
+                        !error.is_empty()
+                            && error.len() <= 1_024
+                            && !error.chars().any(char::is_control)
+                    }),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +186,71 @@ mod tests {
             bad[key] = value;
             assert!(!healthy_observation(&bad, "42-7", 10000));
         }
+    }
+
+    #[test]
+    fn guarded_hysteresis_allows_worker_only_with_confirmed_closed_admission() {
+        let guarded = json!({
+            "schema_version": 3, "daemon_instance_id": "42-7",
+            "control_state": "GUARDED", "cache_recovery_samples": 3, "written_at_unix_ms": 10000,
+            "supervisor_identity": {"pid":42,"start_time":10,"boot_id":"boot","nonce":"same"},
+            "action_results": [{"action":"close_admission","status":"succeeded","error":null}]
+        });
+        assert!(!healthy_observation(&guarded, "foreign", 10000));
+        assert!(!healthy_observation(&guarded, "42-7", 15001));
+        assert!(healthy_observation(&guarded, "42-7", 10000));
+
+        for (field, replacement) in [
+            ("cache_recovery_samples", json!(2)),
+            ("control_state", json!("CRITICAL")),
+            ("control_state", json!("EMERGENCY")),
+            ("action_results", json!([])),
+            (
+                "action_results",
+                json!([{"action":"close_admission","status":"failed","error":"busy"}]),
+            ),
+            (
+                "action_results",
+                json!([{"action":"close_admission","status":"succeeded","error":"bad"}]),
+            ),
+        ] {
+            let mut bad = guarded.clone();
+            bad[field] = replacement;
+            assert!(!healthy_observation(&bad, "42-7", 10000), "{field}: {bad}");
+            assert!(!matching_pinned_observations(
+                &guarded, &bad, 42, "42-7", 10000
+            ));
+        }
+        let mut healthy = guarded.clone();
+        healthy["control_state"] = json!("HEALTHY");
+        healthy["action_results"] = json!([]);
+        assert!(!matching_pinned_observations(
+            &guarded, &healthy, 42, "42-7", 10000
+        ));
+        healthy["healthy_samples"] = json!(60);
+        assert!(matching_pinned_observations(
+            &guarded, &healthy, 42, "42-7", 10000
+        ));
+        healthy["supervisor_identity"]["nonce"] = json!("replaced");
+        assert!(!matching_pinned_observations(
+            &guarded, &healthy, 42, "42-7", 10000
+        ));
+    }
+
+    #[test]
+    fn legacy_thaw_is_independent_of_healthy_worker_startup_evidence() {
+        let mut snapshot = json!({
+            "schema_version":3, "daemon_instance_id":"42-7", "control_state":"HEALTHY",
+            "healthy_samples":60, "written_at_unix_ms":10000,
+            "action_results":[{"action":"thaw_discardable","status":"succeeded","error":null}]
+        });
+        assert!(healthy_observation(&snapshot, "42-7", 10000));
+        snapshot["action_results"][0]["status"] = json!("failed");
+        assert!(!healthy_observation(&snapshot, "42-7", 10000));
+        snapshot["action_results"][0]["error"] = json!("managed scope InvocationID changed");
+        assert!(healthy_observation(&snapshot, "42-7", 10000));
+        snapshot["action_results"][0]["action"] = json!("close_admission");
+        assert!(!healthy_observation(&snapshot, "42-7", 10000));
     }
 }
 
@@ -554,6 +642,18 @@ mod verifier_fixture_tests {
             std::fs::write(&document, serde_json::to_vec(&bad).unwrap()).unwrap();
             assert!(verify().is_none(), "{field}");
         }
+        let mut guarded = good.clone();
+        guarded["cache_recovery_samples"] = serde_json::json!(3);
+        guarded["control_state"] = serde_json::json!("GUARDED");
+        guarded["action_results"] = serde_json::json!([
+            {"action":"close_admission","status":"succeeded","error":null}
+        ]);
+        std::fs::write(&document, serde_json::to_vec(&guarded).unwrap()).unwrap();
+        assert!(verify().is_some());
+        guarded["cache_recovery_samples"] = serde_json::json!(0);
+        std::fs::write(&document, serde_json::to_vec(&guarded).unwrap()).unwrap();
+        assert!(verify().is_none());
+
         std::fs::write(&document, serde_json::to_vec(&good).unwrap()).unwrap();
         assert!(verified_healthy_supervisor_with(&document, "foreign", 10000, &paths).is_none());
         assert!(verified_healthy_supervisor_with(&document, "42-7", 16000, &paths).is_none());

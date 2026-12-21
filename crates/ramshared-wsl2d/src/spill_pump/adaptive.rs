@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -44,6 +45,12 @@ pub const ELEVATED_INTERVAL: Duration = Duration::from_secs(1);
 /// Tick sleep interval during saturated zram pressure.
 pub const SATURATED_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Target upper duration (seconds) for one writeback micro-batch cycle when
+/// scaling down against measured origin throughput under storage contention.
+pub const TARGET_CYCLE_SECONDS: u64 = 2;
+/// 4 KiB pages per MiB (1 MiB / 4 KiB).
+pub const PAGES_PER_MIB: u64 = 256;
+
 /// Pure plan for one adaptive spill-pump tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectiveSchedule {
@@ -78,6 +85,36 @@ impl EffectiveSchedule {
                 interval: config.interval,
             },
         }
+    }
+
+    /// Compute the cycle budget, aging window, and sleep cadence for the
+    /// observed zram utilization and most recent effective writeback throughput
+    /// (MiB/s). Under elevated or saturated pressure, caps the micro-batch to
+    /// `last_effective_mib_per_s * TARGET_CYCLE_SECONDS` (floored at
+    /// `MIN_ADAPTIVE_BUDGET_PAGES`) so shared VHDX/SSD contention never
+    /// stretches a single writeback cycle past telemetry freshness deadlines.
+    /// Absent or zero throughput measurements leave the base schedule intact.
+    pub fn for_utilization_and_rate(
+        config: &PumpConfig,
+        util_pct: Option<u8>,
+        last_effective_mib_per_s: Option<u32>,
+    ) -> Self {
+        let mut schedule = Self::for_utilization(config, util_pct);
+        let under_pressure = util_pct.is_some_and(|pct| pct >= ELEVATED_UTIL_PCT);
+        if under_pressure
+            && let Some(rate_mib_per_s) = last_effective_mib_per_s
+            && rate_mib_per_s > 0
+        {
+            let rate_cap_pages = u64::from(rate_mib_per_s)
+                .saturating_mul(TARGET_CYCLE_SECONDS)
+                .saturating_mul(PAGES_PER_MIB)
+                .max(MIN_ADAPTIVE_BUDGET_PAGES);
+            schedule.budget_pages = schedule
+                .budget_pages
+                .min(rate_cap_pages)
+                .max(MIN_ADAPTIVE_BUDGET_PAGES);
+        }
+        schedule
     }
 
     pub(super) fn apply_to(self, config: &PumpConfig) -> PumpConfig {
@@ -210,6 +247,50 @@ mod tests {
         assert_eq!(
             EffectiveSchedule::for_utilization(&huge, Some(90)).budget_pages,
             SATURATED_BUDGET_PAGES
+        );
+    }
+
+    #[test]
+    fn rate_capped_schedule_bounds_slow_cycles_and_preserves_floor() {
+        let base = PumpConfig::new("/dev/nbd0");
+        // Under shared VHDX contention (4 MiB/s at 95% zram), cap batch to 8 MiB
+        // (2,048 pages) so each writeback cycle completes in ~2 s instead of >5 s.
+        let contended = EffectiveSchedule::for_utilization_and_rate(&base, Some(95), Some(4));
+        assert_eq!(
+            contended.budget_pages,
+            4 * TARGET_CYCLE_SECONDS * PAGES_PER_MIB
+        );
+        assert_eq!(contended.idle_seconds, SATURATED_IDLE_SECONDS);
+        assert_eq!(contended.interval, SATURATED_INTERVAL);
+
+        // Moderate 10 MiB/s scales back up to 20 MiB (5,120 pages); fast 20 MiB/s
+        // stays capped by SATURATED_BUDGET_PAGES (24 MiB = 6,144 pages).
+        assert_eq!(
+            EffectiveSchedule::for_utilization_and_rate(&base, Some(95), Some(10)).budget_pages,
+            10 * TARGET_CYCLE_SECONDS * PAGES_PER_MIB
+        );
+        assert_eq!(
+            EffectiveSchedule::for_utilization_and_rate(&base, Some(95), Some(20)).budget_pages,
+            SATURATED_BUDGET_PAGES
+        );
+
+        // Refusal / recovery floor: 1 MiB/s keeps a recoverable 2 MiB batch (>= floor),
+        // zero or absent rate never collapses budget to 0, and calm load ignores cap.
+        assert_eq!(
+            EffectiveSchedule::for_utilization_and_rate(&base, Some(95), Some(1)).budget_pages,
+            TARGET_CYCLE_SECONDS * PAGES_PER_MIB
+        );
+        assert_eq!(
+            EffectiveSchedule::for_utilization_and_rate(&base, Some(95), Some(0)).budget_pages,
+            SATURATED_BUDGET_PAGES
+        );
+        assert_eq!(
+            EffectiveSchedule::for_utilization_and_rate(&base, Some(95), None).budget_pages,
+            SATURATED_BUDGET_PAGES
+        );
+        assert_eq!(
+            EffectiveSchedule::for_utilization_and_rate(&base, Some(40), Some(4)).budget_pages,
+            base.budget_pages
         );
     }
 

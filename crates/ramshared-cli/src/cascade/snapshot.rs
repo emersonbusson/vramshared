@@ -242,7 +242,7 @@ pub(super) fn gpu_cache_telemetry_invalid_or_stale(
 /// cache under control pressure (`"OFF"`) and a dead one (`"UNAVAILABLE"`) are
 /// different states for the operator and for recovery policy, so the named
 /// non-serving verdicts survive an `ok: false`.
-pub(super) fn cache_state_from_status(
+pub(crate) fn cache_state_from_status(
     published: Option<&str>,
     product_active: bool,
     cache_status_ok: bool,
@@ -393,7 +393,7 @@ pub fn build_cascade_snapshot(entries: &[SwapEntry]) -> CascadeSnapshot {
         sample.report_at(unix_time_ms()?)?;
         Some(sample)
     });
-    // DT-8: cache occupancy and codec health travel beside the adapter budget
+    // contract requirement: cache occupancy and codec health travel beside the adapter budget
     // and the busy-time sample, never merged into either. The record is kept;
     // only the renderer decides whether it may be shown.
     let gpu_cache = cache_record(cache_status.as_ref());
@@ -550,7 +550,7 @@ pub fn build_cascade_snapshot(entries: &[SwapEntry]) -> CascadeSnapshot {
         cache_invalidations,
         cache_releases,
         zram_compression: crate::zram_compression::read_zram_compression(),
-        // SPEC DT-3: the one derivation of Tier 1's state, read here for the
+        // SPEC contract requirement: the one derivation of Tier 1's state, read here for the
         // published document and by the dashboard row. It reads the same
         // swap table this snapshot was built from.
         zram_tier_state: crate::monitor::zram_tier_state_from(Path::new("/sys/block"), entries),
@@ -560,6 +560,7 @@ pub fn build_cascade_snapshot(entries: &[SwapEntry]) -> CascadeSnapshot {
         measurement_errors,
         topology,
         cache_unavailable_reason,
+        pooled_cache: pooled_status::PooledCacheObservation::from_status(cache_status.as_ref()),
         control_plane_state,
         control_plane_lease_deadline_ms,
     }
@@ -647,8 +648,11 @@ pub(super) fn pressure_refusals(
     // In writeback posture, Tier 2 is zram's backing_dev rather than a direct
     // /proc/swaps entry. Admit it only when zram is actively bound to the tier
     // device, the origin is READY, and logical capacity is measured.
+    let zram_backing_ok = snapshot.zram_tier_state == crate::monitor::ZramTierState::Active
+        || (snapshot.zram_tier_state != crate::monitor::ZramTierState::Degraded
+            && snapshot.topology.zram_backing_dev.is_some());
     let writeback_tier_ready = snapshot.topology.writeback_target_is_tier
-        && snapshot.zram_tier_state == crate::monitor::ZramTierState::Active
+        && zram_backing_ok
         && snapshot.origin_state == OriginState::Ready
         && snapshot.logical_capacity_kib.is_some();
     if !snapshot.vram.present && !writeback_tier_ready {

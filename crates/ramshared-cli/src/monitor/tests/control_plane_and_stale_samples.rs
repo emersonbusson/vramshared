@@ -101,7 +101,7 @@ fn monitor_labels_logical_cache_separately_from_ram() {
 }
 
 /// verified test case (zram 6): the VRAM-cache tier stores raw pages at 1:1
-/// (DT-9 compression off by default). Its two store counters name cache
+///. Its two store counters name cache
 /// residency, not a compression mechanism — the way `huge_pages` was
 /// renamed to `incompressible` because that is what the counter is.
 #[test]
@@ -259,7 +259,7 @@ fn cache_telemetry_row_spells_stale_apart_from_not_measured() {
     );
 }
 
-/// DT-4 / DT-8 / NFR-5 and invariant check.
+/// contract requirement / contract requirement / NFR-5 and invariant check.
 ///
 /// The client names **both** releases on the transition: the target is the
 /// selected release's executable, and the release being left travels only

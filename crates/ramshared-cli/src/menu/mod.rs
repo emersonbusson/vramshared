@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -19,20 +20,20 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use ratatui::crossterm::execute;
 
-use crate::cascade::{CACHE_STATUS_FILE, PID_FILE};
+use crate::cascade::{CACHE_STATUS_FILE, CacheState, PID_FILE, cache_state_from_status};
 use crate::cli_dispatch::SystemCliActions;
 use crate::menu::catalog::MENU_ITEMS;
 use crate::menu::exec::{ContinueResult, run_menu_action, wait_for_continue};
 use crate::menu::render::render_menu;
 use crate::menu::state::{MenuHitMap, MenuState, MenuTransition};
-use crate::monitor::Language;
+use crate::monitor::{GPU_BUDGET_MAX_AGE_MS, Language};
 use crate::tty_format::format_kib_human;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -50,12 +51,32 @@ pub(crate) struct MenuHeaderSummary {
     pub(crate) daemon_alive: bool,
 }
 
-/// Parse zero-subprocess header telemetry from raw procfs / runtime JSON text.
+fn current_unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+/// Parse zero-subprocess header telemetry from raw procfs / runtime JSON text
+/// using the current wall clock for cache-status freshness validation.
 pub(crate) fn parse_header_summary(
     meminfo: Option<&str>,
     swaps: Option<&str>,
     cache_json: Option<&str>,
     daemon_alive: bool,
+) -> MenuHeaderSummary {
+    parse_header_summary_at(meminfo, swaps, cache_json, daemon_alive, current_unix_ms())
+}
+
+/// Parse zero-subprocess header telemetry using the shared `cascade/snapshot`
+/// freshness and daemon-liveness contract (`A10`).
+pub(crate) fn parse_header_summary_at(
+    meminfo: Option<&str>,
+    swaps: Option<&str>,
+    cache_json: Option<&str>,
+    daemon_alive: bool,
+    now_unix_ms: Option<u64>,
 ) -> MenuHeaderSummary {
     let mut summary = MenuHeaderSummary {
         daemon_alive,
@@ -98,32 +119,57 @@ pub(crate) fn parse_header_summary(
         }
     }
 
-    if let Some(text) = cache_json
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
-    {
-        let state = val
-            .get("cache_state")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("OFF");
-        let cached_kib = val
-            .get("vram_cached_kib")
-            .and_then(serde_json::Value::as_u64);
-        let headroom_kib = val
-            .get("gpu_headroom_kib")
-            .and_then(serde_json::Value::as_u64);
-        summary.vram_cache_summary = Some(match (state, cached_kib, headroom_kib) {
-            ("ACTIVE", Some(used), _) if used > 0 => format!("ACTIVE {}", format_kib_human(used)),
-            ("ACTIVE", _, Some(free)) if free > 0 => {
-                format!("ACTIVE ({} free)", format_kib_human(free))
-            }
-            (other, _, _) => other.to_string(),
-        });
+    if let Some(text) = cache_json {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
+            let published = val.get("cache_state").and_then(serde_json::Value::as_str);
+            let ok_flag = val.get("ok").and_then(serde_json::Value::as_bool);
+            let written_at = val
+                .get("written_at_unix_ms")
+                .and_then(serde_json::Value::as_u64);
+            let is_stale = match (written_at, now_unix_ms) {
+                (Some(ts), Some(now)) => now < ts || now.saturating_sub(ts) > GPU_BUDGET_MAX_AGE_MS,
+                // Active/Restricted claims require a verifiable fresh timestamp.
+                (None, _) if matches!(published, Some("ACTIVE" | "RESTRICTED")) => true,
+                _ => false,
+            };
+            let cache_status_ok = ok_flag != Some(false) && !is_stale;
+            let state = cache_state_from_status(published, daemon_alive, cache_status_ok);
+            let cached_kib = val
+                .get("vram_cached_kib")
+                .and_then(serde_json::Value::as_u64);
+            let headroom_kib = val
+                .get("gpu_headroom_kib")
+                .and_then(serde_json::Value::as_u64);
+            summary.vram_cache_summary = Some(match state {
+                CacheState::Active => match (cached_kib, headroom_kib) {
+                    (Some(used), _) if used > 0 => format!("ACTIVE {}", format_kib_human(used)),
+                    (_, Some(free)) if free > 0 => {
+                        format!("ACTIVE ({} free)", format_kib_human(free))
+                    }
+                    _ => "ACTIVE".to_string(),
+                },
+                CacheState::Restricted => "RESTRICTED".to_string(),
+                CacheState::Off => "OFF".to_string(),
+                CacheState::Stuck => "STUCK".to_string(),
+                CacheState::Unavailable => {
+                    if is_stale && daemon_alive {
+                        "STALE".to_string()
+                    } else {
+                        "UNAVAILABLE".to_string()
+                    }
+                }
+            });
+        } else if daemon_alive {
+            summary.vram_cache_summary = Some("UNAVAILABLE".to_string());
+        }
+    } else if daemon_alive {
+        summary.vram_cache_summary = Some("UNAVAILABLE".to_string());
     }
 
     summary
 }
 
-/// Zero-subprocess live header refresh (`DT-9`) reusing canonical cascade runtime paths.
+/// Zero-subprocess live header refresh (`contract requirement`) reusing canonical cascade runtime paths.
 pub(crate) fn load_live_header_summary() -> MenuHeaderSummary {
     load_live_header_summary_at(
         Path::new(PROC_MEMINFO_PATH),
@@ -471,28 +517,55 @@ mod tests {
         assert!(quit_runtime.executed.is_empty());
 
         // Header parser branches + filesystem loader + terminal error formatter.
+        let now_ms = 1_700_000_000_000u64;
         assert_eq!(
-            parse_header_summary(None, None, Some(r#"{"cache_state":"OFF"}"#), false)
-                .vram_cache_summary
-                .as_deref(),
+            parse_header_summary_at(
+                None,
+                None,
+                Some(r#"{"cache_state":"OFF"}"#),
+                false,
+                Some(now_ms)
+            )
+            .vram_cache_summary
+            .as_deref(),
             Some("OFF")
         );
         assert_eq!(
-            parse_header_summary(
+            parse_header_summary_at(
                 None,
                 None,
-                Some(r#"{"cache_state":"ACTIVE","vram_cached_kib":1024}"#),
-                false
+                Some(r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000000000,"vram_cached_kib":1024}"#),
+                true,
+                Some(now_ms)
             )
             .vram_cache_summary
             .as_deref(),
             Some("ACTIVE 1.0 MiB")
         );
         assert_eq!(
-            parse_header_summary(None, None, Some(r#"{"cache_state":"ACTIVE"}"#), false)
-                .vram_cache_summary
-                .as_deref(),
+            parse_header_summary_at(
+                None,
+                None,
+                Some(r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000000000}"#),
+                true,
+                Some(now_ms)
+            )
+            .vram_cache_summary
+            .as_deref(),
             Some("ACTIVE")
+        );
+        // Contradictory state (ACTIVE while daemon is down) must fail closed.
+        assert_eq!(
+            parse_header_summary_at(
+                None,
+                None,
+                Some(r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000000000,"vram_cached_kib":1024}"#),
+                false,
+                Some(now_ms)
+            )
+            .vram_cache_summary
+            .as_deref(),
+            Some("UNAVAILABLE")
         );
         let dir = std::env::temp_dir().join(format!("ramshared-menu-test-{}", std::process::id()));
         let _ = fs::create_dir_all(dir.join("4242"));
@@ -547,5 +620,132 @@ mod tests {
             ExitCode::from(1)
         );
         assert!(String::from_utf8_lossy(&err_buf).contains("broken tty"));
+    }
+
+    #[test]
+    fn stale_cache_never_implies_ready() {
+        let now_ms = 1_700_000_010_000u64;
+        // 1. Missing daemon with stale ACTIVE status file must never render ACTIVE.
+        let dead_daemon = parse_header_summary_at(
+            None,
+            None,
+            Some(
+                r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000010000,"vram_cached_kib":4096}"#,
+            ),
+            false,
+            Some(now_ms),
+        );
+        assert_eq!(
+            dead_daemon.vram_cache_summary.as_deref(),
+            Some("UNAVAILABLE")
+        );
+
+        // 2. Alive daemon with aged-out timestamp renders STALE, never ACTIVE.
+        let stale_ts = parse_header_summary_at(
+            None,
+            None,
+            Some(
+                r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000000000,"vram_cached_kib":4096}"#,
+            ),
+            true,
+            Some(now_ms),
+        );
+        assert_eq!(stale_ts.vram_cache_summary.as_deref(), Some("STALE"));
+
+        // 3. ok=false refuses ACTIVE even with fresh timestamp and live daemon.
+        let ok_false = parse_header_summary_at(
+            None,
+            None,
+            Some(r#"{"cache_state":"ACTIVE","ok":false,"written_at_unix_ms":1700000010000}"#),
+            true,
+            Some(now_ms),
+        );
+        assert_eq!(ok_false.vram_cache_summary.as_deref(), Some("UNAVAILABLE"));
+
+        // 4. Unreadable/malformed status with live daemon stays UNAVAILABLE (not OFF).
+        let bad_json = parse_header_summary_at(None, None, Some("{broken"), true, Some(now_ms));
+        assert_eq!(bad_json.vram_cache_summary.as_deref(), Some("UNAVAILABLE"));
+
+        // 5. Missing status when daemon is off stays distinct from verified OFF.
+        let absent = parse_header_summary_at(None, None, None, false, Some(now_ms));
+        assert_eq!(absent.vram_cache_summary, None);
+
+        // 6. Exercise all remaining cache state branches (ACTIVE free/bare, RESTRICTED, STUCK, live-none).
+        let active_free = parse_header_summary_at(
+            None,
+            None,
+            Some(
+                r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000010000,"vram_cached_kib":0,"gpu_headroom_kib":2048}"#,
+            ),
+            true,
+            Some(now_ms),
+        );
+        assert!(
+            active_free
+                .vram_cache_summary
+                .as_deref()
+                .unwrap()
+                .contains("free")
+        );
+        let active_bare = parse_header_summary_at(
+            None,
+            None,
+            Some(r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000010000}"#),
+            true,
+            Some(now_ms),
+        );
+        assert_eq!(active_bare.vram_cache_summary.as_deref(), Some("ACTIVE"));
+        let restricted = parse_header_summary_at(
+            None,
+            None,
+            Some(r#"{"cache_state":"RESTRICTED","ok":true,"written_at_unix_ms":1700000010000}"#),
+            true,
+            Some(now_ms),
+        );
+        assert_eq!(restricted.vram_cache_summary.as_deref(), Some("RESTRICTED"));
+        let stuck = parse_header_summary_at(
+            None,
+            None,
+            Some(r#"{"cache_state":"STUCK","ok":false,"written_at_unix_ms":1700000010000}"#),
+            true,
+            Some(now_ms),
+        );
+        assert_eq!(stuck.vram_cache_summary.as_deref(), Some("STUCK"));
+        let off = parse_header_summary_at(
+            None,
+            None,
+            Some(r#"{"cache_state":"OFF","ok":true,"written_at_unix_ms":1700000010000}"#),
+            true,
+            Some(now_ms),
+        );
+        assert_eq!(off.vram_cache_summary.as_deref(), Some("OFF"));
+        let live_none = parse_header_summary_at(None, None, None, true, Some(now_ms));
+        assert_eq!(live_none.vram_cache_summary.as_deref(), Some("UNAVAILABLE"));
+    }
+
+    #[test]
+    fn fresh_status_matches_rendered_state() {
+        let now_ms = 1_700_000_010_000u64;
+        let fresh = parse_header_summary_at(
+            Some("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n"),
+            Some("Filename Type Size Used Priority\n/dev/zram0 partition 2097152 131072 200\n"),
+            Some(
+                r#"{"cache_state":"ACTIVE","ok":true,"written_at_unix_ms":1700000009000,"vram_cached_kib":4096}"#,
+            ),
+            true,
+            Some(now_ms),
+        );
+        assert_eq!(fresh.vram_cache_summary.as_deref(), Some("ACTIVE 4.0 MiB"));
+        let state = MenuState::new(Language::En);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                let _ = render_menu(frame, &state, &fresh);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("ACTIVE 4.0 MiB"));
+        assert!(rendered.contains("ALIVE"));
     }
 }

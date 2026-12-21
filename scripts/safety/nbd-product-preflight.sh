@@ -148,7 +148,7 @@ verify_manifest() {
   local manifest line digest marker relative actual listed
   manifest="$RELEASE/SHA256SUMS"
   # Same regular-file rule as the in-process `sealed_digest` / `sha256_file`
-  # pair: a symlinked manifest is not a sealed manifest (DT-12).
+  # pair: a symlinked manifest is not a sealed manifest.
   sealed_identity_is_regular_file "$manifest" || block RELEASE_MANIFEST_MISSING
   require_sealed_file "$manifest"
 
@@ -184,7 +184,7 @@ verify_manifest() {
   [[ -n ${MANIFEST_HASHES[scripts/safety/cascade-down.sh]+x} ]] || block RELEASE_LAYOUT_INVALID
   [[ -n ${MANIFEST_HASHES[scripts/safety/cascade-health.sh]+x} ]] || block RELEASE_LAYOUT_INVALID
   [[ -n ${MANIFEST_HASHES[scripts/safety/nbd-product-preflight.sh]+x} ]] || block RELEASE_LAYOUT_INVALID
-  # DT-8: the release payload carries product scripts only. Tests, pressure
+  # contract requirement: the release payload carries product scripts only. Tests, pressure
   # and benchmark orchestration are lab tools in the repository and must not
   # be required here — a layout gate that demanded them would refuse every
   # compliant release.
@@ -207,7 +207,7 @@ verify_manifest() {
   require_sealed_file "$RELEASE/INPUT_BUNDLE_SHA256SUMS"
   require_sealed_file "$RELEASE/INSTALLED_MANIFEST_SHA256"
   local installed_receipt
-  # One acceptance predicate with `release_identity::read_regular_line` (DT-12).
+  # One acceptance predicate with `release_identity::read_regular_line`.
   # `tr -d '[:space:]'` used to launder a malformed identity into a valid one.
   installed_receipt=$(sealed_identity_read_line "$RELEASE/INSTALLED_MANIFEST_SHA256") \
     || block INSTALLED_MANIFEST_RECEIPT_MISMATCH
@@ -327,7 +327,7 @@ read_vram_bytes() {
   local configured
   configured=${RAMSHARED_NBD_VRAM_MIB:-}
   if [[ -z $configured ]]; then
-    # Same predicate as activation (DT-3, wsl2-cascade-boot): host policy
+    # Same predicate as activation: host policy
     # first, built-in second. The sealed cascade.conf.example carries machine
     # binding only and is never a sizing source.
     configured=$(resolve_cascade_integer VRAM_MIB RAMSHARED_VRAM_MIB "$CASCADE_DEFAULT_VRAM_MIB") || block VRAM_SIZE_INVALID

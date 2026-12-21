@@ -14,7 +14,7 @@
 //! It opens nothing for writing, decides no health or pressure state, applies
 //! no policy and renders no terminal output.
 //!
-//! The DT-10 reserve derivation stays in the parent module: it is policy over
+//! The contract requirement reserve derivation stays in the parent module: it is policy over
 //! [`ramshared_vram`], not snapshot shape. This module calls up to it.
 
 use std::fs;
@@ -32,9 +32,10 @@ use crate::cascade::{SwapEntry, SwapTierRole, swap_tier_role};
 mod block_io;
 #[cfg_attr(not(test), allow(dead_code))]
 mod telemetry_docs;
-pub(super) use block_io::collect_per_tier_io;
+pub use block_io::ZramCpuObservation;
+pub(super) use block_io::{collect_per_tier_io, collect_zram_cpu_observation};
 #[cfg(test)]
-pub(super) use block_io::{parse_per_tier_diskstats, parse_swap_diskstats};
+pub(super) use block_io::{parse_per_tier_diskstats, parse_swap_diskstats, parse_zram_cpu_stat};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(super) use telemetry_docs::{
     BENCHMARK_STATUS_AWAITING, BENCHMARK_STATUS_PATH_NOT_FOUND, cache_telemetry_record,
@@ -282,7 +283,7 @@ pub(super) fn parse_vmstat(text: &str) -> (Option<u64>, Option<u64>, Option<u64>
 /// A ghost is skipped: the kernel already marked the device `(deleted)`, so it
 /// has no live name to print and no live I/O behind the row either. Its bytes
 /// are already excluded from the tier folds for the same reason.
-/// The state of Tier 1 as the kernel reports it (SPEC DT-3).
+/// The state of Tier 1 as the kernel reports it.
 ///
 /// `backing_dev` of `none` with a live zram swap device is the degraded
 /// face: the tier serves from RAM and the authoritative copy below is
@@ -314,7 +315,7 @@ impl ZramTierState {
 }
 
 /// Derive Tier 1's state from the zram sysfs `backing_dev` attribute plus
-/// the swap table (SPEC DT-3).
+/// the swap table.
 ///
 /// `sys_block` is the zram sysfs root (`/sys/block` in production, a
 /// fixture in tests). Every live zram swap device is checked: one whose

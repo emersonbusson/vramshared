@@ -144,6 +144,7 @@ fn base_req(enroll_default: bool, no_activate: bool) -> InstallRequest {
         enroll_default,
         no_enroll: !enroll_default,
         no_activate,
+        allow_legacy_zram_predecessor: false,
         bundle_root: None,
         target_release: None,
         running: None,
@@ -826,4 +827,153 @@ fn prepare_upgrade_stops_and_restores_supervisor_even_when_cascade_is_inactive()
             .contains(&format!("start:{SUPERVISOR_UNIT}")),
         "failed apply must restore previously running supervisor"
     );
+}
+
+/// design contract contract requirement: attended install publishes live 4-step
+/// `OperationProgressV1` phases and cleans up the progress file on both success
+/// and failure.
+#[test]
+fn attended_apply_publishes_install_progress_phases_and_cleans_up_on_finish_and_error() {
+    let dir =
+        std::env::temp_dir().join(format!("ramshared-install-progress-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let progress_path = dir.join("operation-progress.json");
+    let selector = dir.join("current");
+
+    struct ProgressLifecycle {
+        progress_path: std::path::PathBuf,
+        observed_phases: std::cell::RefCell<Vec<(String, u16)>>,
+    }
+    impl LifecycleHost for ProgressLifecycle {
+        fn observe_live_state(
+            &self,
+            _: &dyn UnitHost,
+            _: &dyn BootPolicyHost,
+        ) -> Result<LiveRuntimeState, CustomerError> {
+            Ok(LiveRuntimeState::default())
+        }
+        fn evaluate_drain_safety(&self) -> Result<DrainSafetyVerdict, CustomerError> {
+            Ok(DrainSafetyVerdict {
+                safe: true,
+                reason: "ok".into(),
+            })
+        }
+        fn stop_unit(&mut self, _: &str) -> Result<(), CustomerError> {
+            Ok(())
+        }
+        fn start_unit(&mut self, _: &str) -> Result<(), CustomerError> {
+            if let Ok(raw) = std::fs::read_to_string(&self.progress_path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                let phase = val["phase"].as_str().unwrap_or("").to_string();
+                let step = val["step_index"].as_u64().unwrap_or(0) as u16;
+                self.observed_phases.borrow_mut().push((phase, step));
+            }
+            Ok(())
+        }
+        fn disable_unit(&mut self, _: &str) -> Result<(), CustomerError> {
+            Ok(())
+        }
+        fn enable_unit(&mut self, _: &str) -> Result<(), CustomerError> {
+            Ok(())
+        }
+        fn run_ordered_down(&mut self) -> Result<(), CustomerError> {
+            Ok(())
+        }
+        fn start_install_progress(
+            &self,
+            phase: &str,
+            total_steps: u32,
+        ) -> Option<OperationProgressGuard> {
+            Some(OperationProgressGuard::start_with(
+                self.progress_path.clone(),
+                Path::new("/proc"),
+                crate::operation_progress::OperationKind::SetupInstall,
+                phase,
+                total_steps,
+                15_000,
+                crate::operation_progress::unix_epoch_ms,
+            ))
+        }
+    }
+
+    let mut req = base_req(true, false);
+    req.approved_version = Some("1.0.8-rc.1".into());
+    let mut units = FakeUnits {
+        states: BTreeMap::new(),
+    };
+    let boot = FakeBoot {
+        enabled: BTreeMap::new(),
+    };
+    let mut lifecycle = ProgressLifecycle {
+        progress_path: progress_path.clone(),
+        observed_phases: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut out = Vec::new();
+    let seen_stage = std::cell::RefCell::new(None::<(String, u16)>);
+
+    run_attended_apply_with(
+        &req,
+        &selector,
+        None,
+        &mut units,
+        &boot,
+        &mut lifecycle,
+        &mut out,
+        |_, _, _| {
+            let raw = std::fs::read_to_string(&progress_path).unwrap();
+            let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            *seen_stage.borrow_mut() = Some((
+                val["phase"].as_str().unwrap().to_string(),
+                val["step_index"].as_u64().unwrap() as u16,
+            ));
+            Ok(CommittedInstall {
+                release: "1.0.8-rc.1".into(),
+                selector: selector.clone(),
+                posture: crate::cascade::posture::Posture::Writeback,
+                enroll_outcome: Some(EnrollmentOutcome::Enrolled {
+                    warnings: Vec::new(),
+                }),
+            })
+        },
+    )
+    .expect("fresh install with progress");
+
+    assert_eq!(*seen_stage.borrow(), Some(("stage_release".to_string(), 3)));
+    assert!(
+        lifecycle
+            .observed_phases
+            .borrow()
+            .contains(&("activate_cascade".to_string(), 4))
+    );
+    assert!(
+        !progress_path.exists(),
+        "OperationProgressGuard must unlink progress file after completion"
+    );
+
+    // Refusal / error path also cleans up progress file on drop.
+    let err = run_attended_apply_with(
+        &req,
+        &selector,
+        None,
+        &mut units,
+        &boot,
+        &mut lifecycle,
+        &mut out,
+        |_, _, _| {
+            assert!(progress_path.exists());
+            Err(fs_error(
+                CustomerReason::IdentityChanged,
+                "simulated failure",
+                CustomerState::InstalledOff,
+            ))
+        },
+    );
+    assert!(err.is_err());
+    assert!(
+        !progress_path.exists(),
+        "progress file must be cleaned up when apply fails"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

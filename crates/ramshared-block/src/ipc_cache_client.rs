@@ -26,9 +26,11 @@ use ramshared_vram::{
 mod adapter_binding;
 mod deferred_invalidations;
 mod operations;
+mod pending_queue;
 mod slab_operations;
 use adapter_binding::AdapterBinding;
 use deferred_invalidations::DeferredInvalidations;
+use pending_queue::{DrainOutcome, PendingFrameQueue, drain_pending_writer};
 
 /// Synchronous IPC read/heartbeat budget for production clients.
 ///
@@ -40,18 +42,18 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(350);
 /// child must dlopen CUDA/NVML, create a context, and complete WDDM budget
 /// revalidation before it can answer. Measured 2.86 s at load 12 and past the
 /// old 5 s bound by load ~42, so the startup budget is separate from the 5 s
-/// teardown bound (SPEC: DT-2). Reads/heartbeats keep NFR-1's 50 ms.
+/// teardown bound (Contract: contract requirement). Reads/heartbeats keep NFR-1's 50 ms.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Disable/teardown uses a longer timeout to accommodate GPU context cleanup.
-/// SPEC: DT-5 (5s bounded supervisor teardown).
+/// Contract: contract requirement (5s bounded supervisor teardown).
 pub const DISABLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum spacing between heartbeat round-trips. The serve loop ticks once
 /// per NBD request; without this, telemetry would issue one IPC round-trip per
-/// request and compete with data frames on the shared ordered stream (DT-1).
+/// request and compete with data frames on the shared ordered stream.
 pub const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// Quiet time after a write-mirror frame before a cache read is issued again.
 ///
-/// SPEC DT-1 puts mutations and reads on one ordered socket with no control
+/// SPEC contract requirement puts mutations and reads on one ordered socket with no control
 /// lane. Write mirrors are split into 64 KiB nonblocking frames that the
 /// worker must drain sequentially; a read queued behind a burst waits for the
 /// whole backlog and can miss NFR-1's 50 ms bound, which fail-closes the
@@ -71,17 +73,18 @@ pub const WRITE_MIRROR_PAUSE: Duration = Duration::from_millis(250);
 pub const HEARTBEAT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 /// Hard freshness deadline for worker heartbeats under sustained write load.
 ///
-/// Strictly below `GPU_BUDGET_MAX_AGE_MS` (5 s) so continuous writeback bursts
-/// cannot starve `MSG_HEARTBEAT_REQ` into false `*_telemetry_invalid_or_stale`
-/// blocks. Once crossed, write mirrors temporarily convert to invalidations
-/// and `refresh_until` bypasses voluntary drain-grace deferral while preserving
-/// DT-10 mid-frame stream integrity.
-pub const HEARTBEAT_FRESHNESS_URGENT: Duration = Duration::from_secs(3);
+/// Strictly above `MIN_HEARTBEAT_INTERVAL` (1 s) and well below
+/// `GPU_BUDGET_MAX_AGE_MS` (5 s) so simultaneous Tier 2/Tier 3 VHDX contention
+/// leaves >= 3.5 s of jitter budget before a false stale-telemetry block. Once
+/// crossed, write mirrors temporarily convert to invalidations and
+/// `refresh_until` bypasses voluntary drain-grace deferral while preserving
+/// mid-frame stream integrity.
+pub const HEARTBEAT_FRESHNESS_URGENT: Duration = Duration::from_millis(1_500);
 const MAX_UNACKED_PROMOTE_BYTES: usize = 256 * 1024;
 const MAX_UNACKED_PROMOTE_FRAMES: u32 = 4;
 
 /// Parent-side scheduling for round-trip requests on the shared ordered
-/// stream (DT-1). Production uses [`PacingPolicy::default`] so telemetry and
+/// stream. Production uses [`PacingPolicy::default`] so telemetry and
 /// cache reads never queue behind a mutation burst. Protocol cycle tests use
 /// [`PacingPolicy::immediate`] to drive the wire without waiting out the
 /// drain graces.
@@ -113,7 +116,7 @@ impl PacingPolicy {
         }
     }
 }
-/// Heartbeat payload ceiling (DT-8). An envelope larger than this is rejected
+/// Heartbeat payload ceiling. An envelope larger than this is rejected
 /// whole — never truncated into a plausible-looking sample.
 const MAX_GPU_BUDGET_PAYLOAD_BYTES: u32 = MAX_WORKER_TELEMETRY_PAYLOAD_BYTES as u32;
 
@@ -123,7 +126,7 @@ const MAX_GPU_BUDGET_PAYLOAD_BYTES: u32 = MAX_WORKER_TELEMETRY_PAYLOAD_BYTES as 
 /// slice (see `AuthoritativeOriginBackend::update_cache`).
 pub const MAX_MUTATION_FRAME_DATA_BYTES: usize = MAX_CACHE_MUTATION_BYTES;
 
-/// Ceiling on parent-side unwritten mutation bytes (DT-10). The socket can be
+/// Ceiling on parent-side unwritten mutation bytes. The socket can be
 /// backpressured while the worker drains `handle_update`; the queue absorbs the
 /// burst without stalling origin I/O and without abandoning a mid-frame write.
 /// An `Update` that cannot enter the queue revokes the cache; a `Promote` is
@@ -203,35 +206,24 @@ enum MutationQueue {
 }
 
 /// Drains as much of `pending` as the socket accepts without blocking.
-/// Returns `Ok(())` only when `pending` is empty.
-fn drain_pending(socket: &mut UnixStream, pending: &mut Vec<u8>) -> io::Result<()> {
-    while !pending.is_empty() {
-        match socket.write(pending) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::WriteZero,
-                    "IPC stream made no progress",
-                ));
-            }
-            Ok(written) => {
-                pending.drain(..written);
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::TimedOut => return Ok(()),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+fn drain_pending(
+    socket: &mut UnixStream,
+    pending: &mut PendingFrameQueue,
+) -> io::Result<DrainOutcome> {
+    drain_pending_writer(socket, pending)
 }
 
 /// Offers `frame` to the stream, storing any unwritten tail in `pending`.
 ///
 /// The socket is nonblocking for the duration so origin I/O can never stall
-/// behind a full socket buffer (DT-2/DT-10). A short write is not an error: the
+/// behind a full socket buffer. A short write is not an error: the
 /// remainder waits in `pending` and is completed by a later drain, which keeps
 /// the byte stream framed. Only a deterministic peer error is fatal.
-fn queue_frame(socket: &mut UnixStream, pending: &mut Vec<u8>, frame: &[u8]) -> MutationQueue {
+fn queue_frame(
+    socket: &mut UnixStream,
+    pending: &mut PendingFrameQueue,
+    frame: &[u8],
+) -> MutationQueue {
     if let Err(error) = socket.set_nonblocking(true) {
         return MutationQueue::PeerGone(error);
     }
@@ -246,22 +238,22 @@ fn queue_frame(socket: &mut UnixStream, pending: &mut Vec<u8>, frame: &[u8]) -> 
 
 fn queue_frame_nonblocking(
     socket: &mut UnixStream,
-    pending: &mut Vec<u8>,
+    pending: &mut PendingFrameQueue,
     frame: &[u8],
 ) -> MutationQueue {
     match drain_pending(socket, pending) {
-        Ok(()) => {}
+        Ok(DrainOutcome::Empty) => {}
+        Ok(DrainOutcome::Pending) => {
+            // An earlier frame is still draining. The stream is mid-frame, so a new
+            // frame can only join the queue; it must not be interleaved on the wire.
+            return if pending.len().saturating_add(frame.len()) > MAX_PENDING_MUTATION_BYTES {
+                MutationQueue::Dropped
+            } else {
+                pending.extend_from_slice(frame);
+                MutationQueue::Queued
+            };
+        }
         Err(error) => return MutationQueue::PeerGone(error),
-    }
-    if !pending.is_empty() {
-        // An earlier frame is still draining. The stream is mid-frame, so a new
-        // frame can only join the queue; it must not be interleaved on the wire.
-        return if pending.len().saturating_add(frame.len()) > MAX_PENDING_MUTATION_BYTES {
-            MutationQueue::Dropped
-        } else {
-            pending.extend_from_slice(frame);
-            MutationQueue::Queued
-        };
     }
     let mut rest = frame;
     while !rest.is_empty() {
@@ -295,16 +287,17 @@ fn queue_frame_nonblocking(
 ///
 /// `Ok(true)` means the stream is framed again (nothing pending) and a request
 /// may be written. `Ok(false)` means the queue still holds a mid-frame tail: a
-/// cache read must degrade to a miss rather than corrupt the stream (DT-10).
-fn try_drain_pending(socket: &mut UnixStream, pending: &mut Vec<u8>) -> io::Result<bool> {
+/// cache read must degrade to a miss rather than corrupt the stream.
+fn try_drain_pending(socket: &mut UnixStream, pending: &mut PendingFrameQueue) -> io::Result<bool> {
     if pending.is_empty() {
         return Ok(true);
     }
     socket.set_nonblocking(true)?;
     let drain_result = drain_pending(socket, pending);
     let restore_result = socket.set_nonblocking(false);
-    drain_result.and(restore_result)?;
-    Ok(pending.is_empty())
+    let outcome = drain_result?;
+    restore_result?;
+    Ok(outcome == DrainOutcome::Empty)
 }
 
 pub struct IpcCacheClient {
@@ -338,10 +331,10 @@ pub struct IpcCacheClient {
     last_mutation_at: Option<Instant>,
     /// Last successful heartbeat, used to space telemetry round-trips.
     last_heartbeat_at: Option<Instant>,
-    /// Unwritten mutation-frame bytes (DT-10). Non-empty means the byte stream
+    /// Unwritten mutation-frame bytes. Non-empty means the byte stream
     /// is mid-frame: a request would corrupt it, so reads degrade to a miss
     /// until the queue drains.
-    pending_frame: Vec<u8>,
+    pending_frame: PendingFrameQueue,
     deferred_invalidations: DeferredInvalidations,
     unacked_promote_bytes: usize,
     unacked_promote_frames: u32,
@@ -386,7 +379,7 @@ impl IpcCacheClient {
             mirror_pause_until: None,
             last_mutation_at: None,
             last_heartbeat_at: None,
-            pending_frame: Vec::new(),
+            pending_frame: PendingFrameQueue::new(),
             deferred_invalidations: DeferredInvalidations::default(),
             unacked_promote_bytes: 0,
             unacked_promote_frames: 0,
@@ -474,7 +467,7 @@ impl IpcCacheClient {
         // the zero-target refusal becomes invisible to every consumer.
         self.target_bytes = resp.offset;
         self.observe_cached_kib(resp.aux);
-        // target_bytes == 0 means the worker has no VRAM provider (GAP-6):
+        // target_bytes == 0 means the worker has no VRAM provider:
         // report Unavailable so telemetry and cascade gates see the truth.
         // A capacity refusal is not a fault and needs no destructive repair.
         if self.target_bytes == 0 {
@@ -605,7 +598,7 @@ impl IpcCacheClient {
     /// Cache occupancy and codec health from the last heartbeat.
     ///
     /// Logical cache bytes are cache occupancy in the worker's address space —
-    /// never guest or host RAM (DT-8).
+    /// never guest or host RAM.
     pub fn cache_telemetry(&self) -> Option<&WorkerCacheTelemetry> {
         self.cache_telemetry.as_ref()
     }
@@ -626,7 +619,7 @@ impl IpcCacheClient {
         match queue_frame(&mut self.socket, &mut self.pending_frame, &frame) {
             MutationQueue::Queued => {}
             MutationQueue::Dropped => {
-                // DT-10/DT-11: a dropped `Promote` only means "not cached",
+                // contract requirement/contract requirement: a dropped `Promote` only means "not cached",
                 // so a later read is a miss — the correct answer. A dropped
                 // `Update` would leave pre-write bytes in the worker that a
                 // later Hit could serve, so it is converted into
@@ -639,7 +632,7 @@ impl IpcCacheClient {
             }
             MutationQueue::PeerGone(error) => {
                 // Surface the errno: a deterministic peer error is the only
-                // remaining reason a mutation send fails closed (DT-10), and
+                // remaining reason a mutation send fails closed, and
                 // operators need to tell EPIPE from a bad descriptor.
                 eprintln!("[ramsharedd] mutation frame write error: {error}");
                 self.fail("nonblocking mutation frame write failed");

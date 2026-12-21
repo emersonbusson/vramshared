@@ -572,3 +572,48 @@ pub(super) fn sealed_distro_or_unknown() -> String {
         .map(|identity| identity.distro)
         .unwrap_or_else(|_| "the selected distro".to_string())
 }
+
+#[cfg(test)]
+mod uma_hint_contract_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn sealed_discrete_cap_survives_uma_hint_injection() {
+        let valid = sealed_origin_test_fixture();
+        let parsed = parse_sealed_origin_config(&valid).unwrap();
+        assert_eq!(
+            parsed.physical_cache_cap_mib,
+            DEFAULT_PHYSICAL_CACHE_CAP_MIB
+        );
+        assert_eq!(parsed.logical_capacity_mib, 4096);
+
+        // Lowering the sealed discrete cap below 1,024 MiB must be refused.
+        let lowered_cap =
+            valid.replace("physical_cache_cap_mib=1024", "physical_cache_cap_mib=512");
+        assert!(parse_sealed_origin_config(&lowered_cap).is_err());
+
+        // Injecting UMA or mode hint keys into the sealed origin config must fail closed.
+        for injected in [
+            "reserve_mode=carveout-igpu",
+            "uma_carveout_mib=512",
+            "gpu_backend=d3d12",
+            "allow_uma_trial=true",
+        ] {
+            let tampered = format!("{valid}\n{injected}");
+            assert!(
+                parse_sealed_origin_config(&tampered).is_err(),
+                "injected key must be rejected: {injected}"
+            );
+        }
+
+        // Tampering with schema version or host manifest hash fails closed.
+        let bad_schema = valid.replace("schema_version=3", "schema_version=4");
+        assert!(parse_sealed_origin_config(&bad_schema).is_err());
+        let bad_hash = valid.replace(
+            "host_manifest_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "host_manifest_sha256=not-a-sha256",
+        );
+        assert!(parse_sealed_origin_config(&bad_hash).is_err());
+    }
+}

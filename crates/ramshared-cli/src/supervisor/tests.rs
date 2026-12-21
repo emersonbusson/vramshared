@@ -21,27 +21,6 @@ pub(super) const GIB: u64 = 1024 * 1024 * 1024;
 
 pub(super) static TEMP: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) struct RuntimeWriteHookGuard;
-
-impl RuntimeWriteHookGuard {
-    fn install(hook: RuntimeWriteHook) -> Self {
-        RUNTIME_WRITE_HOOK.with(|slot| {
-            assert!(
-                slot.borrow().is_none(),
-                "runtime write hook already installed"
-            );
-            *slot.borrow_mut() = Some(hook);
-        });
-        Self
-    }
-}
-
-impl Drop for RuntimeWriteHookGuard {
-    fn drop(&mut self) {
-        RUNTIME_WRITE_HOOK.with(|slot| *slot.borrow_mut() = None);
-    }
-}
-
 pub(super) struct FakeUnitRunner {
     pub(super) calls: RefCell<Vec<Vec<String>>>,
     pub(super) fail: bool,
@@ -57,10 +36,10 @@ impl UnitActionRunner for FakeUnitRunner {
         Ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
     }
 
-    fn run(&self, args: &[&str]) -> Result<(), String> {
+    fn thaw(&self, unit: &str) -> Result<(), String> {
         self.calls
             .borrow_mut()
-            .push(args.iter().map(|value| (*value).to_string()).collect());
+            .push(vec!["thaw".into(), unit.into()]);
         if self.fail {
             Err("fixture systemctl refusal".into())
         } else {
@@ -75,10 +54,10 @@ impl UnitActionRunner for StaleIdentityRunner {
         Ok("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into())
     }
 
-    fn run(&self, args: &[&str]) -> Result<(), String> {
+    fn thaw(&self, unit: &str) -> Result<(), String> {
         self.calls
             .borrow_mut()
-            .push(args.iter().map(|value| (*value).to_string()).collect());
+            .push(vec!["thaw".into(), unit.into()]);
         Ok(())
     }
 }
@@ -123,12 +102,7 @@ pub(super) fn run_isolated_guarded_transition_fixture() {
         &state_path,
         &ledger_root,
         &decision,
-        &ActionPaths {
-            runtime: &root.join("runtime"),
-            ledger: &ledger_root.join("reservations.json"),
-            daemon_instance_id: Some("fixture-daemon"),
-            issued_at_unix_ms: Some(1_000),
-        },
+        &ActionPaths::new(&root.join("runtime"), Some("fixture-daemon")),
         &runner,
         &identity,
         1_000,
@@ -207,43 +181,30 @@ pub(super) fn ledger_fixture(rows: &[(&str, u64, &str)]) -> String {
     .to_string()
 }
 
-pub(super) fn sample(
-    available_gib: u64,
-    reserve_gib: u64,
-    psi: f64,
-    delay: u64,
-    time: u64,
-) -> PressureSample {
+pub(super) fn write_legacy_freeze(runtime: &Path, phase: &str) -> std::path::PathBuf {
+    fs::create_dir_all(runtime).unwrap();
+    let path = runtime.join("frozen-scope.json");
+    fs::write(
+        &path,
+        serde_json::json!({
+            "schema_version": 3,
+            "phase": phase,
+            "unit": "ramshared-batch-fixture.scope",
+            "invocation_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "updated_at_unix_ms": 1_000,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+pub(super) fn sample(available_gib: u64, reserve_gib: u64, psi: f64, delay: u64) -> PressureSample {
     PressureSample {
         memory_available_bytes: available_gib * GIB,
         control_reserve_bytes: reserve_gib * GIB,
         psi_full_avg10: psi,
         sample_delay_ms: delay,
-        elapsed_ms: time,
-    }
-}
-
-pub(super) struct FreezeEvidenceRunner {
-    pub(super) frozen_path: std::path::PathBuf,
-    pub(super) saw_pending: RefCell<bool>,
-}
-
-impl UnitActionRunner for FreezeEvidenceRunner {
-    fn current_invocation_id(&self, _unit: &str) -> Result<String, String> {
-        Ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
-    }
-
-    fn run(&self, _args: &[&str]) -> Result<(), String> {
-        let pending = fs::read_to_string(&self.frozen_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .is_some_and(|value| {
-                value["phase"] == "pending"
-                    && value["unit"] == "ramshared-batch-fixture.scope"
-                    && value["invocation_id"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            });
-        *self.saw_pending.borrow_mut() = pending;
-        Err("injected freeze refusal".into())
     }
 }
 
@@ -254,7 +215,7 @@ impl UnitActionRunner for HugeErrorRunner {
         Ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
     }
 
-    fn run(&self, _args: &[&str]) -> Result<(), String> {
+    fn thaw(&self, _unit: &str) -> Result<(), String> {
         Err(format!(
             "{}\n\0\u{001b}\u{0085}tail",
             "x".repeat(1024 * 1024)

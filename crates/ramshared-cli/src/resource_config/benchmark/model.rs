@@ -5,7 +5,7 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/resource_config/benchmark/model.rs
 //! Pure policy, geometry, scheduling, statistics, and recommendation logic for
-//! `ramshared config benchmark` (`SPEC.md` DT-14..DT-16, DT-19, DT-21).
+//! `ramshared config benchmark` (`design documentation` contract requirement..contract requirement, contract requirement, contract requirement).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -20,39 +20,30 @@ use super::super::linux_storage;
 use super::super::{InventoryError, MountInfo, ResourceSnapshot, RuntimePlatform, sample_is_fresh};
 use super::{BenchmarkRequest, BenchmarkUseCase};
 
-/// Maximum eligible volumes allowed in a single consented benchmark run (DT-14).
 pub(crate) const MAX_BENCHMARK_VOLUMES: usize = 8;
-/// Rounds executed per run; every volume runs one sample per round (DT-14, DT-15).
 pub(crate) const ROUNDS_PER_VOLUME: usize = 3;
-/// Fixed sequential buffer size (`1 MiB`) used by the worker (DT-14, DT-21).
 pub(crate) const SEQ_BUFFER_BYTES: usize = 1024 * 1024;
-/// Sequential chunks written per sample (`31 MiB`).
 pub(crate) const SEQ_CHUNKS_PER_SAMPLE: usize = 31;
-/// Total sequential write payload per sample (`31 MiB`, DT-21).
 pub(crate) const SEQ_WRITE_BYTES: u64 = (SEQ_CHUNKS_PER_SAMPLE as u64) * (SEQ_BUFFER_BYTES as u64);
-/// Small durable write block size (`4 KiB`, DT-21).
 pub(crate) const SMALL_WRITE_BYTES: usize = 4096;
-/// Distinct small writes with individual `fdatasync` per sample (`256`, DT-21).
 pub(crate) const SMALL_WRITES_PER_SAMPLE: usize = 256;
-/// Stride coprime to `256` so the 256 4 KiB slots are visited in non-sequential order.
 const SMALL_WRITE_PERM_STRIDE: usize = 97;
-/// Total payload writes per sample (`32 MiB`, DT-14, DT-21).
 pub(crate) const SAMPLE_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum payload writes per volume across three samples (`96 MiB`, DT-14, DT-19).
+/// Maximum payload writes per volume across three samples (`96 MiB`, contract requirement, contract requirement).
 pub(crate) const PER_VOLUME_WRITE_CAP_BYTES: u64 =
     (ROUNDS_PER_VOLUME as u64) * SAMPLE_PAYLOAD_BYTES;
-/// Maximum payload writes across an 8-volume run (`768 MiB`, DT-14).
+/// Maximum payload writes across an 8-volume run (`768 MiB`, contract requirement).
 pub(crate) const RUN_WRITE_CAP_BYTES: u64 =
     (MAX_BENCHMARK_VOLUMES as u64) * PER_VOLUME_WRITE_CAP_BYTES;
-/// Total durable small-write observations per volume across 3 rounds (`768`, DT-21).
+/// Total durable small-write observations per volume across 3 rounds (`768`, contract requirement).
 pub(crate) const SMALL_WRITE_OBSERVATIONS_PER_VOLUME: usize =
     ROUNDS_PER_VOLUME * SMALL_WRITES_PER_SAMPLE;
-/// Required free bytes per volume: `96 MiB + 10 GiB` reserve floor (DT-19).
+/// Required free bytes per volume: `96 MiB + 10 GiB` reserve floor.
 pub(crate) const BENCHMARK_REQUIRED_FREE_BYTES: u64 =
     PER_VOLUME_WRITE_CAP_BYTES + DISK_RESERVE_FLOOR_BYTES;
-/// Per-volume sequential child-worker deadline (`120 s`, DT-21).
+/// Per-volume sequential child-worker deadline (`120 s`, contract requirement).
 pub(crate) const VOLUME_WORKER_DEADLINE: Duration = Duration::from_secs(120);
-/// Relative median advantage required to recommend a leader (`10%`, DT-15).
+/// Relative median advantage required to recommend a leader (`10%`, contract requirement).
 pub(crate) const LEADER_MARGIN_RATIO: f64 = 0.10;
 /// Minimum available guest RAM required before running benchmark I/O (128 MiB).
 const MIN_AVAILABLE_RAM_BYTES: u64 = 128 * 1024 * 1024;
@@ -122,7 +113,7 @@ pub(crate) struct WorkerSampleOutcome {
     pub(crate) cleanup_verified: bool,
 }
 
-/// Per-volume aggregated summary across all three samples (`DT-15`, `DT-21`).
+/// Per-volume aggregated summary across all three samples (`contract requirement`, `contract requirement`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct VolumeBenchmarkResult {
     pub(crate) filesystem_uuid: String,
@@ -141,7 +132,7 @@ pub(crate) struct VolumeBenchmarkResult {
     pub(crate) cleanup_verified: bool,
 }
 
-/// Use-case-scoped recommendation output (`DT-15`: never a universal fastest claim).
+/// Use-case-scoped recommendation output (`contract requirement`: never a universal fastest claim).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct BenchmarkRecommendation {
     pub(crate) use_case: BenchmarkUseCase,
@@ -150,7 +141,7 @@ pub(crate) struct BenchmarkRecommendation {
     pub(crate) rationale: String,
 }
 
-/// Validate host RAM/PSI/RamShared status before starting or continuing benchmark writes (DT-16).
+/// Validate host RAM/PSI/RamShared status before starting or continuing benchmark writes.
 pub(crate) fn validate_runtime_health(
     snapshot: &ResourceSnapshot,
     health: &RuntimeHealthSnapshot,
@@ -213,7 +204,7 @@ pub(crate) fn validate_runtime_health(
     Ok(())
 }
 
-/// Build an immutable, capacity- and freshness-checked benchmark preview (`DT-14`, `DT-16`, `DT-19`).
+/// Build an immutable, capacity- and freshness-checked benchmark preview (`contract requirement`, `contract requirement`, `contract requirement`).
 pub(crate) fn build_benchmark_plan(
     snapshot: &ResourceSnapshot,
     request: &BenchmarkRequest,
@@ -451,7 +442,7 @@ fn enforce_volume_count(selected: &[BenchmarkVolume]) -> Result<(), InventoryErr
     Ok(())
 }
 
-/// Validate per-volume free capacity (`>= 96 MiB + 10 GiB`, DT-19).
+/// Validate per-volume free capacity (`>= 96 MiB + 10 GiB`, contract requirement).
 pub(crate) fn validate_volume_reserve(volume: &BenchmarkVolume) -> Result<(), InventoryError> {
     if volume.free_bytes < BENCHMARK_REQUIRED_FREE_BYTES {
         return Err(InventoryError(format!(
@@ -464,7 +455,7 @@ pub(crate) fn validate_volume_reserve(volume: &BenchmarkVolume) -> Result<(), In
     Ok(())
 }
 
-/// Revalidate one volume against a freshly captured snapshot before running its sample (DT-16).
+/// Revalidate one volume against a freshly captured snapshot before running its sample.
 pub(crate) fn revalidate_volume<'a>(
     snapshot: &'a ResourceSnapshot,
     expected: &BenchmarkVolume,
@@ -499,7 +490,7 @@ pub(crate) fn revalidate_volume<'a>(
     Ok((mount, refreshed))
 }
 
-/// Generate the 3-round rotated volume execution order (`DT-15`).
+/// Generate the 3-round rotated volume execution order (`contract requirement`).
 pub(crate) fn rotate_schedule(volumes: &[BenchmarkVolume]) -> Vec<Vec<String>> {
     let count = volumes.len();
     if count == 0 {
@@ -546,7 +537,7 @@ pub(crate) fn sample_seed(tx_id: &str, round: usize, stable_id: &str) -> u64 {
     ])
 }
 
-/// Summarize one volume's 3 verified samples into DT-15 / DT-21 metrics.
+/// Summarize one volume's 3 verified samples into contract requirement / contract requirement metrics.
 pub(crate) fn summarize_volume(
     volume: &BenchmarkVolume,
     samples: &[WorkerSampleOutcome],
@@ -617,26 +608,44 @@ pub(crate) fn summarize_volume(
     })
 }
 
-/// Evaluate DT-15 leader recommendation (`>= 10%` median difference and no metric conflict).
+/// Evaluate contract requirement leader recommendation (`>= 10%` median difference and no metric conflict).
 pub(crate) fn recommend_leader(
     use_case: BenchmarkUseCase,
     results: &[VolumeBenchmarkResult],
 ) -> BenchmarkRecommendation {
-    if results.len() <= 1 {
+    if results.is_empty() {
+        return BenchmarkRecommendation {
+            use_case,
+            status: "no_volumes",
+            recommended_stable_id: None,
+            rationale: "no volumes measured".into(),
+        };
+    }
+    if results.iter().any(|r| {
+        !r.cleanup_verified
+            || !r.sequential_median_mibs_per_sec.is_finite()
+            || r.sequential_median_mibs_per_sec <= 0.0
+            || !r.small_write_median_us.is_finite()
+            || r.small_write_median_us <= 0.0
+    }) {
+        return BenchmarkRecommendation {
+            use_case,
+            status: "invalid",
+            recommended_stable_id: None,
+            rationale: "invalid, non-positive, or unverified-cleanup metrics".into(),
+        };
+    }
+    if results.len() == 1 {
         return BenchmarkRecommendation {
             use_case,
             status: "single_volume",
-            recommended_stable_id: results.first().map(|r| r.stable_id.clone()),
+            recommended_stable_id: Some(results[0].stable_id.clone()),
             rationale: "single-volume baseline recorded; compare two or more volumes for ranking"
                 .into(),
         };
     }
-
     let leader = pick_leader(use_case, results);
-    for peer in results {
-        if peer.stable_id == leader.stable_id {
-            continue;
-        }
+    for peer in results.iter().filter(|p| p.stable_id != leader.stable_id) {
         if let Some(tie_reason) = compare_pair(use_case, leader, peer) {
             return BenchmarkRecommendation {
                 use_case,
@@ -646,7 +655,6 @@ pub(crate) fn recommend_leader(
             };
         }
     }
-
     BenchmarkRecommendation {
         use_case,
         status: "recommended",
@@ -665,10 +673,19 @@ fn pick_leader(
     results
         .iter()
         .min_by(|a, b| match use_case {
-            BenchmarkUseCase::Swap => a.small_write_median_us.total_cmp(&b.small_write_median_us),
+            BenchmarkUseCase::Swap => a
+                .small_write_median_us
+                .total_cmp(&b.small_write_median_us)
+                .then_with(|| {
+                    b.sequential_median_mibs_per_sec
+                        .total_cmp(&a.sequential_median_mibs_per_sec)
+                })
+                .then_with(|| a.stable_id.cmp(&b.stable_id)),
             BenchmarkUseCase::Origin => b
                 .sequential_median_mibs_per_sec
-                .total_cmp(&a.sequential_median_mibs_per_sec),
+                .total_cmp(&a.sequential_median_mibs_per_sec)
+                .then_with(|| a.small_write_median_us.total_cmp(&b.small_write_median_us))
+                .then_with(|| a.stable_id.cmp(&b.stable_id)),
         })
         .unwrap_or(&results[0])
 }
@@ -678,48 +695,30 @@ fn compare_pair(
     leader: &VolumeBenchmarkResult,
     peer: &VolumeBenchmarkResult,
 ) -> Option<String> {
-    match use_case {
-        BenchmarkUseCase::Swap => {
-            if peer.small_write_median_us <= 0.0 {
-                return Some("tie: invalid non-positive latency baseline".into());
-            }
-            let diff_ratio = (peer.small_write_median_us - leader.small_write_median_us)
-                / peer.small_write_median_us;
-            if diff_ratio < LEADER_MARGIN_RATIO {
-                return Some(format!(
-                    "tie: small-write latency difference vs {} is {:.1}% (< 10% threshold)",
-                    peer.stable_id,
-                    diff_ratio * 100.0
-                ));
-            }
-            if peer.sequential_median_mibs_per_sec > leader.sequential_median_mibs_per_sec {
-                return Some(format!(
-                    "tie: {} wins durable 4 KiB latency while {} leads sequential throughput",
-                    leader.stable_id, peer.stable_id
-                ));
-            }
-        }
-        BenchmarkUseCase::Origin => {
-            if leader.sequential_median_mibs_per_sec <= 0.0 {
-                return Some("tie: invalid non-positive throughput baseline".into());
-            }
-            let diff_ratio = (leader.sequential_median_mibs_per_sec
-                - peer.sequential_median_mibs_per_sec)
-                / leader.sequential_median_mibs_per_sec;
-            if diff_ratio < LEADER_MARGIN_RATIO {
-                return Some(format!(
-                    "tie: sequential throughput difference vs {} is {:.1}% (< 10% threshold)",
-                    peer.stable_id,
-                    diff_ratio * 100.0
-                ));
-            }
-            if peer.small_write_median_us < leader.small_write_median_us {
-                return Some(format!(
-                    "tie: {} wins sequential throughput while {} leads durable 4 KiB latency",
-                    leader.stable_id, peer.stable_id
-                ));
-            }
-        }
+    let (diff_ratio, conflict) = match use_case {
+        BenchmarkUseCase::Swap => (
+            (peer.small_write_median_us - leader.small_write_median_us)
+                / peer.small_write_median_us,
+            peer.sequential_median_mibs_per_sec > leader.sequential_median_mibs_per_sec,
+        ),
+        BenchmarkUseCase::Origin => (
+            (leader.sequential_median_mibs_per_sec - peer.sequential_median_mibs_per_sec)
+                / leader.sequential_median_mibs_per_sec,
+            peer.small_write_median_us < leader.small_write_median_us,
+        ),
+    };
+    if diff_ratio < LEADER_MARGIN_RATIO {
+        return Some(format!(
+            "tie: primary difference vs {} is {:.1}% (< 10% threshold)",
+            peer.stable_id,
+            diff_ratio * 100.0
+        ));
+    }
+    if conflict {
+        return Some(format!(
+            "tie: {} and {} split primary and secondary metrics",
+            leader.stable_id, peer.stable_id
+        ));
     }
     None
 }
@@ -738,8 +737,9 @@ fn median(values: &[f64]) -> f64 {
 fn nearest_rank_percentile(values: &[f64], percentile: f64) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let rank = ((sorted.len() as f64) * percentile).ceil() as usize;
-    let idx = rank.saturating_sub(1).min(sorted.len().saturating_sub(1));
+    let idx = (((sorted.len() as f64) * percentile).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len().saturating_sub(1));
     sorted[idx]
 }
 
@@ -749,15 +749,7 @@ fn stddev(values: &[f64]) -> f64 {
     }
     let n = values.len() as f64;
     let mean = values.iter().sum::<f64>() / n;
-    let variance = values
-        .iter()
-        .map(|v| {
-            let d = *v - mean;
-            d * d
-        })
-        .sum::<f64>()
-        / n;
-    variance.sqrt()
+    (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt()
 }
 
 fn compute_plan_hash(
@@ -774,22 +766,23 @@ fn compute_plan_hash(
         volumes: Vec<(&'a str, &'a str, u64, &'a str)>,
         schedule: &'a [Vec<String>],
     }
+    let vols: Vec<_> = volumes
+        .iter()
+        .map(|v| {
+            (
+                &*v.filesystem_uuid,
+                &*v.device_identity,
+                v.mount_id,
+                &*v.major_minor,
+            )
+        })
+        .collect();
     let encoded = serde_json::to_vec(&PlanHashInput {
         schema_version: 1,
         use_case,
         per_volume_write_cap_bytes: PER_VOLUME_WRITE_CAP_BYTES,
         required_free_bytes_per_volume: BENCHMARK_REQUIRED_FREE_BYTES,
-        volumes: volumes
-            .iter()
-            .map(|v| {
-                (
-                    v.filesystem_uuid.as_str(),
-                    v.device_identity.as_str(),
-                    v.mount_id,
-                    v.major_minor.as_str(),
-                )
-            })
-            .collect(),
+        volumes: vols,
         schedule,
     })
     .map_err(|error| InventoryError(format!("cannot encode benchmark plan hash: {error}")))?;

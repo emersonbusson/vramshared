@@ -22,7 +22,7 @@ use super::{
     strict_exact_swap_state_from_text,
 };
 
-/// Unifies the two types of DT-3 server handles (VRAM-with-residency or pure RAM) for
+/// Unifies the two types of contract requirement server handles (VRAM-with-residency or pure RAM) for
 /// a unified teardown in `run_ublk`.
 pub(super) enum UblkHandle {
     Vram(ublk_server::ServerHandleDt3VramResidency),
@@ -228,7 +228,7 @@ impl UblkRuntime for ProductionUblkRuntime {
                 RamBackend::new(size as usize),
             )?),
             BackendKind::Vulkan => {
-                return Err("ublk with --backend vulkan not supported (DT-11)".into());
+                return Err("ublk with --backend vulkan not supported".into());
             }
         };
         Ok(Box::new(ProductionUblkServer(handle)))
@@ -281,10 +281,10 @@ impl UblkRuntime for ProductionUblkRuntime {
     }
 }
 
-/// ublk path: serves `/dev/ublkbN` directly (io_uring), without socket. The DT-3 worker is the
+/// ublk path: serves `/dev/ublkbN` directly (io_uring), without socket. The contract requirement worker is the
 /// owner of the VRAM/CUDA context and runs the residency (canary §9/§9.4); DEMOTE performs
 /// swapoff of the served device itself. The lifecycle goes until SIGINT/SIGTERM.
-/// SPEC: docs/the architecture design F2.
+/// Contract: docs/the architecture design F2.
 pub(super) fn run_ublk(
     size: u64,
     force: bool,
@@ -305,12 +305,14 @@ pub(super) fn run_ublk_with_runtime(
     backend: BackendKind,
     runtime: &mut dyn UblkRuntime,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // DT-11: refusal before guard, memory lock, or device creation.
+    // contract requirement: refusal before guard, memory lock, or device creation.
     if let BackendKind::Vulkan = backend {
-        return Err("ublk with --backend vulkan not supported (DT-11: ublk \
+        return Err(
+            "ublk with --backend vulkan not supported (contract requirement: ublk \
              residency server is CUDA-fixed). Use --backend vram (CUDA), or Vulkan \
              via --slices (broker) / --transport nbd."
-            .into());
+                .into(),
+        );
     }
     runtime.guard_not_wsl2()?;
     // MCL_CURRENT only: MCL_FUTURE races dxgkrnl mapping and can hang the host.

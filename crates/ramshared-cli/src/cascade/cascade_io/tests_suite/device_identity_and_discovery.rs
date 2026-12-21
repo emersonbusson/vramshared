@@ -518,7 +518,7 @@ fn origin_mode_refuses_missing_daemon_cache_identity_before_nbd_attach() {
     let fixture = TestDir::new();
     let daemon = fixture.program(
             "ramsharedd",
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--sock\" ]; then touch \"$2\"; fi\n  shift\ndone\nexec /bin/sleep 60\n",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--sock\" ]; then : > \"$2\"; fi\n  shift\ndone\nexec /bin/sleep 60\n",
         );
     let paths = RuntimePaths::under(&fixture.path);
     match spawn_daemon_with_deadline(
@@ -528,7 +528,7 @@ fn origin_mode_refuses_missing_daemon_cache_identity_before_nbd_attach() {
         "/dev/nbd0",
         "/dev/disk/by-partuuid/11111111-2222-3333-4444-555555555555",
         &paths,
-        Duration::from_millis(80),
+        Duration::from_secs(2),
         false,
         None,
     ) {

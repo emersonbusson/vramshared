@@ -4,23 +4,23 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/control_plane.rs
-//! Product control-plane composition (native-vsock ITEM-3, RF-3, RF-6).
+//! Product control-plane composition (native-vsock verification item, contract requirement, contract requirement).
 //!
 //! Scope note — read this before changing the composition:
 //!
 //! This module implements the **transport and lease-maintenance** half of
-//! ITEM-3: the [`ControlPlane`] trait, [`VsockControlPlane`], and
+//! verification item: the [`ControlPlane`] trait, [`VsockControlPlane`], and
 //! [`HeartbeatLoop`]. The production composition lives in `cache_admission.rs`
 //! (`compose_cache_admission`): it builds the shared authority, adopts the
 //! already-verified sealed origin, supervises bounded attempts to reach the
 //! Windows peer, and hands the authority to
 //! `ramshared_block::AuthoritativeOriginBackend`, whose cache admission
-//! consults it (DT-9). A host with no vsock peer is `origin_only` and its
-//! cache is refused — verified test case Finding A was settled by SPEC DT-9,
+//! consults it. A host with no vsock peer is `origin_only` and its
+//! cache is refused — verified test case Finding A was settled by SPEC contract requirement,
 //! and this module no longer leaves that question open.
 //!
 //! This trait has exactly **one** production implementation,
-//! [`VsockControlPlane`]. A file-backed control plane is not defined: DT-9
+//! [`VsockControlPlane`]. A file-backed control plane is not defined: contract requirement
 //! keeps the locally sealed origin manifest as a local proof (not a
 //! transport) and removes the file lease/heartbeat path; a future fallback
 //! needs its own design and tests.
@@ -29,7 +29,7 @@
 //!
 //! - Every transport failure during handshake or heartbeat drives
 //!   [`ControlPlaneAuthority::on_vsock_disconnect`], which revokes cache
-//!   authority and preserves only the verified origin identity (RF-3).
+//!   authority and preserves only the verified origin identity.
 //! - A zero or non-positive heartbeat/lease interval from the peer is refused
 //!   before any state is accepted (arg smuggling).
 //! - Frame payloads are length-checked against the caller's cap before
@@ -126,7 +126,7 @@ pub trait ControlPlane: Send {
     fn admit_cache(&self, now_ms: u64) -> Result<(), GateError>;
 
     /// Authorise authoritative-origin I/O. Lease state must not take this down
-    /// (RF-3); only loss of the verified origin identity may.
+    ///; only loss of the verified origin identity may.
     fn admit_origin_io(&self) -> Result<(), GateError>;
 
     /// One lease-maintenance beat. On failure the authority is already moved
@@ -179,7 +179,7 @@ fn validate_cadence(c: NegotiatedCadence) -> Result<NegotiatedCadence, ControlPl
     Ok(c)
 }
 
-/// Native-vsock control plane: drives the DT-3 handshake and keeps the lease
+/// Native-vsock control plane: drives the contract requirement handshake and keeps the lease
 /// alive over one connected stream.
 pub struct VsockControlPlane<S: ipc::vsock::VsockStreamTrait> {
     stream: S,
@@ -226,7 +226,7 @@ impl<S: ipc::vsock::VsockStreamTrait> VsockControlPlane<S> {
     /// `secret` is supplied by the caller; this constructor never invents one.
     /// `origin` is an already-verified sealed origin — this module does not
     /// establish origin identity, it only carries it. It is installed on the
-    /// authority immediately so RF-3 holds from construction: origin I/O is
+    /// authority immediately so contract requirement holds from construction: origin I/O is
     /// available before any lease and survives lease loss and disconnect.
     pub fn new(
         stream: S,
@@ -266,7 +266,7 @@ impl<S: ipc::vsock::VsockStreamTrait> VsockControlPlane<S> {
 
     /// Publish this plane's authority into a shared slot the backend consults.
     ///
-    /// The mirror is a [`SessionAuthority`] (DT-4): retirement or supersession
+    /// The mirror is a [`SessionAuthority`]: retirement or supersession
     /// refuses late publication, including before a replacement lease exists.
     pub fn with_authority_mirror(mut self, mirror: SessionAuthority) -> Self {
         self.authority_mirror = Some(mirror);
@@ -375,9 +375,9 @@ impl<S: ipc::vsock::VsockStreamTrait> VsockControlPlane<S> {
         self.lease_deadline_ms
     }
 
-    /// Drive the DT-3 handshake and accept the resulting lease.
+    /// Drive the contract requirement handshake and accept the resulting lease.
     ///
-    /// Order (SPEC ITEM-3 / `HandshakeTranscript`):
+    /// Order:
     /// `Handshake` → `HandshakeAck` (verified) → `HandshakeFinish` →
     /// `LeaseRequest` → `LeaseGranted`.
     ///
@@ -590,7 +590,7 @@ impl<S: ipc::vsock::VsockStreamTrait> ControlPlane for VsockControlPlane<S> {
         let payload = ipc::encode_control(&beat)?;
         match self.exchange_heartbeat(&payload, now_ms) {
             Ok(()) => Ok(()),
-            // A clean lease expiry is not a transport failure. RF-3: lease
+            // A clean lease expiry is not a transport failure. contract requirement: lease
             // loss revokes cache authority and leaves the verified origin
             // path up, so this must stay at `OriginOnly` and must not be
             // downgraded to safe mode by the disconnect handler below.

@@ -255,4 +255,4 @@ fn off_budgets_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

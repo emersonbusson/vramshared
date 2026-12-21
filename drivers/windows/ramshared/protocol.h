@@ -6,7 +6,7 @@
 // File: drivers/windows/ramshared/protocol.h
 /* SPDX-License-Identifier: MIT */
 /*
- * RamShared Windows driver <-> service ABI (frozen for IMPL ITEM-4).
+ * RamShared Windows driver <-> service ABI (frozen for IMPL verification item).
  *
  * Layout is the single source of truth. The Rust mirror lives in
  * crates/ramshared-winsvc/src/proto.rs and must match byte-for-byte
@@ -87,7 +87,7 @@ typedef struct _RAMSHARED_REGISTER {
 	ramshared_u64 cq_ring_va;
 	ramshared_u64 data_area_va;
 	ramshared_u64 data_area_len;
-	/* auxiliary (DT-22); primary wake path = COMMIT_AND_FETCH IRP */
+	/* auxiliary; primary wake path = COMMIT_AND_FETCH IRP */
 	ramshared_u64 sq_event_handle;
 	ramshared_u64 cq_event_handle;
 } RAMSHARED_REGISTER, *PRAMSHARED_REGISTER;

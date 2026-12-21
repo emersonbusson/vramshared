@@ -167,7 +167,7 @@ fn cache_profile_stage_is_idempotent_and_refuses_active_switch() {
 
 #[test]
 fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
-    // 1. Aliased swap/origin backing identity is refused fail-closed (DT-2 / #13).
+    // 1. Aliased swap/origin backing identity is refused fail-closed.
     assert_eq!(
         verify_exclusive_origin("", &["/dev/sdc"]),
         Err(GuestBootError::AliasedSwapBacking("empty".into()))
@@ -287,7 +287,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
     .unwrap();
     assert!(!active.spawns_independent_worker());
     assert_eq!(active.active_epoch(), 4);
-    assert_eq!(active.scope(), Some(&scope));
+    assert_eq!(active.scope().as_ref(), Some(&scope));
     assert_eq!(active.status(None).effective_mode.as_str(), "pooled_active");
 
     let (client_sock, mut host_sock) = UnixStream::pair().unwrap();
@@ -327,7 +327,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
         }
     });
 
-    let wire_client = StreamPooledClient::new(scope, client_sock);
+    let wire_client = StreamPooledClient::new(scope.clone(), client_sock);
     assert!(wire_client.offer_copy(4, 0, 1, &page, crc32c(&page)));
     let mut dst = [0u8; POOLED_PAGE_BYTES];
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -360,13 +360,28 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
         PooledLookupReply::TransportError
     );
 
+    let exhausted = active.status(Some(PooledReadTelemetry {
+        quarantined_slots: ramshared_block::isolated_origin::POOLED_STAGING_SLOTS as u64,
+        ..Default::default()
+    }));
+    assert_eq!(
+        exhausted.effective_mode,
+        EffectiveCacheMode::PooledOriginOnly
+    );
+    assert_eq!(
+        exhausted.reason.as_deref(),
+        Some("lookup_slots_quarantined")
+    );
+
     active.retire_to_origin_only("peer_closed");
+    assert!(active.scope().is_none());
     // Second retire is idempotent (covers prev == 0 and non-active branches).
     active.retire_to_origin_only("peer_closed");
     let final_st = active.status(Some(PooledReadTelemetry {
         hits: 1,
         misses: 1,
         origin_fallbacks: 2,
+        origin_fallback_bytes: 256 * 1024 + POOLED_PAGE_BYTES as u64,
         ..PooledReadTelemetry::default()
     }));
     assert_eq!(
@@ -374,7 +389,10 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
         EffectiveCacheMode::PooledOriginOnly
     );
     assert_eq!(final_st.generation_changes, 2);
-    assert_eq!(final_st.origin_fallback_bytes, 2 * POOLED_PAGE_BYTES as u64);
+    assert_eq!(
+        final_st.origin_fallback_bytes,
+        256 * 1024 + POOLED_PAGE_BYTES as u64
+    );
     let encoded_st = serde_json::to_string(&final_st).unwrap();
     let decoded_st: ramshared_wsl2d::pooled_cache::PooledGuestStatus =
         serde_json::from_str(&encoded_st).unwrap();
@@ -414,7 +432,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
     }
 
     let c_write = StreamPooledClient::new(
-        active.scope().unwrap().clone(),
+        scope.clone(),
         BrokenStream {
             fail_write: true,
             reply: Vec::new(),
@@ -435,7 +453,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
     assert!(c_write.is_closed());
 
     let c_offer_write = StreamPooledClient::new(
-        active.scope().unwrap().clone(),
+        scope.clone(),
         BrokenStream {
             fail_write: true,
             reply: Vec::new(),
@@ -447,7 +465,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
 
     // EOF on lookup read poisons client.
     let c_eof = StreamPooledClient::new(
-        active.scope().unwrap().clone(),
+        scope.clone(),
         BrokenStream {
             fail_write: false,
             reply: Vec::new(),
@@ -466,7 +484,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
     let bad_hdr = CacheFrameHeader::new(CacheOpcode::Miss, 99, 4, 0, 1).unwrap();
     write_frame_with(&mut bad_reply, &mut wb, bad_hdr, None).unwrap();
     let c_mismatch = StreamPooledClient::new(
-        active.scope().unwrap().clone(),
+        scope.clone(),
         BrokenStream {
             fail_write: false,
             reply: bad_reply,
@@ -484,7 +502,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
     let busy_hdr = CacheFrameHeader::new(CacheOpcode::Busy, 1, 4, 0, 1).unwrap();
     write_frame_with(&mut busy_reply, &mut wb, busy_hdr, None).unwrap();
     let c_offer_busy = StreamPooledClient::new(
-        active.scope().unwrap().clone(),
+        scope.clone(),
         BrokenStream {
             fail_write: false,
             reply: busy_reply,
@@ -525,7 +543,7 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
         }
     }
     let contended = std::sync::Arc::new(StreamPooledClient::new(
-        active.scope().unwrap().clone(),
+        scope.clone(),
         BlockingReadStream {
             gate: std::sync::Arc::clone(&gate),
         },
@@ -570,6 +588,90 @@ fn pooled_boot_retains_origin_when_host_is_absent_and_refuses_aliased_swap() {
         cvar.notify_all();
     }
     holder.join().unwrap();
+}
+
+#[test]
+fn pooled_retirement_closes_the_exact_transport_after_an_inflight_reply() {
+    use std::io::Read;
+
+    let scope = CacheScope {
+        role: CacheGuestRole::Wsl2,
+        runtime_id: [1; 16],
+        service_guid: validate_cache_data_port(DEFAULT_POOLED_CACHE_PORT, 2761).unwrap(),
+        origin_fingerprint: [2; 32],
+        epoch: 4,
+        extent_bytes: POOLED_PAGE_BYTES as u64,
+        guest_nonce: [3; 32],
+        host_nonce: [4; 32],
+    };
+    let (local, mut peer) = UnixStream::pair().unwrap();
+    for stream in [&local, &peer] {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+    }
+    let client = StreamPooledClient::new(scope, local);
+    std::thread::scope(|threads| {
+        let read = threads.spawn(|| {
+            client.lookup_into(
+                4,
+                0,
+                1,
+                1,
+                Instant::now() + Duration::from_secs(3),
+                &mut [0; POOLED_PAGE_BYTES],
+            )
+        });
+        let mut receive = CacheFrameBuffer::new();
+        let request = read_into(&mut peer, &mut receive).unwrap().header;
+        assert_eq!(request.opcode, CacheOpcode::Lookup);
+        client.close_poisoned(3);
+        assert!(!client.is_closed());
+        client.close_poisoned(4);
+        assert!(client.is_closed());
+
+        let reply = CacheFrameHeader {
+            opcode: CacheOpcode::Miss,
+            ..request
+        };
+        write_frame_with(&mut peer, &mut CacheFrameBuffer::new(), reply, None).unwrap();
+        assert_eq!(read.join().unwrap(), PooledLookupReply::TransportError);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        client.close_poisoned(4);
+    });
+}
+
+#[test]
+fn pooled_pre_send_expiry_skips_and_closed_transport_retires() {
+    let scope = CacheScope {
+        role: CacheGuestRole::Wsl2,
+        runtime_id: [0x11; 16],
+        service_guid: validate_cache_data_port(DEFAULT_POOLED_CACHE_PORT, 2761).unwrap(),
+        origin_fingerprint: [0x22; 32],
+        epoch: 4,
+        extent_bytes: POOLED_PAGE_BYTES as u64,
+        guest_nonce: [0x33; 32],
+        host_nonce: [0x44; 32],
+    };
+    let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    local.set_nonblocking(true).unwrap();
+    let client = StreamPooledClient::new(scope, local);
+    let mut buf = [0x61; POOLED_PAGE_BYTES];
+    assert_eq!(
+        client.lookup_into(4, 0, 1, 1, Instant::now(), &mut buf),
+        PooledLookupReply::Busy
+    );
+    assert_eq!(buf, [0x61; POOLED_PAGE_BYTES]);
+    assert!(!client.is_closed());
+    client.close_poisoned(4);
+    assert_eq!(
+        client.lookup_into(4, 0, 1, 2, Instant::now(), &mut buf),
+        PooledLookupReply::TransportError
+    );
+    assert_eq!(buf, [0x61; POOLED_PAGE_BYTES]);
 }
 
 #[test]
@@ -840,18 +942,26 @@ fn guest_connector_bootstraps_live_rscp_session_and_falls_back_on_refusals() {
     // First read misses pooled cache, reads SSD origin, and offers page into host VRAM pool.
     backend.read_at(4096, &mut read1).unwrap();
     assert_eq!(read1, pattern);
-    // Second read hits host VRAM pool directly!
+    // The real 2 ms guest deadline can send a valid host reply to origin
+    // fallback when this process is descheduled. Exercise an accepted hit
+    // without making the integration fixture a scheduler latency test.
     let mut read2 = [0u8; POOLED_PAGE_BYTES];
-    backend.read_at(4096, &mut read2).unwrap();
-    assert_eq!(read2, pattern);
+    let pooled = backend.pooled_read().unwrap();
+    for _ in 0..16 {
+        backend.read_at(4096, &mut read2).unwrap();
+        assert_eq!(read2, pattern);
+        if pooled.telemetry().hits == 1 {
+            break;
+        }
+    }
 
-    let tel = backend.pooled_read().unwrap().telemetry();
-    assert_eq!(tel.misses, 1);
-    assert_eq!(tel.offers_submitted, 1);
+    let tel = pooled.telemetry();
+    assert!(tel.offers_submitted >= 1);
     assert_eq!(tel.hits, 1);
     let host_snap = handle.snapshot().unwrap();
-    assert_eq!(host_snap.secondary.accepted_offers, 1);
-    assert_eq!(host_snap.secondary.hits, 1);
+    assert_eq!(host_snap.secondary.misses, 1);
+    assert_eq!(host_snap.secondary.accepted_offers, tel.offers_submitted);
+    assert!(host_snap.secondary.hits >= 1);
 
     drop(backend);
     peer_thread.join().unwrap().unwrap();

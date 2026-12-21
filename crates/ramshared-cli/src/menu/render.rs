@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -186,9 +187,19 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &MenuState, header: &
                 .unwrap_or("n/a")
                 .to_string()
         };
+        let vram_color = if vram.starts_with("ACTIVE") {
+            DOC_EMERALD
+        } else if matches!(
+            vram.as_str(),
+            "STALE" | "UNAVAILABLE" | "STUCK" | "RESTRICTED"
+        ) {
+            DOC_GOLD
+        } else {
+            DOC_LAVENDER
+        };
         spans.push(sep.clone());
         spans.push(Span::styled("VRAM ", Style::default().fg(SLATE_MUTED)));
-        spans.push(Span::styled(vram, Style::default().fg(DOC_LAVENDER)));
+        spans.push(Span::styled(vram, Style::default().fg(vram_color)));
     }
     spans.push(sep.clone());
     spans.push(Span::styled("Daemon ", Style::default().fg(SLATE_MUTED)));
@@ -428,7 +439,7 @@ fn build_inspector_lines(
             if item.requires_root {
                 "⚡ requer sudo"
             } else {
-                "✓ usuário comum"
+                crate::monitor::pt_br::REGULAR_USER
             },
             format!(
                 "▸ Pressione [{}], [Enter] ou clique para executar",
@@ -524,7 +535,7 @@ fn append_architecture_guide(lines: &mut Vec<Line<'static>>, lang: Language, inn
             ("Tier 3 · SSD  ", "authoritative origin · swapoff-first"),
         ),
         Language::PtBr => (
-            "ARQUITETURA DA CASCATA",
+            crate::monitor::pt_br::CASCADE_ARCHITECTURE,
             ("Tier 1 · ZRAM ", "lzo-rle em RAM + recompressão zstd fria"),
             ("Tier 2 · VRAM ", "cache CUDA/PTX LZ4 (fail-closed)"),
             ("Tier 3 · SSD  ", "origem autoritativa · swapoff-first"),
@@ -707,8 +718,8 @@ fn render_confirm_modal(frame: &mut Frame<'_>, item_index: usize, lang: Language
             "[n / Esc] Cancel safely",
         ),
         Language::PtBr => (
-            " Confirmar Ação ",
-            "Esta ação altera pressão de memória ou o estado ativo da cascata:",
+            crate::monitor::pt_br::CONFIRM_TITLE,
+            crate::monitor::pt_br::CONFIRM_WARNING,
             "[y] Sim, executar agora",
             "[n / Esc] Cancelar com segurança",
         ),
@@ -858,7 +869,7 @@ mod tests {
             })
             .expect("draw PT confirm");
         let confirm = buffer_text(&terminal);
-        assert!(confirm.contains("Confirmar Ação"));
+        assert!(confirm.contains(crate::monitor::pt_br::EXPECTED_CONFIRM));
         assert!(confirm.contains("ramshared down"));
 
         state.mode = MenuMode::Browse;

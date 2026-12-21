@@ -10,6 +10,11 @@
  * RamShared - Hardware-Accelerated VRAM Block Driver
  *
  * Copyright (C) 2026 Emerson Busson <emersonbusson@gmail.com>
+ * Author: Emerson Busson
+ * Email: emersonbusson@gmail.com
+ * GitHub: https://github.com/emersonbusson
+ * LinkedIn: https://www.linkedin.com/in/emersonbusson
+ * Source: https://github.com/emersonbusson/vramshared
  */
 
 #include <linux/module.h>
@@ -87,7 +92,7 @@ static int ramshared_pci_probe(struct pci_dev *pdev,
 	}
 
 	bar_len = pci_resource_len(pdev, 0);
-	/* SPEC: kernel-pci-bar-capacity-contract §RF-1. */
+	/* Contract: kernel-pci-bar-capacity-contract §contract requirement. */
 	if (bar_len == 0 || (u64)bar_len < capacity_bytes) {
 		dev_err(&pdev->dev,
 			"BAR0 is smaller than requested capacity (%llu < %llu)\n",

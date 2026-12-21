@@ -6,7 +6,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/customer/transition.rs
-//! Shared mutation guard and durable package-exclusion admission (ITEM-5).
+//! Shared mutation guard and durable package-exclusion admission.
 //!
 //! One owner of customer mutation. Unit, package and direct CLI paths all
 //! acquire the guard declared in [`super::transition_custody`]; none of them

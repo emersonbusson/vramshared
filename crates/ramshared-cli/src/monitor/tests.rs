@@ -83,6 +83,7 @@ pub(super) fn observation(ok: bool, with_gpu: bool) -> Observation {
             .expect("fixture GPU budget")
         }),
         tier_devices: TierDeviceNames::default(),
+        zram_cpu: None,
         operation_progress: None,
         top_processes: Vec::new(),
         errors: Vec::new(),
@@ -288,7 +289,7 @@ pub(super) fn zram_swap_entry() -> crate::cascade::SwapEntry {
     }
 }
 
-/// SPEC ITEM-1, discipline #16: a tier whose backing device was
+/// SPEC verification item, discipline #16: a tier whose backing device was
 /// detached keeps serving from RAM and reports the degradation instead
 /// of ACTIVE. The state comes from the one derivation; the row does not
 /// re-derive it.
@@ -313,7 +314,7 @@ fn zram_backing_dev_detach_keeps_the_tier_serving_and_reports_degraded() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// SPEC ITEM-5, discipline #16: removing the volatile half degrades the
+/// SPEC verification item, discipline #16: removing the volatile half degrades the
 /// tier; it does not lose it. The state stays `degraded` — not
 /// `inactive` and not `unmeasured` — so the RAM copy in the tier remains
 /// described and a page in it stays recoverable. The byte-for-byte
@@ -397,7 +398,7 @@ fn compression_row_draws_the_shrinkage_bar_from_the_two_counts() {
 
 #[test]
 fn an_acknowledged_write_is_never_acknowledged_without_a_lower_copy() {
-    // The invariant ITEM-5 owns: a volatile tier is only ever reported
+    // The invariant verification item owns: a volatile tier is only ever reported
     // as a cache of something that exists below. The label cannot say
     // `cache of X` when X was not observed — that would be
     // acknowledging a lower copy nobody named.

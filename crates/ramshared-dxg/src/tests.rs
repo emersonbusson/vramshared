@@ -4,6 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-dxg/src/tests.rs
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 use super::{
     AdapterLuid, AdapterLuidNamespace, BudgetProcess, BudgetQueryScope, BudgetRequest,
     BudgetSnapshot, DxgBudgetProvider, GpuBudgetProvider, select_adapter,
@@ -793,4 +794,292 @@ fn live_provider_queries_vgpu_interface_id_and_reopens_exact_interface_when_dxg_
         "DXG_VGPU_INTERFACE_LIVE=PASS iface_len={} reopened_luid_match=true",
         iface.len()
     );
+}
+
+#[test]
+fn dxg_topology_clamps_uma_sanitizes_utf16_and_refuses_software_or_zero_carveout() {
+    use super::topology::{
+        ADAPTER_TYPE_HYBRID_DISCRETE, ADAPTER_TYPE_HYBRID_INTEGRATED, ADAPTER_TYPE_PARAVIRTUALIZED,
+        ADAPTER_TYPE_RENDER_SUPPORTED, ADAPTER_TYPE_SOFTWARE_DEVICE, AdapterKind,
+        AdapterRegistryInfo, AdapterTypeFlags, KMTQAITYPE_ADAPTERREGISTRYINFO,
+        KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_GETSEGMENTSIZE, MAX_DISPLAY_SCALARS, REGISTRY_UTF16_LEN,
+        SegmentSizeInfo, classify_topology, enumerate_topologies_with, sanitize_registry_utf16,
+    };
+
+    // 1. UTF-16 registry sanitization: valid, >128 scalar truncation, sentinel without NUL,
+    // lone surrogate, ANSI escape, control char, BiDi override.
+    let mut reg = [u16::MAX; REGISTRY_UTF16_LEN];
+    let ok_name: Vec<u16> = "AMD Radeon(TM) Graphics".encode_utf16().collect();
+    reg[..ok_name.len()].copy_from_slice(&ok_name);
+    reg[ok_name.len()] = 0;
+    assert_eq!(
+        sanitize_registry_utf16(&reg).unwrap(),
+        "AMD Radeon(TM) Graphics"
+    );
+
+    // Display string bounded to 128 Unicode scalars.
+    let mut long_buf = [u16::MAX; REGISTRY_UTF16_LEN];
+    for slot in &mut long_buf[..200] {
+        *slot = b'A' as u16;
+    }
+    long_buf[200] = 0;
+    assert_eq!(
+        sanitize_registry_utf16(&long_buf).unwrap().chars().count(),
+        MAX_DISPLAY_SCALARS
+    );
+
+    // Sentinel-filled without NUL fails closed.
+    assert_eq!(
+        sanitize_registry_utf16(&[u16::MAX; REGISTRY_UTF16_LEN]),
+        Err(super::DxgError::Malformed("adapter_registry_info"))
+    );
+    // Lone surrogate fails closed.
+    let mut bad_surrogate = [0u16; REGISTRY_UTF16_LEN];
+    bad_surrogate[0] = 0xD800;
+    assert!(sanitize_registry_utf16(&bad_surrogate).is_err());
+    // Terminal ANSI ESC and BiDi override fail closed.
+    for forbidden in [0x001Bu16, 0x0007, 0x007F, 0x202E, 0x2066] {
+        let mut ctrl = [0u16; REGISTRY_UTF16_LEN];
+        ctrl[0] = b'X' as u16;
+        ctrl[1] = forbidden;
+        assert!(
+            sanitize_registry_utf16(&ctrl).is_err(),
+            "char 0x{forbidden:04x}"
+        );
+    }
+
+    // 2. Deterministic 4,096-case property sweep (seed 0x5A17D312) over UTF-16 & adapter type bits.
+    let mut rng = 0x5A17_D312u64;
+    for _ in 0..4096 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let flags = AdapterTypeFlags { value: rng as u32 };
+        let seg = SegmentSizeInfo {
+            dedicated_video_memory_size: if (rng >> 32) & 1 == 0 {
+                0
+            } else {
+                2_130_460_672
+            },
+            dedicated_system_memory_size: 0,
+            shared_system_memory_size: 15_993_245_696,
+        };
+        let (kind, claims) = classify_topology(flags, &seg);
+        if flags.software_device() {
+            assert_eq!(kind, AdapterKind::Software);
+            assert!(!claims);
+        } else if !flags.render_supported() {
+            assert_eq!(kind, AdapterKind::NonRender);
+            assert!(!claims);
+        } else if flags.hybrid_discrete() && flags.hybrid_integrated() {
+            assert_eq!(kind, AdapterKind::Ambiguous);
+            assert!(!claims);
+        } else if flags.hybrid_integrated() {
+            assert_eq!(kind, AdapterKind::IntegratedUma);
+            assert!(
+                !claims,
+                "UMA adapter must never claim independent physical VRAM"
+            );
+        } else if seg.dedicated_video_memory_size == 0 {
+            assert!(
+                !claims,
+                "zero dedicated bytes must never claim physical VRAM"
+            );
+        }
+    }
+
+    // 3. Full enumeration with handle custody, software refusal, zero-carveout refusal,
+    // forged echoed scope, and mid-loop failure closing every acquired handle exactly once.
+    let scope = BudgetQueryScope::current_process_local(0);
+    let file = std::fs::File::open("/dev/null").unwrap_or_else(|e| panic!("open: {e}"));
+    CLOSES.with(|c| c.borrow_mut().clear());
+    let topologies = enumerate_topologies_with(
+        &file,
+        &scope,
+        |_| Ok(fixture_infos()),
+        |_, query| match (query.adapter, query.query_type) {
+            (1, KMTQAITYPE_GETSEGMENTSIZE) => {
+                unsafe {
+                    *(query.private_driver_data as *mut SegmentSizeInfo) = SegmentSizeInfo {
+                        dedicated_video_memory_size: 2_130_460_672,
+                        dedicated_system_memory_size: 0,
+                        shared_system_memory_size: 15_993_245_696,
+                    };
+                }
+                Ok(true)
+            }
+            (1, KMTQAITYPE_ADAPTERTYPE) => {
+                unsafe {
+                    *(query.private_driver_data as *mut AdapterTypeFlags) = AdapterTypeFlags {
+                        value: ADAPTER_TYPE_RENDER_SUPPORTED
+                            | ADAPTER_TYPE_HYBRID_INTEGRATED
+                            | ADAPTER_TYPE_PARAVIRTUALIZED,
+                    };
+                }
+                Ok(true)
+            }
+            (2, KMTQAITYPE_GETSEGMENTSIZE) => {
+                unsafe {
+                    *(query.private_driver_data as *mut SegmentSizeInfo) = SegmentSizeInfo {
+                        dedicated_video_memory_size: 0,
+                        dedicated_system_memory_size: 0,
+                        shared_system_memory_size: 4_000_000_000,
+                    };
+                }
+                Ok(true)
+            }
+            (2, KMTQAITYPE_ADAPTERTYPE) => {
+                unsafe {
+                    *(query.private_driver_data as *mut AdapterTypeFlags) = AdapterTypeFlags {
+                        value: ADAPTER_TYPE_RENDER_SUPPORTED | ADAPTER_TYPE_SOFTWARE_DEVICE,
+                    };
+                }
+                Ok(true)
+            }
+            (_, KMTQAITYPE_ADAPTERREGISTRYINFO) => {
+                let info = unsafe { &mut *(query.private_driver_data as *mut AdapterRegistryInfo) };
+                let label: Vec<u16> = if query.adapter == 1 {
+                    "AMD Radeon Vega 8"
+                } else {
+                    "Microsoft Basic Render Driver"
+                }
+                .encode_utf16()
+                .collect();
+                info.adapter_string[..label.len()].copy_from_slice(&label);
+                info.adapter_string[label.len()] = 0;
+                Ok(true)
+            }
+            (_, super::uapi::KMTQAITYPE_VGPUINTERFACEID) => Ok(false),
+            _ => Ok(false),
+        },
+        record_close,
+    )
+    .unwrap_or_else(|e| panic!("topology fixture failed: {e}"));
+    assert_eq!(topologies.len(), 2);
+    CLOSES.with(|c| assert_eq!(*c.borrow(), vec![1, 2]));
+    assert_eq!(topologies[0].kind, AdapterKind::IntegratedUma);
+    assert!(!topologies[0].claims_physical_vram);
+    assert!(topologies[0].validate_hardware_candidate().is_ok());
+    assert_eq!(topologies[1].kind, AdapterKind::Software);
+    assert!(!topologies[1].claims_physical_vram);
+    assert_eq!(
+        topologies[1].validate_hardware_candidate(),
+        Err(super::DxgError::UnsupportedHardware)
+    );
+
+    // Zero carve-out hardware adapter is refused as experiment candidate.
+    let mut zero_carveout = topologies[0].clone();
+    zero_carveout.dedicated_video_memory_bytes = 0;
+    assert_eq!(
+        zero_carveout.validate_hardware_candidate(),
+        Err(super::DxgError::UnsupportedHardware)
+    );
+    // Discrete hardware adapter with positive dedicated bytes sets claims_physical_vram = true.
+    let (disc_kind, disc_claims) = classify_topology(
+        AdapterTypeFlags {
+            value: ADAPTER_TYPE_RENDER_SUPPORTED | ADAPTER_TYPE_HYBRID_DISCRETE,
+        },
+        &SegmentSizeInfo {
+            dedicated_video_memory_size: 4_000_000_000,
+            dedicated_system_memory_size: 0,
+            shared_system_memory_size: 8_000_000_000,
+        },
+    );
+    assert_eq!(disc_kind, AdapterKind::Discrete);
+    assert!(disc_claims);
+
+    // Echoed field tampering or mid-loop poison closes ALL acquired handles once!
+    CLOSES.with(|c| c.borrow_mut().clear());
+    let err = enumerate_topologies_with(
+        &file,
+        &scope,
+        |_| Ok(fixture_infos()),
+        |_, query| {
+            if query.adapter == 2 && query.query_type == KMTQAITYPE_ADAPTERREGISTRYINFO {
+                // Leave sentinel untouched (poisoned last string).
+                return Ok(true);
+            }
+            if query.query_type == KMTQAITYPE_GETSEGMENTSIZE {
+                unsafe {
+                    *(query.private_driver_data as *mut SegmentSizeInfo) = SegmentSizeInfo {
+                        dedicated_video_memory_size: 1024,
+                        dedicated_system_memory_size: 0,
+                        shared_system_memory_size: 4096,
+                    };
+                }
+                return Ok(true);
+            }
+            if query.query_type == KMTQAITYPE_ADAPTERTYPE {
+                unsafe {
+                    *(query.private_driver_data as *mut AdapterTypeFlags) = AdapterTypeFlags {
+                        value: ADAPTER_TYPE_RENDER_SUPPORTED,
+                    };
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        },
+        record_close,
+    );
+    assert_eq!(
+        err,
+        Err(super::DxgError::Malformed("adapter_registry_info"))
+    );
+    CLOSES.with(|c| assert_eq!(*c.borrow(), vec![1, 2]));
+
+    // Echoed query size tampering fails closed and closes handles.
+    CLOSES.with(|c| c.borrow_mut().clear());
+    let err_tamper = enumerate_topologies_with(
+        &file,
+        &scope,
+        |_| Ok(fixture_infos()),
+        |_, query| {
+            query.private_driver_data_size = 999;
+            Ok(true)
+        },
+        record_close,
+    );
+    assert_eq!(
+        err_tamper,
+        Err(super::DxgError::Malformed("query_adapter_info"))
+    );
+    CLOSES.with(|c| assert_eq!(*c.borrow(), vec![1, 2]));
+
+    // Live read-only topology probe on /dev/dxg when present.
+    let flags_all = AdapterTypeFlags { value: u32::MAX };
+    assert!(flags_all.paravirtualized() && flags_all.compute_only());
+    let ambig = super::AdapterTopology {
+        adapter_luid: AdapterLuid { low: 1, high: 0 },
+        adapter_namespace: AdapterLuidNamespace::WslGuest,
+        adapter_interface_id: None,
+        description: None,
+        kind: AdapterKind::Ambiguous,
+        raw_type_flags: ADAPTER_TYPE_RENDER_SUPPORTED,
+        dedicated_video_memory_bytes: 1024,
+        dedicated_system_memory_bytes: 0,
+        shared_system_memory_bytes: 0,
+        claims_physical_vram: false,
+    };
+    assert_eq!(
+        ambig.validate_hardware_candidate(),
+        Err(super::DxgError::UnsupportedHardware)
+    );
+    if std::path::Path::new("/dev/dxg").exists()
+        && let Ok(live) = super::open_and_enumerate_topologies()
+    {
+        assert!(!live.is_empty());
+        for topo in &live {
+            assert_eq!(topo.adapter_namespace, AdapterLuidNamespace::WslGuest);
+            if topo.kind == AdapterKind::IntegratedUma {
+                assert!(!topo.claims_physical_vram);
+            }
+            println!(
+                "DXG_TOPOLOGY_LIVE luid={} kind={:?} dedicated={} shared={} claims_phys={} desc={:?}",
+                topo.adapter_luid,
+                topo.kind,
+                topo.dedicated_video_memory_bytes,
+                topo.shared_system_memory_bytes,
+                topo.claims_physical_vram,
+                topo.description
+            );
+        }
+    }
 }

@@ -146,7 +146,7 @@ $guarded = New-LiveHealth 2500
 $guarded.ok = $false; $guarded.control_state = 'GUARDED'; $guarded.overall_state = 'BLOCKED'
 $identity = @{ boot_id = 'fixture-boot'; nonce = 'fixture-nonce'; pid = 42; start_time = 100 }
 $proof = [pscustomobject]@{
-    epoch_ms = 2500; errors = @()
+    epoch_ms = 2500; errors = @(); frozen_scope = $null; frozen_scope_live = $null
     supervisor = @{ schema_version = 3; control_state = 'GUARDED'; daemon_instance_id = '42-123'; written_at_unix_ms = 2500; supervisor_identity = $identity; action_results = @(@{ action = 'close_admission'; status = 'succeeded'; error = $null }) }
     admission = @{ schema_version = 1; control_state = 'GUARDED'; admission_open = $false; written_at_unix_ms = 2500; supervisor_identity = $identity }
 }
@@ -197,8 +197,18 @@ $critical.control_state = 'CRITICAL'
 $criticalProof = $proof | ConvertTo-Json -Depth 8 | ConvertFrom-Json
 $criticalProof.supervisor.control_state = 'CRITICAL'
 $criticalProof.admission.control_state = 'CRITICAL'
-if (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($criticalProof)) {
-    throw 'critical_without_required_protective_actions_accepted'
+if (-not (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($criticalProof))) {
+    throw 'critical_admission_only_proof_with_live_origin_rejected'
+}
+$thaw = $criticalProof | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+$thaw.supervisor.action_results += [pscustomobject]@{ action = 'thaw_discardable'; status = 'succeeded'; error = $null }
+if (-not (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($thaw))) {
+    throw 'completed_legacy_thaw_rejected'
+}
+$thaw.supervisor.action_results[1].status = 'failed'
+$thaw.supervisor.action_results[1].error = 'scope_identity_changed'
+if (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($thaw)) {
+    throw 'failed_legacy_thaw_accepted'
 }
 foreach ($action in @('reduce_vram_cache', 'freeze_discardable', 'request_reclaim')) {
     $criticalProof.supervisor.action_results += [pscustomobject]@{ action = $action; status = 'succeeded'; error = $null }
@@ -211,8 +221,8 @@ Write-Host 'SHARED_WSL_ORIGIN_FALLBACK_AND_CRITICAL_CONTROL=PASS'
 $held = $criticalProof | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $held.supervisor.action_results = @($held.supervisor.action_results | Where-Object { $_.action -cne 'freeze_discardable' })
 $unit = 'ramshared-batch-fixture.scope'
-$held | Add-Member NoteProperty frozen_scope ([pscustomobject]@{ schema_version = 3; phase = 'applied'; unit = $unit; invocation_id = ('a' * 32); updated_at_unix_ms = 2000 })
-$held | Add-Member NoteProperty frozen_scope_live ([pscustomobject]@{ Id = $unit; InvocationID = ('a' * 32); FreezerState = 'frozen'; ActiveState = 'active'; ControlGroup = ('/ramshared.slice/ramshared-workloads.slice/' + $unit) })
+$held.frozen_scope = [pscustomobject]@{ schema_version = 3; phase = 'applied'; unit = $unit; invocation_id = ('a' * 32); updated_at_unix_ms = 2000 }
+$held.frozen_scope_live = [pscustomobject]@{ Id = $unit; InvocationID = ('a' * 32); FreezerState = 'frozen'; ActiveState = 'active'; ControlGroup = ('/ramshared.slice/ramshared-workloads.slice/' + $unit) }
 if (-not (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($held))) {
     throw 'verified_live_applied_freeze_requires_duplicate_effect'
 }
@@ -232,8 +242,6 @@ $freeze = $empty.supervisor.action_results | Where-Object { $_.action -ceq 'free
 $freeze.status = 'failed'; $freeze.error = 'no_discardable_scope'
 if (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($empty)) { throw 'no_victim_refusal_without_authoritative_absence_proof_accepted' }
 $empty | Add-Member NoteProperty reservations ([pscustomobject]@{ schema_version = 3; next_ordinal = 2; reservations = @() })
-$empty | Add-Member NoteProperty frozen_scope $null
-$empty | Add-Member NoteProperty frozen_scope_live $null
 if (-not (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($empty))) { throw 'proved_no_victim_safe_refusal_rejected' }
 $empty.reservations.reservations = @([pscustomobject]@{ unit = $unit })
 if (Test-SharedWslPressureControlEvidence -PhaseHealth $phases -MonitorHealth @($critical) -ControlWitness @($empty)) { throw 'nonempty_ledger_treated_as_no_victim' }

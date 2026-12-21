@@ -33,7 +33,7 @@ pub(super) enum Transport {
 /// (without GPU). `Ram` exists to validate the **lifecycle/teardown** of the
 /// ublk daemon in **QEMU** (where there is no GPU); the teardown bug that hung
 /// WSL2 is independent of the backend. `Vulkan` covers broker + NBD single (generic paths); ublk
-/// with Vulkan is deferred (DT-11: the ublk residency server is CUDA-fixed).
+/// with Vulkan is deferred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BackendKind {
     Vram,
@@ -67,11 +67,11 @@ pub(super) struct AppArgs {
     /// Explicit operator acknowledgment for NBD-backed swap on WSL2 after
     /// the verified test case qualification. Travels with the CLI's `up` spawn.
     pub(super) accept_wsl2_nbd: bool,
-    /// Serve-pool worker count (SPEC wsl2-nbd-serving-throughput, DT-6):
+    /// Serve-pool worker count:
     /// default 4, bounded 1..=16. `1` reproduces the serialized loop.
     pub(super) serve_threads: usize,
     /// The tier device the spill pump serves (SPEC
-    /// zram-writeback-vram-tier DT-8). The zram that is backed by it is
+    /// zram-writeback-vram-tier contract requirement). The zram that is backed by it is
     /// discovered from the kernel, because the daemon starts before the
     /// cascade binds it. `None` keeps the daemon out of the writeback
     /// topology.
@@ -89,7 +89,7 @@ pub(super) struct AppArgs {
 impl AppArgs {
     /// Parses an explicit argv vector before any backend selection or side effect.
     /// Keeping this boundary injectable makes all public refusals testable without
-    /// loading CUDA/Vulkan or touching swap, NBD, or ublk state (memory-broker DT-46).
+    /// loading CUDA/Vulkan or touching swap, NBD, or ublk state (memory-broker contract requirement).
     pub(super) fn parse_from(args: &[String]) -> Result<Self, Box<dyn std::error::Error>> {
         let mut size = DEFAULT_SIZE;
         let mut size_explicit = false;
@@ -389,7 +389,7 @@ pub(super) fn parse_private_listen(s: &str) -> Result<std::net::SocketAddr, Stri
     Ok(addr)
 }
 
-/// Validates the combo of slice flags (DT-3: ublk is single-device in WSL2; `--slice-mb` mandatory).
+/// Validates the combo of slice flags.
 /// Slices ceiling: `StatusReply` embeds `Vec<Slice>+Vec<SliceIo>+Vec<TenantStatus>` in a single
 /// JSON line; above ~430 slices it exceeds the protocol's `MAX_LINE_BYTES` (64 KiB) and the other
 /// end rejects the line (ADR-0005). 256 gives margins (~38 KiB) and covers any real use case.
@@ -399,10 +399,7 @@ pub(super) fn validate_slice_flags(
     is_ublk: bool,
 ) -> Result<(), String> {
     if slices > 0 && is_ublk {
-        return Err(
-            "--slices does not combine with --transport ublk (DT-3: ublk single-device on WSL2)"
-                .into(),
-        );
+        return Err("--slices does not combine with --transport ublk".into());
     }
     if slices > 0 && slice_mb == 0 {
         return Err("--slices > 0 requires --slice-mb N".into());

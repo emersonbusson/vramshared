@@ -9,7 +9,7 @@ use super::super::*;
 use super::codec_fixtures::*;
 use super::*;
 
-/// `codec_admission_uses_full_parent_free_floor` — DT-4 / NFR-2.
+/// `codec_admission_uses_full_parent_free_floor` — contract requirement / NFR-2.
 ///
 /// Codec/slab admission must read the **full** parent free floor
 /// `required_free_bytes(configured_reserve, runtime_headroom)`, never the
@@ -44,7 +44,7 @@ fn codec_admission_uses_full_parent_free_floor() {
     );
     assert_ne!(
         full_floor, configured,
-        "using reserve_floor_bytes alone is forbidden (DT-4)"
+        "using reserve_floor_bytes alone is forbidden"
     );
 
     // At exactly `configured + needed` the admission must refuse: that
@@ -78,7 +78,7 @@ fn codec_admission_uses_full_parent_free_floor() {
     assert!(roomy_worker.compressed_slab_count() > 0);
 }
 
-/// `worker_compression_respects_physical_budget` — DT-5.
+/// `worker_compression_respects_physical_budget` — contract requirement.
 ///
 /// `target_bytes` and `cached_bytes` stay **physical**. The compressed
 /// store never grows past the slab ceiling derived from the physical
@@ -114,7 +114,7 @@ fn worker_compression_respects_physical_budget() {
     assert!(worker.compressed_entries_count() > 0);
 }
 
-/// `worker_evicts_compressed_lru_extent` — DT-5 / DT-6.
+/// `worker_evicts_compressed_lru_extent` — contract requirement / contract requirement.
 ///
 /// Under host pressure the coldest compressed extent is released and the
 /// released range is a Gap afterwards, never a stale hit.
@@ -157,18 +157,18 @@ fn worker_evicts_compressed_lru_extent() {
         "at least the coldest compressed extent must be released: {before} -> {}",
         worker.compressed_entries_count()
     );
-    // The range that was evicted is a Gap, never a stale hit (DT-6).
+    // The range that was evicted is a Gap, never a stale hit.
     assert!(
         worker.handle_read(0, 4096).is_none(),
         "an evicted extent must miss and fall through to the origin"
     );
 }
 
-/// `worker_decode_error_returns_miss` — DT-7 / DT-11.
+/// `worker_decode_error_returns_miss` — contract requirement / contract requirement.
 ///
 /// A stored-checksum mismatch or a decode failure must return a miss to
 /// the client. The raw cache keeps serving afterwards: the fault never
-/// revokes the cache client (DT-11).
+/// revokes the cache client.
 #[test]
 fn worker_decode_error_returns_miss() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -225,7 +225,7 @@ fn worker_decode_error_returns_miss() {
         worker.codec_faults() >= faults_before,
         "the fault must be recorded for triage"
     );
-    // DT-11: the worker is not disabled and the raw cache still serves.
+    // contract requirement: the worker is not disabled and the raw cache still serves.
     assert!(!worker.is_disabled());
     worker.handle_update(2 * 1024 * 1024, &payload);
     assert_eq!(
@@ -235,7 +235,7 @@ fn worker_decode_error_returns_miss() {
     );
 }
 
-/// `worker_teardown_waits_for_codec_completion` — DT-3 / DT-11.
+/// `worker_teardown_waits_for_codec_completion` — contract requirement / contract requirement.
 ///
 /// Teardown is bounded and idempotent, and it only proceeds once no codec
 /// operation is in flight. A completed operation is counted; an in-flight
@@ -273,7 +273,7 @@ fn worker_teardown_waits_for_codec_completion() {
     assert_eq!(worker.completed_codec_ops(), completed);
 }
 
-/// `worker_compression_disable_is_idempotent` — DT-9.
+/// `worker_compression_disable_is_idempotent` — contract requirement.
 ///
 /// Compression is off by default; turning it off again is a no-op and the
 /// raw path is what serves.
@@ -284,7 +284,7 @@ fn worker_compression_disable_is_idempotent() {
     let config = GpuWorkerConfig::default();
     assert!(
         !config.compression_enabled,
-        "DT-9: compression is off by default"
+        "contract requirement: compression is off by default"
     );
     let mut worker = GpuCacheWorker::new(&provider, config);
     let payload = vec![9u8; 4096];
@@ -297,7 +297,7 @@ fn worker_compression_disable_is_idempotent() {
     assert_eq!(worker.compressed_entries_count(), 0);
 }
 
-/// `codec_fault_keeps_raw_cache_serving` — DT-11.
+/// `codec_fault_keeps_raw_cache_serving` — contract requirement.
 #[test]
 fn codec_fault_keeps_raw_cache_serving() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -1341,4 +1341,245 @@ fn host_metadata_ceiling_evicts_coldest_frame_and_continues_safely() {
         Some(expected)
     );
     assert!(worker.slab_pages.len() < 200);
+}
+
+#[test]
+fn refuse_index_growth_over_cap() {
+    use crate::compressed_cache::{
+        ENTRY_METADATA_BYTES, LIVE_ALLOCATION_METADATA_BYTES, SLAB_BYTES, SLAB_METADATA_BYTES,
+        VramSpanAllocator,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let per_entry = ENTRY_METADATA_BYTES + LIVE_ALLOCATION_METADATA_BYTES;
+    let cap = SLAB_METADATA_BYTES + 2 * per_entry;
+    let provider = CodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker = GpuCacheWorker::new(
+        &provider,
+        GpuWorkerConfig {
+            target_bytes: 16 * 1024 * 1024,
+            chunk_bytes: SLAB_BYTES,
+            reserve_floor_bytes: GIB,
+            compression_enabled: true,
+        },
+    );
+    worker.compressed.allocator = VramSpanAllocator::with_metadata_cap(16 * 1024 * 1024, cap);
+    let payload = vec![0x33u8; 4096];
+    // First two entries fit inside the exact cap.
+    assert!(worker.try_compressed_update(0, &payload));
+    assert!(worker.try_compressed_update(4096, &payload));
+    assert_eq!(worker.compressed_entries_count(), 2);
+    assert_eq!(worker.compressed.allocator.metadata_bytes(), cap);
+    // Third entry crosses metadata_cap_bytes and must be refused cleanly with zero orphaned reservation.
+    assert!(!worker.try_compressed_update(8192, &payload));
+    assert_eq!(worker.compressed_entries_count(), 2);
+    assert_eq!(worker.compressed.allocator.live_allocation_count(), 2);
+    assert_eq!(worker.compressed.allocator.metadata_bytes(), cap);
+}
+
+#[test]
+fn admit_exact_metadata_fit() {
+    use crate::compressed_cache::{
+        ENTRY_METADATA_BYTES, LIVE_ALLOCATION_METADATA_BYTES, SLAB_BYTES, SLAB_METADATA_BYTES,
+        VramSpanAllocator,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let exact_cap = SLAB_METADATA_BYTES + ENTRY_METADATA_BYTES + LIVE_ALLOCATION_METADATA_BYTES;
+    let provider = CodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker = GpuCacheWorker::new(
+        &provider,
+        GpuWorkerConfig {
+            target_bytes: 16 * 1024 * 1024,
+            chunk_bytes: SLAB_BYTES,
+            reserve_floor_bytes: GIB,
+            compression_enabled: true,
+        },
+    );
+    worker.compressed.allocator = VramSpanAllocator::with_metadata_cap(16 * 1024 * 1024, exact_cap);
+    let payload = vec![0x44u8; 4096];
+    assert!(worker.try_compressed_update(0, &payload));
+    assert_eq!(worker.compressed.allocator.metadata_bytes(), exact_cap);
+    assert_eq!(worker.handle_read(0, 4096).as_deref(), Some(&payload[..]));
+    // Invalidation returns span, pops empty tail slab, and restores metadata bytes to zero.
+    worker.handle_invalidate(0, 4096);
+    assert_eq!(worker.compressed_entries_count(), 0);
+    assert_eq!(worker.compressed_slab_count(), 0);
+    assert_eq!(worker.compressed.allocator.metadata_bytes(), 0);
+}
+
+#[test]
+fn retained_slab_returns_zero_release() {
+    use crate::compressed_cache::SLAB_BYTES;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let provider = CodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker = GpuCacheWorker::new(
+        &provider,
+        GpuWorkerConfig {
+            target_bytes: 64 * 1024 * 1024,
+            chunk_bytes: SLAB_BYTES,
+            reserve_floor_bytes: GIB,
+            compression_enabled: true,
+        },
+    );
+    let payload = vec![0x11u8; 4096];
+    worker.handle_update(0, &payload);
+    worker.handle_update(4096, &payload);
+    worker.handle_update(8192, &payload);
+    assert_eq!(worker.compressed_entries_count(), 3);
+    assert_eq!(worker.compressed_slab_count(), 1);
+    let live_before = provider.live_allocations.load(Ordering::SeqCst);
+
+    // Evicting one of three extents retains the backing slab and must credit 0 physical bytes.
+    let outcome = worker.evict_coldest_compressed_extent_with_release();
+    assert!(outcome.logical_evicted);
+    assert_eq!(outcome.physical_bytes_released, 0);
+    assert_eq!(worker.compressed_slab_count(), 1);
+    assert_eq!(
+        provider.live_allocations.load(Ordering::SeqCst),
+        live_before
+    );
+}
+
+#[test]
+fn last_backing_drop_credits_exact_bytes() {
+    use crate::compressed_cache::SLAB_BYTES;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let provider = CodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker = GpuCacheWorker::new(
+        &provider,
+        GpuWorkerConfig {
+            target_bytes: 64 * 1024 * 1024,
+            chunk_bytes: SLAB_BYTES,
+            reserve_floor_bytes: GIB,
+            compression_enabled: true,
+        },
+    );
+    let payload = vec![0x22u8; 4096];
+    for idx in 0..3u64 {
+        worker.handle_update(idx * 4096, &payload);
+    }
+    assert_eq!(worker.compressed_entries_count(), 3);
+    assert_eq!(worker.compressed_slab_count(), 1);
+    let workspace_bytes = worker
+        .codec_workspace
+        .as_ref()
+        .map_or(0u64, |ws| ws.len() as u64);
+    let live_before = provider.live_allocations.load(Ordering::SeqCst);
+
+    // Trigger pressure reclaim: 3 logical extents live in 1 slab (2 MiB), so
+    // total physical release must equal exactly 1 slab (+ idle workspace), never 3 * 2 MiB.
+    provider.set_free(64 * 1024 * 1024);
+    let released = worker.reclaim_under_host_pressure().expect("reclaim");
+    assert_eq!(
+        released,
+        (SLAB_BYTES as u64).saturating_add(workspace_bytes),
+        "physical release must match exact dropped provider allocations"
+    );
+    assert_eq!(worker.compressed_entries_count(), 0);
+    assert_eq!(worker.compressed_slab_count(), 0);
+    assert!(
+        provider.live_allocations.load(Ordering::SeqCst) < live_before,
+        "provider live allocations must drop when backing slab is released"
+    );
+}
+
+#[test]
+fn overlap_gap_and_expiry_return_no_partial_hit() {
+    use crate::compressed_cache::{CacheEntry, CacheRepresentation, SLAB_BYTES, SlabSpan};
+    use ramshared_vram::VramSpan;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let provider = CodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker = GpuCacheWorker::new(
+        &provider,
+        GpuWorkerConfig {
+            target_bytes: 64 * 1024 * 1024,
+            chunk_bytes: SLAB_BYTES,
+            reserve_floor_bytes: GIB,
+            compression_enabled: true,
+        },
+    );
+    let p0 = vec![0x10u8; 4096];
+    let p2 = vec![0x30u8; 4096];
+    worker.handle_update(0, &p0);
+    worker.handle_update(8192, &p2);
+
+    // Gap across [4096, 8192) returns miss with no partial assembly.
+    assert!(worker.handle_read(0, 12288).is_none());
+
+    // Already-expired deadline before coverage lookup records timeout and returns None.
+    let expired = Instant::now() - Duration::from_millis(1);
+    let timeouts_before = worker.codec_timeouts();
+    assert!(
+        worker
+            .read_compressed_with_deadline(0, 4096, expired)
+            .is_none()
+    );
+    assert_eq!(worker.codec_timeouts(), timeouts_before + 1);
+
+    // Inject an overlapping entry and confirm ReadCoverage::Overlap yields miss.
+    let overlapping = CacheEntry {
+        logical_start: 2048,
+        logical_len: 4096,
+        original_crc32: 0,
+        generation: 999,
+        last_accessed: Instant::now(),
+        representation: CacheRepresentation::Raw {
+            address: SlabSpan {
+                slab_index: 0,
+                span: VramSpan::new(0, 4096, 4096).unwrap(),
+                generation: 999,
+            },
+        },
+    };
+    crate::compressed_cache::insert_sorted_entry(&mut worker.compressed.entries, overlapping);
+    assert!(worker.handle_read(0, 4096).is_none());
+}
+
+#[test]
+fn clipped_contiguous_read_matches_origin() {
+    use crate::compressed_cache::SLAB_BYTES;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let provider = CodecProvider::new(8 * GIB, 8 * GIB);
+    let mut worker = GpuCacheWorker::new(
+        &provider,
+        GpuWorkerConfig {
+            target_bytes: 64 * 1024 * 1024,
+            chunk_bytes: SLAB_BYTES,
+            reserve_floor_bytes: GIB,
+            compression_enabled: true,
+        },
+    );
+    let p0 = vec![0xAAu8; 4096];
+    let p1 = vec![0xBBu8; 4096];
+    let p2 = vec![0xCCu8; 4096];
+    // Publish out of order to prove sorted index maintenance.
+    worker.handle_update(8192, &p2);
+    worker.handle_update(0, &p0);
+    worker.handle_update(4096, &p1);
+    assert_eq!(worker.compressed_entries_count(), 3);
+
+    // Clipped read from mid-extent 0 through mid-extent 2 (6144 bytes).
+    let restored = worker
+        .handle_read(2048, 6144)
+        .expect("clipped contiguous read must hit");
+    let mut expected = Vec::with_capacity(6144);
+    expected.extend_from_slice(&p0[2048..]);
+    expected.extend_from_slice(&p1);
+    expected.extend_from_slice(&p2[..0]);
+    assert_eq!(restored.len(), 6144);
+    assert_eq!(&restored[..2048], &p0[2048..]);
+    assert_eq!(&restored[2048..6144], &p1[..]);
+
+    // Clipped read spanning all three extents [3072..9216) -> 6144 bytes.
+    let triple = worker
+        .handle_read(3072, 6144)
+        .expect("three-extent clipped read must hit");
+    assert_eq!(&triple[..1024], &p0[3072..]);
+    assert_eq!(&triple[1024..5120], &p1[..]);
+    assert_eq!(&triple[5120..6144], &p2[..1024]);
 }

@@ -111,7 +111,7 @@ impl BrokerCore {
                 t.sid = None;
             }
             out.push(Outbound::Log(format!(
-                "[ramsharedd] tenant {id} desconectou; slices congeladas (DT-20)"
+                "[ramsharedd] tenant {id} desconectou; slices congeladas"
             )));
             // A requester is cancelled. An active lease remains reserved until
             // its monotonic deadline, so a transient disconnect cannot cause
@@ -307,8 +307,8 @@ impl BrokerCore {
     }
 
     pub(super) fn tick_arbiter(&mut self, now: Instant, out: &mut Vec<Outbound>) {
-        // DT-20: only present tenants; only Free slices or slices with a present owner.
-        // WinDrive / lease-only transports are excluded from swap round-robin (DT-7).
+        // contract requirement: only present tenants; only Free slices or slices with a present owner.
+        // WinDrive / lease-only transports are excluded from swap round-robin.
         let present: Vec<TenantView> = self
             .tenants
             .iter()
@@ -390,7 +390,7 @@ impl BrokerCore {
                 }
                 Action::RevokeForLease { slice, from, .. } => {
                     // Revokes for the lease: drain+SwapOff; on ZeroDone becomes Free (no pending_dest),
-                    // and the arbiter counts it for the lease on the next tick (DT-8/R2).
+                    // and the arbiter counts it for the lease on the next tick.
                     if self.slice_map.drain(slice).is_ok() {
                         out.push(Outbound::Log(format!(
                             "[ramsharedd] revoke-for-lease slice=s{slice} from={from}"
@@ -498,7 +498,7 @@ impl BrokerCore {
         }
     }
 
-    /// Reconciliation per tick (RF-4/RF-5): occupancy invariant + hysteresis (DT-12) → emits
+    /// Reconciliation per tick: occupancy invariant + hysteresis → emits
     /// `Outbound::Telemetry`. Observer: does not touch the arbiter/SliceMap.
     pub(super) fn emit_telemetry(&mut self, out: &mut Vec<Outbound>) {
         let alloc_active: u64 = self
@@ -513,7 +513,7 @@ impl BrokerCore {
             .values()
             .map(|t| t.occupied_bytes)
             .fold(0_u64, u64::saturating_add);
-        // Σ diskstats (cumulative in bytes) of tenants reporting `mem` (RF-2); `None` if nobody
+        // Σ diskstats (cumulative in bytes) of tenants reporting `mem`; `None` if nobody
         // reports. The consumer derives the rate by the difference between samples (`t` field of the line).
         let page_io: Option<u64> = self.tenants.values().any(|t| t.mem.is_some()).then(|| {
             self.tenants
@@ -542,8 +542,8 @@ impl BrokerCore {
             any_source_missing: !has_vram || !any_present,
         };
         let (delta, candidate) = reconcile(&inp, self.tol_frac);
-        // Hysteresis (DT-12) for SUSTAINED flags (Unaccounted/StuckSlice/Partial): confirms after
-        // `recon_streak` consecutive identical ticks. `Eviction` is a canary EVENT (DT-6;
+        // Hysteresis for SUSTAINED flags (Unaccounted/StuckSlice/Partial): confirms after
+        // `recon_streak` consecutive identical ticks. `Eviction` is a canary EVENT (contract requirement;
         // `demotes_delta` is per-tick, lasts 1 tick) → immediate confirmation; otherwise hysteresis would swallow
         // a transient eviction (1-2 DEMOTEs) and the eviction signal would never appear (bug C1).
         if candidate == self.recon_flag {

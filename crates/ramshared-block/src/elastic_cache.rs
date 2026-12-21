@@ -371,7 +371,7 @@ impl<'p, P: VramProvider + 'p> BestEffortCache for ElasticVramCache<'p, P> {
             return CacheMutation::Failed;
         }
 
-        // RF-5: re-admit an SSD-spilled chunk back into VRAM once headroom
+        // contract requirement: re-admit an SSD-spilled chunk back into VRAM once headroom
         // has settled. Unlike `update`, promotion is exactly the path that
         // clears the spill marker and re-allocates the chunk.
         if self.table.slots[chunk_idx].mem.is_none() {
@@ -599,7 +599,7 @@ pub mod tests {
         assert_eq!(read_res_unwritten, CacheRead::Miss);
     }
 
-    /// RF-2 boundary alignment. A logical offset maps to
+    /// contract requirement boundary alignment. A logical offset maps to
     /// `chunk_idx = offset / chunk_bytes` and `chunk_off = offset % chunk_bytes`.
     /// Writes placed on and around a chunk boundary must land in the extents
     /// that geometry promises, and the last bytes of one extent must not bleed
@@ -607,7 +607,7 @@ pub mod tests {
     #[test]
     fn test_sparse_extent_boundary_alignment() {
         let provider = TestProvider::new();
-        let chunk_size = 64 * 1024 * 1024; // 64 MiB, SPEC DT-2 geometry
+        let chunk_size = 64 * 1024 * 1024; // 64 MiB, SPEC contract requirement geometry
         let config = ElasticCacheConfig {
             chunk_bytes: chunk_size,
             logical_capacity: 256 * 1024 * 1024,
@@ -931,7 +931,7 @@ pub mod tests {
         assert_eq!(cache.cached_bytes(), 0);
     }
 
-    /// RF-5 elastic recovery: once the governor settles back to Green, a
+    /// contract requirement elastic recovery: once the governor settles back to Green, a
     /// previously evicted (SSD-spilled) chunk is promoted back into VRAM
     /// without service interruption. The settle timing itself is covered by
     /// `governor::tests::test_governor_three_zone_hysteresis`; this test
@@ -966,7 +966,7 @@ pub mod tests {
         assert_eq!(cache.read(chunk_size, &mut buf), CacheRead::Miss);
 
         // `update` still refuses a spilled chunk (spill is authoritative
-        // until an explicit promotion), so RF-5 is the only path back.
+        // until an explicit promotion), so contract requirement is the only path back.
         assert_eq!(cache.update(0, &data0), CacheMutation::Skipped);
 
         // Green settle: promote chunk 0 back into VRAM.

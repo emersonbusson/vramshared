@@ -67,7 +67,7 @@ impl SwapEntry {
 }
 
 /// `/nbd0` → `/dev/nbd0`; `/dev/nbd0` unchanged; `nbd0` → `/dev/nbd0`.
-/// SPEC: wsl2-cascade-orphan-recover ITEM-1
+/// Contract: wsl2-cascade-orphan-recover verification item
 pub fn canonicalize_swap_path(p: &str) -> String {
     let p = p.trim();
     if p.is_empty() {
@@ -493,7 +493,7 @@ pub(super) fn refuse_ghost_swap_state() -> Result<(), CascadeError> {
 }
 
 /// Pure plan for orphan handling (unit-tested).
-/// SPEC: wsl2-cascade-orphan-recover ITEM-2
+/// Contract: wsl2-cascade-orphan-recover verification item
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum OrphanPlan {
     /// No managed orphan context.

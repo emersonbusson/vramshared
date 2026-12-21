@@ -630,7 +630,7 @@ fn resolve_transport_explicit_and_auto_on_wsl() {
 
 #[test]
 fn bare_up_zram_follows_cascade_conf_before_env() {
-    // DT-3: the host policy file outranks the environment. A bare `up` on
+    // contract requirement: the host policy file outranks the environment. A bare `up` on
     // a host whose `cascade.conf` says 2048 must not silently start 1024.
     clear_test_seams();
     set_test_mb(Some(("RAMSHARED_ZRAM_MIB", 512)));

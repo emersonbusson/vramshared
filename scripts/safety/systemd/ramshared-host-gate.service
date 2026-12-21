@@ -12,7 +12,7 @@ Description=RamShared durable host safe-mode gate importer
 Wants=ramshared-cascade-health.service
 After=local-fs.target ramshared-cascade-health.service
 Before=ramshared-cascade.service docker.service containerd.service cron.service
-# DT-14: these two keys are [Unit] settings. In [Service] systemd ignores
+# contract requirement: these two keys are [Unit] settings. In [Service] systemd ignores
 # them, which made the restart loop unbounded. The burst is five starts in
 # 300 s; a gate that keeps refusing still ends failed instead of looping.
 StartLimitIntervalSec=300
@@ -21,7 +21,7 @@ StartLimitBurst=5
 [Service]
 Type=oneshot
 Slice=ramshared-control.slice
-# DT-4: classify hardware in the main process. A refusal ends the command
+# contract requirement: classify hardware in the main process. A refusal ends the command
 # before any host preparation, and systemd can apply RestartPreventExitStatus.
 # verified test case: on a cold WSL2 start the sealed origin VHDX is not attached to
 # the guest. The gate would refuse on the missing device before any cascade
@@ -29,7 +29,7 @@ Slice=ramshared-control.slice
 # `ensure-origin` is the single bounded attach implementation (idempotent,
 # fail-closed) that the cascade start path also uses.
 #
-# DT-19: on a guest-only restart (Windows up, user still logged on) neither
+# contract requirement: on a guest-only restart (Windows up, user still logged on) neither
 # `-AtStartup` nor `-AtLogOn` fires, so the sealed guardian producer sits
 # `Ready` and the gate refuses on a stale proof. `ensure-guardian` is the
 # exact twin: one bounded elevated start of the sealed named task, never a
@@ -56,7 +56,7 @@ RemainAfterExit=yes
 # refused, on the same string and the same authority rules as before.
 Restart=on-failure
 RestartSec=15
-# DT-14: a deterministic hardware refusal (exit 78) must not be retried.
+# contract requirement: a deterministic hardware refusal (exit 78) must not be retried.
 # Transient refusals keep exit 2 and their bounded retry.
 RestartPreventExitStatus=78
 

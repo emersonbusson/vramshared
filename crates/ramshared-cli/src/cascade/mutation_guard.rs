@@ -6,7 +6,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/cascade/mutation_guard.rs
-//! Customer-mutation custody admission for cascade effects (ITEM-6).
+//! Customer-mutation custody admission for cascade effects.
 //!
 //! Every cascade mutation entrypoint acquires one
 //! [`crate::customer::transition::CustomerTransitionGuard`] before its first

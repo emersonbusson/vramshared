@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-wsl2d/src/ublk_server/residency_worker.rs
-//! Residency-worker lifecycle for the DT-3 VRAM ublk server.
+//! Residency-worker lifecycle for the contract requirement VRAM ublk server.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -32,7 +32,7 @@ use crate::{
     Verdict, VramBackend,
 };
 
-/// Handle of the DT-3 VRAM server **with residency** (canary §9 + probe §9.4 inside the
+/// Handle of the contract requirement VRAM server **with residency** (canary §9 + probe §9.4 inside the
 /// worker). Besides `join`, exposes `demote_count` — how many DEMOTE verdicts the
 /// canary emitted (observable without real swap).
 pub struct ServerHandleDt3VramResidency {
@@ -80,7 +80,7 @@ impl ServerHandleDt3VramResidency {
     }
 }
 
-/// Loop of the worker DT-3 VRAM **with residency**, generic over the VRAM backend
+/// Loop of the worker contract requirement VRAM **with residency**, generic over the VRAM backend
 /// (`M: VramMemory`): serves each request measuring serve-only latency (canary §9),
 /// probes content/free in cadence (§9.4) and, upon a DEMOTE verdict, triggers `swapoff`
 /// in a separate thread (Discipline 3). The free-floor is supplied via `mem_free` — decoupled
@@ -128,7 +128,7 @@ where
     // canary may re-arm. Shared with the NBD worker so the two loops cannot
     // drift into different retry behaviour.
     let mut rearm = DemoteRearm::new();
-    // SPEC §9.2: a `swapoff` blocked inside `try_to_unuse` cannot be cancelled
+    // Contract: 9.2: a `swapoff` blocked inside `try_to_unuse` cannot be cancelled
     // from userspace. Detect the age and report it once per flight; never abort
     // the child and never tear the device down while a drain is in flight.
     let mut demote_started_at: Option<Instant> = None;
@@ -137,7 +137,7 @@ where
     while let Ok(mut work) = work_rx.recv() {
         let touches_vram = matches!(work.req.cmd, Command::Read | Command::Write);
 
-        // serve-only (DT-16): times only the VRAM op, not the queue wait.
+        // serve-only: times only the VRAM op, not the queue wait.
         let t0 = Instant::now();
         let result = serve_request(&work.req, &mut backend, &mut work.payload);
         let lat_us = elapsed_us(t0);
@@ -165,7 +165,7 @@ where
                     rearm.record(outcome, Instant::now());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // SPEC §9.2: report a drain that outlived the detection
+                    // Contract: 9.2: report a drain that outlived the detection
                     // window. The reporter is injected like `spawn_swapoff`:
                     // this worker has no status file of its own (the daemon
                     // owns `/run/ramshared/demote-status.json`), so production
@@ -277,7 +277,7 @@ pub(super) fn calculate_baseline(baseline: &mut Vec<u64>, lat_us: u64) -> Option
 pub(super) fn report_stuck_drain(age_secs: u64) {
     eprintln!(
         "[ramshared-ublk] DEMOTE: swapoff did not finish in {age_secs}s; \
-         drain still in progress (SPEC §9.2: detection, not abort)"
+         drain still in progress"
     );
 }
 
@@ -322,7 +322,7 @@ where
     )
 }
 
-/// Spawns the DT-3 residency worker and ring-owner threads around an already
+/// Spawns the contract requirement residency worker and ring-owner threads around an already
 /// opened queue server and device guard.
 pub(super) fn spawn_residency_handle<Q, C, W>(
     server: Q,

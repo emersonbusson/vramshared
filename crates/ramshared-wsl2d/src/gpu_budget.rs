@@ -19,11 +19,11 @@ pub use correspondence::{
 };
 use ramshared_vram::{
     GpuAdapterIdentity, GpuBudgetSnapshot, GpuBudgetSource, GpuUtilizationSnapshot,
-    ReserveFloorPolicy, VramError, VramProvider,
+    ReserveFloorPolicy, ReserveMode, VerifiedSample, VramError, VramProvider,
 };
 
 /// Maximum age of a driver-reported budget sample before the freshness
-/// predicate refuses it (DT-6), in the millisecond units
+/// predicate refuses it, in the millisecond units
 /// [`ramshared_vram::GpuBudgetTelemetry::trusted_available_at`] takes.
 ///
 /// This is the product freshness authority
@@ -46,7 +46,7 @@ pub const WDDM_BUDGET_MAX_AGE: Duration = Duration::from_millis(GPU_BUDGET_MAX_A
 /// jitter margin.
 pub const SERVE_IDLE_TICK: Duration = Duration::from_secs(1);
 /// Display cushion the **caller** supplies to [`safe_broker_slice_bytes`] and
-/// [`BudgetAdmissionProvider`]. Not a second floor authority (RF-1): the
+/// [`BudgetAdmissionProvider`]. Not a second floor authority: the
 /// formula takes the configured reserve as an argument and the sealed policy
 /// (`ReserveFloorPolicy::min_floor_bytes`) is what production passes.
 pub const BROKER_DISPLAY_RESERVE_BYTES: u64 = 1536 * 1024 * 1024;
@@ -56,6 +56,7 @@ const BROKER_SLICE_ALIGNMENT_BYTES: u64 = 128 * 1024 * 1024;
 pub enum GpuBackendKind {
     Cuda,
     Vulkan,
+    D3d12,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -101,7 +102,7 @@ pub fn worker_config_for_candidate(
     config.target_bytes = config.target_bytes.min(candidate_safe_target_bytes);
     // One chunk must fit inside the admitted target. When live headroom is
     // tight the safe target can collapse below the configured chunk size
-    // (DT-3 subtracts the display reserve and runtime buffer from what is
+    // (contract requirement subtracts the display reserve and runtime buffer from what is
     // already free). A chunk larger than the target can never be allocated
     // (`allocate_and_write` refuses when `cached + chunk > target`), so the
     // cache would report ACTIVE yet stay inert at zero bytes.
@@ -112,6 +113,31 @@ pub fn worker_config_for_candidate(
         config.chunk_bytes = config.chunk_bytes.min(max_chunk).max(1);
     }
     config
+}
+
+/// Evaluates safe cache target routed through the sealed [`ReserveMode`] (`contract requirement`, `contract requirement`).
+///
+/// Discrete mode preserves [`safe_cache_target`] unchanged; carve-out UMA mode
+/// delegates strictly to checked `carveout_policy::target` and returns `None`
+/// (zero admission) whenever authenticated host placement authority is absent.
+pub fn safe_cache_target_for_mode(
+    mode: &ReserveMode,
+    budget: &GpuBudgetSnapshot,
+    requested_bytes: u64,
+    carveout_sample: Option<&VerifiedSample>,
+    now: Instant,
+) -> Option<u64> {
+    match mode {
+        ReserveMode::Discrete(policy) => {
+            safe_cache_target(budget, requested_bytes, policy.min_floor_bytes, now)
+        }
+        ReserveMode::CarveoutIgpu(policy) => {
+            let sample = carveout_sample?;
+            ramshared_vram::carveout_policy::target(policy, sample)
+                .ok()
+                .filter(|&bytes| bytes > 0)
+        }
+    }
 }
 
 /// Calculates the same conservative capacity that the worker can actually commit.
@@ -171,7 +197,7 @@ pub fn safe_broker_slice_bytes(
         budget,
         requested_with_canary,
         reserve_floor_bytes,
-        // DT-5: the one named headroom constant. The former
+        // contract requirement: the one named headroom constant. The former
         // `BROKER_RUNTIME_HEADROOM_BYTES` (768 MiB) was a second source of
         // this buffer and is deleted.
         RUNTIME_FREE_BUFFER_BYTES,
@@ -209,8 +235,9 @@ pub fn select_gpu_candidate<'a>(
 
 const fn backend_tie_rank(backend: GpuBackendKind) -> u8 {
     match backend {
-        GpuBackendKind::Cuda => 1,
-        GpuBackendKind::Vulkan => 0,
+        GpuBackendKind::Cuda => 2,
+        GpuBackendKind::Vulkan => 1,
+        GpuBackendKind::D3d12 => 0,
     }
 }
 
@@ -287,8 +314,8 @@ where
 
     fn mem_info(&self) -> Result<(u64, u64), VramError> {
         let budget = self.budget_snapshot()?;
-        // DT-2: the one named capacity expression, never the uncapped physical
-        // total. The residency canary (DT-3/9/11) floors against this figure, so
+        // contract requirement: the one named capacity expression, never the uncapped physical
+        // total. The residency canary floors against this figure, so
         // a total above the admitted budget would demand free bytes the budget
         // can never supply. An absent heap still falls back to the observed
         // budget rather than to zero.

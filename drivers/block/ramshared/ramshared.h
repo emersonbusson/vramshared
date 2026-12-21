@@ -6,6 +6,15 @@
  * LinkedIn: https://www.linkedin.com/in/emersonbusson
  * Source: https://github.com/emersonbusson/vramshared
  */
+/*
+ * RamShared - Block Driver Internal Declarations
+ *
+ * Author: Emerson Busson
+ * Email: emersonbusson@gmail.com
+ * GitHub: https://github.com/emersonbusson
+ * LinkedIn: https://www.linkedin.com/in/emersonbusson
+ * Source: https://github.com/emersonbusson/vramshared
+ */
 #ifndef _RAMSHARED_H
 #define _RAMSHARED_H
 

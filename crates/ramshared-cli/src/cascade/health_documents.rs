@@ -6,7 +6,7 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/cascade/health_documents.rs
 //! Strict readers for the two runtime health documents (SPEC
-//! wsl2-transparent-tier-service ITEM-7, DT-5/DT-10).
+//! wsl2-transparent-tier-service verification item, contract requirement/contract requirement).
 //!
 //! `status --json` is often read after the daemon is gone: a file survives
 //! it and needs no new IPC. That is also why these readers refuse anything
@@ -22,13 +22,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// DT-10: the pump's only status surface.
+/// contract requirement: the pump's only status surface.
 pub const PUMP_HEALTH_PATH: &str = "/run/ramshared/pump-health.json";
 
-/// DT-5: the hardware classifier's document.
+/// contract requirement: the hardware classifier's document.
 pub const HARDWARE_HEALTH_PATH: &str = "/run/ramshared/hardware-health.json";
 
-/// DT-5/DT-10: both documents are bounded to 4 KiB.
+/// contract requirement/contract requirement: both documents are bounded to 4 KiB.
 pub const HEALTH_DOCUMENT_MAX_BYTES: usize = 4096;
 
 /// The approval directory that owns the release-scoped activation token.
@@ -101,7 +101,7 @@ pub struct PumpHealth {
     pub consecutive_slow_cycles: u8,
 }
 
-/// The pinned hardware verdicts (DT-5).
+/// The pinned hardware verdicts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HardwareVerdict {
     Clean,
@@ -254,7 +254,7 @@ const PUMP_KEYS: &[&str] = &[
     "consecutive_slow_cycles",
 ];
 
-/// DT-10: read `pump-health.json`. Absent is `Ok(None)`, never a zeroed
+/// contract requirement: read `pump-health.json`. Absent is `Ok(None)`, never a zeroed
 /// measurement.
 pub fn read_pump_health(path: &Path) -> Result<Option<PumpHealth>, HealthError> {
     let Some(body) = read_bounded_document(path)? else {
@@ -299,7 +299,7 @@ const HARDWARE_KEYS: &[&str] = &[
     "verdict",
 ];
 
-/// DT-5: read `hardware-health.json`. The verdict is pinned; WHEA is
+/// contract requirement: read `hardware-health.json`. The verdict is pinned; WHEA is
 /// nullable by design.
 pub fn read_hardware_health(path: &Path) -> Result<Option<HardwareHealth>, HealthError> {
     let Some(body) = read_bounded_document(path)? else {
@@ -369,7 +369,7 @@ pub fn parse_posture_binding(raw: &str, release: &str) -> Result<Posture, Health
 }
 
 /// Classify a token read that failed *after* its metadata passed the trust
-/// checks. The token is minted `0400` root-owned (SPEC DT-2), so an ordinary
+/// checks. The token is minted `0400` root-owned, so an ordinary
 /// user reading the status document gets `EACCES` on a token that is
 /// perfectly trustworthy; reporting `token_untrusted` there would send the
 /// operator to re-enroll instead of re-running the read as root. A body that
@@ -448,7 +448,7 @@ pub fn status_posture(selector: &Path, approval_dir: &Path) -> StatusPosture {
     }
 }
 
-/// Render the additive `status --json` fragments (ITEM-7). Absent documents
+/// Render the additive `status --json` fragments. Absent documents
 /// and unmeasured values publish `null`; a refused document is listed in
 /// `health_errors` so it is neither silent nor treated as a measured zero.
 pub fn render_json_fragments(
@@ -806,7 +806,7 @@ mod tests {
         ));
     }
 
-    /// DT-2: the token is `0400` root-owned, so a non-root reader cannot even
+    /// contract requirement: the token is `0400` root-owned, so a non-root reader cannot even
     /// obtain its metadata. That is an observation failure, not a trust
     /// refusal: the operator must re-read as root, not re-enroll.
     #[cfg(unix)]

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/monitor/dashboard/lifecycle.rs
 //! Lifecycle presentation for `ramshared top` before, during and after install.
 //!
-//! SPEC `telemetry-and-lifecycle-ux` DT-6. The classifier is fail-closed: a
+//! SPEC `telemetry-and-lifecycle-ux` contract requirement. The classifier is fail-closed: a
 //! calm, non-live view is chosen only when every tier is verifiably `OFF`, no
 //! daemon is alive, no managed swap or ghost exists and the sample is fresh.
 //! Anything uncertain stays [`LifecyclePresentation::Live`], whose rendering
@@ -114,8 +115,16 @@ pub(super) fn header_verdict(
 ) -> Option<(&'static str, &'static str, Color)> {
     match presentation {
         LifecyclePresentation::NotInstalled => Some((
-            pick(language, "NOT INSTALLED", "NÃO INSTALADO"),
-            pick(language, "setup required", "configuração pendente"),
+            pick(
+                language,
+                "NOT INSTALLED",
+                crate::monitor::pt_br::NOT_INSTALLED,
+            ),
+            pick(
+                language,
+                "setup required",
+                crate::monitor::pt_br::SETUP_REQUIRED,
+            ),
             Color::Cyan,
         )),
         LifecyclePresentation::Standby => Some((
@@ -127,7 +136,11 @@ pub(super) fn header_verdict(
             cascade_live: false,
         } => Some((
             pick(language, "IN PROGRESS", "EM ANDAMENTO"),
-            pick(language, "operation running", "operação em execução"),
+            pick(
+                language,
+                "operation running",
+                crate::monitor::pt_br::OPERATION_RUNNING,
+            ),
             Color::Cyan,
         )),
         // Intentional teardown/install drain on a live cascade shows a calm
@@ -176,12 +189,12 @@ pub(super) fn footer_lines(
             pick(
                 language,
                 "NOW RamShared is not installed yet — guest RAM and baseline swap are monitored live.",
-                "AGORA O RamShared ainda não está instalado — RAM do guest e swap base seguem ao vivo.",
+                crate::monitor::pt_br::PREINSTALL_STATUS,
             ),
             pick(
                 language,
                 "ACTION Run 'ramshared menu' or 'sudo ramshared install --plan' to set up.",
-                "AÇÃO Rode 'ramshared menu' ou 'sudo ramshared install --plan' para configurar.",
+                crate::monitor::pt_br::SETUP_ACTION,
             ),
         )),
         LifecyclePresentation::Standby => Some((
@@ -193,7 +206,7 @@ pub(super) fn footer_lines(
             pick(
                 language,
                 "ACTION Run 'ramshared menu' or 'sudo systemctl start ramshared-cascade' to activate.",
-                "AÇÃO Rode 'ramshared menu' ou 'sudo systemctl start ramshared-cascade' para ativar.",
+                crate::monitor::pt_br::START_ACTION,
             ),
         )),
         LifecyclePresentation::ActiveOperation {
@@ -203,7 +216,7 @@ pub(super) fn footer_lines(
             pick(
                 language,
                 "ACTION Wait for the operation to finish — press [q] to leave the monitor.",
-                "AÇÃO Aguarde a operação terminar — pressione [q] para sair do monitor.",
+                crate::monitor::pt_br::WAIT_ACTION,
             ),
         )),
         _ => None,
@@ -265,7 +278,7 @@ pub(super) fn draw_calm_gpu(
         LifecyclePresentation::ActiveOperation { .. } => pick(
             language,
             " VRAM cache: waiting for the operation",
-            " Cache VRAM: aguardando a operação",
+            crate::monitor::pt_br::CACHE_WAITING,
         ),
         _ => pick(
             language,

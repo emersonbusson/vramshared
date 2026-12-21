@@ -253,7 +253,7 @@ if not curated or gen_file:
 elif target_commit:
     try:
         raw = load_generated_notes()
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, FileNotFoundError):
         print("warning: release attribution metadata unavailable; using curated notes", file=sys.stderr)
 changes = generated_changes(raw)
 known = {author.casefold(): author for _, author, _, _ in changes if author}

@@ -18,7 +18,7 @@
 #   - Windows Event Log via the sealed windowless host launcher: Kernel-Power
 #     41/6008 (host freeze?), nvlddmkm/Display/TDR 4101/4102 (GPU driver
 #     crash?), Hyper-V-VmSwitch (VM recreated = restart?), dxgkrnl errors.
-#     There is no direct powershell.exe fallback (SPEC DT-11): a missing
+#     There is no direct powershell.exe fallback: a missing
 #     launcher is VISIBLE_ELEVATION_REFUSED, not a visible console.
 #   - current dmesg, GPU/mem/swap state, WSL crash dumps if any
 #
@@ -35,7 +35,7 @@ NVSMI="$(command -v nvidia-smi 2>/dev/null || true)"; [ -x "$NVSMI" ] || NVSMI="
 
 FORENSICS_DIR="${RAMSHARED_FORENSICS_DIR:-/mnt/c/wsl-forensics}"
 PS='/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
-# SPEC DT-11: every non-interactive host call goes through the sealed launcher.
+# SPEC contract requirement: every non-interactive host call goes through the sealed launcher.
 # The launcher creates PowerShell with CREATE_NO_WINDOW; calling $PS directly
 # here is what raised a window in the middle of a boot postmortem.
 HOST_LAUNCHER='/mnt/c/ProgramData/RamShared/bin/ramshared-host-launch.exe'
@@ -136,7 +136,7 @@ boot_has_mce() { # $1 = boot index
   grep -qiE "$CRASH_RE_MCE" "$(dump_boot "$1")"
 }
 
-# DT-5: the freeze was in boot -5, not -1. `--auto` must look at the same
+# contract requirement: the freeze was in boot -5, not -1. `--auto` must look at the same
 # eight-boot window the hardware classifier reads, or it skips the only boot
 # that carries the evidence.
 boot_has_recent_mce() {
@@ -317,7 +317,7 @@ echo "postmortem: relatorio escrito em:"
 echo "  $REPORT"
 if [ "$AUTO" = "1" ]; then
   touch "$FORENSICS_DIR/.collected-$BOOT_ID" 2>/dev/null
-  # DT-7: `.armed` belongs to the lifecycle, not to the collector. Removing
+  # contract requirement: `.armed` belongs to the lifecycle, not to the collector. Removing
   # it here erased the unclean-session fact before the next gate could read
   # it. Only a clean teardown or `hardware-clear.sh` removes the marker.
 fi

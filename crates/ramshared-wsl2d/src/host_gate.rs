@@ -247,7 +247,7 @@ impl ControlPlaneState {
     }
 }
 
-/// Fail-closed authority for cache admission and origin I/O (ITEM-3, RF-3, RF-6).
+/// Fail-closed authority for cache admission and origin I/O.
 ///
 /// Cache admission requires a live lease **and** a verified origin identity.
 /// Origin I/O requires only the verified origin identity, so lease loss
@@ -286,7 +286,7 @@ impl ControlPlaneAuthority {
     ///
     /// Origin identity is established independently of the lease (for example
     /// by `read_sealed_origin_manifest` on the host, or by a manifest the
-    /// caller has already validated). Installing it here is what makes RF-3
+    /// caller has already validated). Installing it here is what makes contract requirement
     /// expressible: `admit_origin_io` must be able to succeed before any lease
     /// exists and must survive lease loss and transport disconnect. Only
     /// [`Self::lose_origin_identity`] may take it away.
@@ -323,14 +323,14 @@ impl ControlPlaneAuthority {
 
     /// Transport disconnect fails closed: enter safe mode and revoke cache
     /// authority. The verified origin identity is preserved so origin I/O
-    /// can continue (RF-3).
+    /// can continue.
     pub fn on_vsock_disconnect(&mut self) {
         self.state = ControlPlaneState::SafeMode;
         self.lease = None;
     }
 
     /// Lease loss revokes cache authority and leaves only the verified origin
-    /// path (ITEM-3).
+    /// path.
     pub fn on_lease_expired(&mut self) {
         self.lease = None;
         if self.state == ControlPlaneState::VsockLeased {
@@ -339,7 +339,7 @@ impl ControlPlaneAuthority {
     }
 
     /// No peer was reachable at startup: the authority keeps the verified
-    /// origin and serves it without the cache (DT-9's file-only host face).
+    /// origin and serves it without the cache.
     ///
     /// Only moves from a pre-lease state. A plane that already reached
     /// `VsockLeased` (and lost it) or `SafeMode` must not be downgraded to
@@ -355,7 +355,7 @@ impl ControlPlaneAuthority {
         }
     }
 
-    /// Origin identity loss blocks every I/O path (ITEM-3 companion).
+    /// Origin identity loss blocks every I/O path.
     pub fn lose_origin_identity(&mut self) {
         self.origin = None;
     }
@@ -396,7 +396,7 @@ impl ControlPlaneAuthority {
 }
 
 /// The shared control-plane authority plus the generation of its current
-/// lease session (SPEC `control-plane-and-release-resilience` DT-4, RF-4).
+/// lease session.
 ///
 /// A lease is minted, used and lost by one *session*. When a session ends its
 /// watchdog and heartbeat threads can still be draining, and without a guard
@@ -430,13 +430,13 @@ impl SharedAuthority {
     /// Begin a new lease session, superseding any earlier one.
     ///
     /// A prior [`SessionAuthority`] becomes stale the moment this returns, so
-    /// its writes become no-ops (DT-4) — the stale-thread race cannot reach a
+    /// its writes become no-ops — the stale-thread race cannot reach a
     /// newer lease.
     pub fn begin_session(&self) -> SessionAuthority {
         // The bump holds the slot lock so it cannot interleave between a
         // writer's generation check and its write: a session that is about to
         // publish either finishes first (a write before supersession) or sees
-        // the new generation and refuses (DT-4 under the lock, not a
+        // the new generation and refuses (contract requirement under the lock, not a
         // check-then-act window).
         let generation = {
             let _slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
@@ -459,7 +459,7 @@ impl Default for SharedAuthority {
     }
 }
 
-/// A generation-bound writer for [`SharedAuthority`] (SPEC DT-4, RF-4).
+/// A generation-bound writer for [`SharedAuthority`].
 ///
 /// `publish` and `mutate` are no-ops after retirement or supersession. Stopping
 /// a session must fence late acknowledgments even while its threads remain
@@ -568,7 +568,7 @@ impl SessionAuthority {
     ///
     /// A superseded session's late loss must not mark the *newer* lease as
     /// lost, which would make the re-lease loop churn and the cache gate
-    /// revoke a cache that still has a live lease (DT-4).
+    /// revoke a cache that still has a live lease.
     pub fn set_lease_lost_if_current(&self, flag: &std::sync::atomic::AtomicBool) -> bool {
         // Same lock as `begin_session`: a superseded session cannot set the
         // shared loss flag after the newer session reset it.
@@ -583,7 +583,7 @@ impl SessionAuthority {
 
 /// Gate lease minting on a successful control-plane connection.
 ///
-/// There is no file fallback (RF-6 / SPEC §MODIFY): a connection failure
+/// There is no file fallback: a connection failure
 /// must never grant a lease. The mint closure runs only after `connect`
 /// succeeds, so a failed connection cannot produce a token by construction.
 pub fn lease_after_connect<T, E, F>(connect: Result<T, E>, mint: F) -> Result<LeaseToken, GateError>

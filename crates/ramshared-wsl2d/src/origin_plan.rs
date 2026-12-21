@@ -69,6 +69,12 @@ impl WorkerPlan {
                 .filter(|sum| *sum <= logical)
                 .ok_or("cache member targets exceed logical origin capacity")?;
             match member.expected_adapter.as_mut() {
+                Some(id) if id.backend == "d3d12" => {
+                    return Err(
+                        "d3d12 UMA cache member refused: no authenticated host placement authority"
+                            .into(),
+                    );
+                }
                 Some(id) if id.is_stable_driver_identity() => {
                     id.key.make_ascii_lowercase();
                     if let Some(luid) = id.luid.as_mut() {

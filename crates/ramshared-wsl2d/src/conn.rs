@@ -29,7 +29,7 @@ use ramshared_block::{Command, Request, parse_request, protocol::REQUEST_LEN, se
 use crate::frame_writer::write_frame;
 
 /// Capacity of the worker message channel (`WMsg`): the **single** point of backpressure.
-/// The replica channel per connection is unbounded (DT-7), so the worker never blocks when
+/// The replica channel per connection is unbounded, so the worker never blocks when
 /// responding — only the readers apply backpressure when enqueuing `Job`s. What bounds
 /// that unbounded replica channel is [`ReplyBudget`] admission (AUD-06).
 pub const CHAN_CAP: usize = 64;
@@ -123,7 +123,7 @@ impl Drop for ConnectionSlot {
 }
 
 /// A request to be processed by the CUDA worker, with the replica route of the source connection.
-/// The canary latency is measured in the worker around `serve()` (serve-only, DT-16
+/// The canary latency is measured in the worker around `serve()` (serve-only, contract requirement
 /// revised): measuring the wait time in the queue caused false positives for DEMOTE under normal load.
 pub struct Job {
     /// Index of the export (slice) negotiated in the handshake — which window the worker serves (RF-L1).
@@ -135,7 +135,7 @@ pub struct Job {
 }
 
 /// Outcome of `serve()` to be written to the connection socket. `reply` is the 16-byte
-/// NBD header (fixed `Copy` array, without allocation in the hot path — DT-8).
+/// NBD header (fixed `Copy` array, without allocation in the hot path — contract requirement).
 pub struct Reply {
     pub reply: [u8; SIMPLE_REPLY_LEN],
     pub data: Vec<u8>,
@@ -144,9 +144,9 @@ pub struct Reply {
     pub silent_disconnect: bool,
 }
 
-/// Worker channel message (DT-15). `Opened`/`Closed` control connection
+/// Worker channel message. `Opened`/`Closed` control connection
 /// accounting; `Job` is work; `ZeroExport` is the broker slice cleanup
-/// (DT-17); and `Shutdown` is the internal broker-worker wake (DT-50). These
+///; and `Shutdown` is the internal broker-worker wake. These
 /// control variants are never exposed as NBD wire values.
 pub enum WMsg {
     Opened,
@@ -160,7 +160,7 @@ pub enum WMsg {
     },
 }
 
-/// Count of live connections in the worker (DT-15). `Opened` (from acceptor) always precedes
+/// Count of live connections in the worker. `Opened` (from acceptor) always precedes
 /// `Closed` (from reader) per connection, so `live` stays balanced. Reaching zero is a
 /// transition signal; the owning runtime decides whether zero is terminal. Pure logic
 /// (testable without GPU/sockets).
@@ -283,7 +283,7 @@ pub fn spawn_writer<S: ConnWrite + Send + 'static>(
 }
 
 /// Reader thread (generic over stream — Unix or TCP, RF-L2): handshake on its own thread
-/// (DT-15 — error confined to the connection), negotiates export by name (RF-L1) and enqueues `Job`s with
+///, negotiates export by name (RF-L1) and enqueues `Job`s with
 /// the export index. `hs_writer` is the write handle (clone made by the acceptor) used only during the
 /// handshake. Upon exiting (EOF/error/handshake failure) sends `WMsg::Closed` to balance `Opened`.
 ///
@@ -417,7 +417,7 @@ where
 }
 
 /// Wires an accepted connection to the worker: `WMsg::Opened` **before** spawning the reader (balances
-/// `live`, DT-15), **unbounded** replica channel (DT-7), writer + reader. Generic over the
+/// `live`, contract requirement), **unbounded** replica channel, writer + reader. Generic over the
 /// handles (Unix/TCP). Returns `false` if the worker terminated (the acceptor should stop).
 ///
 /// A connection that does not fit under `live`/[`MAX_CONNECTIONS`] is refused
@@ -442,7 +442,7 @@ where
     if jobs.send(WMsg::Opened).is_err() {
         return false; // worker terminated
     }
-    let (reply_tx, reply_rx) = channel::<Reply>(); // unbounded (DT-7); bounded by ReplyBudget
+    let (reply_tx, reply_rx) = channel::<Reply>(); // unbounded; bounded by ReplyBudget
     let budget = Arc::new(ReplyBudget::new(
         MAX_PENDING_REPLIES,
         MAX_PENDING_REPLY_BYTES,
@@ -849,7 +849,7 @@ mod tests {
         );
     }
 
-    // DT-18 / F-3/F-5: deterministic zero-live transition.
+    // contract requirement / F-3/F-5: deterministic zero-live transition.
     #[test]
     fn live_count_reports_zero_after_all_closed() {
         let mut lc = LiveCount::new();
@@ -859,7 +859,7 @@ mod tests {
         assert!(lc.on_close(), "live=0 emits the quiescent transition"); // live=0
     }
 
-    // DT-18 / F-6: failed handshake = immediate Opened (acceptor) + Closed (reader); balanced.
+    // contract requirement / F-6: failed handshake = immediate Opened (acceptor) + Closed (reader); balanced.
     #[test]
     fn live_count_balanced_open_then_close() {
         let mut lc = LiveCount::new();

@@ -9,6 +9,7 @@
 //! Extracted from `cascade/mod.rs` to isolate status inspection and output formatting from snapshot construction.
 
 use super::*;
+use crate::zram_compression::ZramCompression;
 use std::fs;
 
 pub(super) fn capacity_field(key: &str) -> Option<String> {
@@ -63,7 +64,7 @@ pub(super) fn observe_capacity_guaranteed() -> Option<bool> {
     )
 }
 
-/// Read `/run/ramshared/demote-status.json` if present (daemon ITEM-3).
+/// Read `/run/ramshared/demote-status.json` if present (daemon verification item).
 /// Absence of the file or an unparseable body yields a snapshot whose
 /// fields are all `None` ("never taken"), never a measured refutation.
 pub(super) fn read_demote_snapshot() -> DemoteSnapshot {
@@ -160,7 +161,7 @@ pub(super) fn status_timestamp() -> String {
     })
 }
 
-/// `ramshared status` / `status --json`. Read-only. SPEC cascade-lifecycle-observability.
+/// `ramshared status` / `status --json`. Read-only. design contract.
 pub fn status(as_json: bool) -> Result<(), CascadeError> {
     if std::env::var("RAMSHARED_STATUS_LEGACY").ok().as_deref() == Some("1") {
         println!("{}", sh("swapon", &["--show"])?);
@@ -169,7 +170,7 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
 
     if as_json {
         // The documented surface is the spliced document: `status --json`
-        // must carry the ITEM-7 health fragments, not only the monitor's
+        // must carry the verification item health fragments, not only the monitor's
         // copy. A refused document is reported in `health_errors`, never a
         // reason to fail the command.
         println!("{}", status_json_document()?);
@@ -197,6 +198,10 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
         None => "managed swap",
     };
     let swap_table = sh("swapon", &["--show"]).ok().filter(|t| !t.is_empty());
+    let zram_compression_line = snap
+        .zram_compression
+        .as_ref()
+        .and_then(format_zram_compression_tty_line);
 
     if crate::tty_format::should_use_tty_format() {
         let rendered = crate::tty_format::format_status_tty(
@@ -222,6 +227,7 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
                     size_kib: snap.zram.size_kib,
                     used_kib: snap.zram.used_kib,
                 },
+                zram_compression_line: zram_compression_line.as_deref(),
                 tier2_writeback_line: tier2_writeback_line.as_deref(),
                 tier2_swap: (!snap.topology.writeback_target_is_tier).then_some(
                     crate::tty_format::TierTtyRow {
@@ -256,9 +262,18 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
         );
         println!("{rendered}");
     } else {
+        // Human text
         println!("phase: {} ({})", view.phase.as_str(), view.phase_reason);
         println!("protection: {} ({protection_reason})", protection.as_str());
+        // Cache residency is a separate claim from tier protection. `protection:
+        // ACTIVE` means the VRAM tier is attached and serving swap pages; it does
+        // not mean the GPU cache is populated. Both lines are printed so the two
+        // cannot be read as one.
         println!("{}", cache_line(&snap));
+        // The roll-up inputs are printed before the verdict they produce. `ok` is
+        // the same verdict the JSON reports and the monitor reads; if the human
+        // line stopped at the tier order it would call a guarded control plane or
+        // a released cache healthy while the product itself reports BLOCKED.
         println!("{}", overall_line(&view, &snap));
         println!("ok: {}", status_ok(&view, &snap));
         println!("topology_ok: {}", view.ok);
@@ -301,6 +316,7 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
             "ghost: {} order_ok: {} active_kib: {}",
             snap.ghost, snap.order_ok, snap.active_kib
         );
+        // Keep legacy table for operators
         if let Some(table) = swap_table {
             println!();
             println!("{table}");
@@ -337,7 +353,7 @@ pub(crate) fn status_json_document() -> Result<String, CascadeError> {
     let view = derive_lifecycle(&snap);
     let document = render_status_json(&view, &snap, &status_timestamp());
 
-    // ITEM-7: the health documents are additive fragments, never a reason to
+    // verification item: the health documents are additive fragments, never a reason to
     // fail `status`. A refused document is reported, not coerced into zero.
     let (pump_path, hardware_path, selector, approval_dir) = health_documents::runtime_paths();
     let mut health_errors = Vec::new();
@@ -448,7 +464,7 @@ pub(super) fn pump_health_line(pump: &health_documents::PumpHealth) -> String {
     )
 }
 
-/// One human-readable line for GPU cache residency.
+/// Human-readable GPU cache residency and any validated pooled observation.
 ///
 /// Deliberately separate from `protection:`: a healthy cascade can have the
 /// VRAM tier serving swap with the cache released (`OFF`), and a populated
@@ -461,10 +477,51 @@ pub(super) fn cache_line(snap: &CascadeSnapshot) -> String {
     let headroom = snap
         .gpu_headroom_kib
         .map_or_else(|| "null".to_string(), |v| v.to_string());
-    format!(
+    let mut line = format!(
         "cache: {} (vram_cached_kib={cached} gpu_headroom_kib={headroom}; separate claim from protection)",
         snap.cache_state.as_str()
-    )
+    );
+    if let Some(observed) = snap.pooled_cache.as_ref() {
+        line.push('\n');
+        line.push_str(&observed.status_line());
+    }
+    line
+}
+
+/// Concise ZRAM compression ratio and net RAM savings line for `ramshared status` TTY.
+pub(crate) fn format_zram_compression_tty_line(zram: &ZramCompression) -> Option<String> {
+    let (resident, compressed) = zram.resident_compression()?;
+    if resident == 0 {
+        return None;
+    }
+    let algo = zram
+        .compressor
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let orig = crate::tty_format::format_bytes_human(resident);
+    let ram = crate::tty_format::format_bytes_human(zram.mem_used_bytes);
+    let saved = resident.saturating_sub(zram.mem_used_bytes);
+    let saved_label = crate::tty_format::format_bytes_human(saved);
+    let huge_suffix = zram
+        .huge_pages
+        .filter(|&pages| pages > 0)
+        .map_or_else(String::new, |pages| format!(", {pages} huge"));
+    if let Some(ratio) = zram.compression_ratio() {
+        Some(format!(
+            "{algo} {ratio:.2}:1  ({orig} -> {ram} RAM, +{saved_label} saved{huge_suffix})"
+        ))
+    } else if crate::zram_compression::all_stored_pages_same_filled(
+        resident,
+        compressed,
+        zram.same_pages,
+    ) {
+        Some(format!(
+            "{algo} same-filled  ({orig} -> {ram} RAM, +{saved_label} saved{huge_suffix})"
+        ))
+    } else {
+        None
+    }
 }
 
 /// One human-readable line for the severity roll-up behind `ok`.

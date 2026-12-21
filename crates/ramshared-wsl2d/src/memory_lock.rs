@@ -28,6 +28,38 @@ pub(crate) enum MemoryLockStatus {
     ForcedDegraded { locked: bool, oom_ok: bool },
 }
 
+/// Live anti-deadlock residency lock health tracked across heartbeat relocks (`A09`).
+///
+/// When `relock_resident()` fails, newly allocated pages may no longer be locked
+/// in RAM, so optional allocations are restricted until a subsequent relock
+/// succeeds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ResidencyLockHealth {
+    pub(crate) last_lock_ok: bool,
+    pub(crate) lock_failures: u64,
+    pub(crate) optional_allocations_restricted: bool,
+}
+
+impl ResidencyLockHealth {
+    pub(crate) const fn initial(locked: bool) -> Self {
+        Self {
+            last_lock_ok: locked,
+            lock_failures: 0,
+            optional_allocations_restricted: !locked,
+        }
+    }
+
+    pub(crate) fn record_relock(&mut self, ok: bool) {
+        self.last_lock_ok = ok;
+        if ok {
+            self.optional_allocations_restricted = false;
+        } else {
+            self.lock_failures = self.lock_failures.saturating_add(1);
+            self.optional_allocations_restricted = true;
+        }
+    }
+}
+
 /// Pure fail-closed decision after the two process-local protection attempts.
 /// `--force` is the sole explicit opt-in to a degraded anti-deadlock posture.
 pub(crate) fn memory_lock_status(

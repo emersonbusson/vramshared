@@ -254,7 +254,7 @@ fn product_origin_mode_does_not_preallocate_logical_capacity() {
         ]) == ramshared_block::protocol::NBD_OK
     }));
     // Handle-addressed, never positional: the serve pool completes jobs in
-    // worker order (DT-2 of wsl2-nbd-serving-throughput — no ordering
+    // worker order (contract requirement of wsl2-nbd-serving-throughput — no ordering
     // guarantee), so the READ's payload is matched by its handle (102).
     let reply_for = |handle: u64| {
         replies

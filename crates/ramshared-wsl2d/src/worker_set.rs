@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ramshared_block::{AuthoritativeOriginBackend, CacheReleaseOutcome, FileOrigin};
 
-use super::worker_recovery::{self, CacheWorkerObservation};
+use super::worker_recovery::{self, CacheWorkerObservation, RecoveryAdmission};
 use super::{
     ControlPlaneCacheAdmission, IsolatedWorkerRuntime, NbdRuntimeStarter, OriginCache,
     OriginCacheState,
@@ -150,7 +150,15 @@ impl WorkerSet {
         cache: &AuthoritativeOriginBackend<FileOrigin, OriginCache>,
         lease_live: bool,
     ) {
-        self.recover_with_authority(starter, cache, lease_live, Arc::new(|| true));
+        self.recover_with_authority(
+            starter,
+            cache,
+            RecoveryAdmission {
+                host_authorized: lease_live,
+                pressure_allows_launch: true,
+            },
+            Arc::new(|| true),
+        );
     }
 
     #[cfg(test)]
@@ -189,7 +197,7 @@ impl WorkerSet {
         &mut self,
         starter: &mut S,
         cache: &AuthoritativeOriginBackend<FileOrigin, OriginCache>,
-        lease_live: bool,
+        admission: RecoveryAdmission,
         authority: super::worker_startup::StartupAuthority,
     ) {
         if self.members.is_empty() {
@@ -203,7 +211,7 @@ impl WorkerSet {
                 starter,
                 cache,
                 &mut self.members[index],
-                lease_live,
+                admission,
                 Arc::clone(&authority),
             );
         }

@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -14,6 +15,7 @@ mod host_memory;
 mod lifecycle;
 mod operation_banner;
 mod views;
+mod zram_engine_panel;
 
 use cache_panel::{cache_snapshot, codec_line, draw_cache};
 use compression::compression_line;
@@ -34,6 +36,8 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde::{Deserialize, Serialize};
 use views::{draw_details, draw_help, draw_pressure};
+
+use crate::zram_compression::{compression_ratio_of, resident_compression_from_status};
 
 use super::classify::observation_sample_is_stale;
 use super::i18n::{
@@ -348,7 +352,11 @@ fn draw_gpu(
             fmt_bytes(gpu.vram_reserve_enforced_mib.saturating_mul(MIB), language)
         )));
     } else {
-        lines.push(Line::from(format!(" {}: {}", text.gpu, text.unavailable)));
+        lines.push(Line::from(pick(
+            language,
+            " Worker VRAM budget: not measured",
+            " Orçamento de VRAM do worker: não medido",
+        )));
     }
     lines.push(Line::from(busy_line));
     if let Some(gpu) = observation.gpu.as_ref()
@@ -536,23 +544,18 @@ fn tier_bytes(observation: &Observation, name: &str) -> Option<(u64, u64)> {
 }
 
 fn zram_ratio_line(observation: &Observation, language: Language) -> String {
-    let ratio = observation
+    let resident = observation
         .value("zram_compression")
-        .and_then(|value| {
-            value
-                .get("orig_data_bytes")
-                .and_then(|value| value.as_u64())
-                .zip(
-                    value
-                        .get("compr_data_bytes")
-                        .and_then(|value| value.as_u64()),
-                )
-        })
-        .and_then(|(orig, stored)| (stored > 0).then(|| orig as f64 / stored as f64));
-    ratio.map_or_else(
-        || text(language).not_measured.to_string(),
-        |ratio| format!("zram {}:1", language.number(format!("{ratio:.2}"))),
-    )
+        .and_then(resident_compression_from_status);
+    if resident == Some((0, 0)) {
+        return "zram 0 B".to_string();
+    }
+    resident
+        .and_then(|(original, stored)| compression_ratio_of(original, stored))
+        .map_or_else(
+            || text(language).not_measured.to_string(),
+            |ratio| format!("zram {}:1", language.number(format!("{ratio:.2}"))),
+        )
 }
 
 fn fmt_rate(rate: Option<f64>) -> String {

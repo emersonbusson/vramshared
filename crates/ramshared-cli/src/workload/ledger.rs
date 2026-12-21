@@ -166,7 +166,7 @@ pub(super) fn validate_ledger(ledger: &ReservationLedger) -> Result<(), String> 
 
 /// Publish the first ledger document under an already-held authority lock.
 ///
-/// DT-2: the authority directory self-initializes its components — the
+/// contract requirement: the authority directory self-initializes its components — the
 /// transition owner and the quarantine are already created on first touch —
 /// and the reservation table is one of them. Before this, nothing in
 /// production ever created `reservations.json`, so the first admission on a
@@ -474,7 +474,7 @@ pub(super) fn admit_reservation_at(
     let now_ms = unix_time_ms()?;
     let supervisor = read_current_supervisor_status_at(supervisor_state, &owner, now_ms, 0, probe)?;
     admission_state_allows_at(&paths.admission_state, &owner, &supervisor, now_ms, probe)?;
-    // DT-11: heavy guest units require the boot-ephemeral host authorization.
+    // contract requirement: heavy guest units require the boot-ephemeral host authorization.
     // Supervisor identity is already bound above; this gate answers only
     // "did the host authorize heavy units on this boot?".
     read_host_resume_lease_if_present(resume_lease, &owner.boot_id)?

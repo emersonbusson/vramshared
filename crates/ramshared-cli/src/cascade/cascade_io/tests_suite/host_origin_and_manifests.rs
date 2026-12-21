@@ -188,7 +188,7 @@ pub(in crate::cascade::cascade_io) fn up_with_args_refuses_ublk_before_swap_or_d
     );
 }
 
-/// ITEM-6: a cascade mutation entrypoint must acquire customer-mutation
+/// verification item: a cascade mutation entrypoint must acquire customer-mutation
 /// custody, so a competing holder refuses it before any effect.
 #[test]
 fn cascade_mutation_entrypoints_refuse_while_customer_custody_is_held() {
@@ -223,7 +223,7 @@ fn cascade_mutation_entrypoints_refuse_while_customer_custody_is_held() {
     );
 }
 
-/// ITEM-6 / DT-6: a durable `PackagePending` record refuses every other
+/// verification item / contract requirement: a durable `PackagePending` record refuses every other
 /// mutation owner across hook process lifetimes.
 #[test]
 fn cascade_mutation_entrypoints_refuse_while_a_package_record_is_pending() {
@@ -268,7 +268,7 @@ fn cascade_mutation_entrypoints_refuse_while_a_package_record_is_pending() {
     );
 }
 
-/// ITEM-6: a nested `up` under an already held guard reaches the effect
+/// verification item: a nested `up` under an already held guard reaches the effect
 /// gates and never re-acquires custody. A second `flock` of the same lock
 /// from the same process would be refused as `active_session` against its
 /// own caller, so the refusal the nested call *does* return must be an
@@ -303,7 +303,7 @@ fn nested_up_borrows_the_held_guard_and_reaches_the_effect_gates() {
     );
 }
 
-/// ITEM-6: the production mutation entrypoints consult customer-mutation
+/// verification item: the production mutation entrypoints consult customer-mutation
 /// custody before their first effect. On a non-root process the product
 /// layout refuses that admission — the observable that proves the
 /// ordering, because a refusal at custody means no device or daemon work
@@ -425,10 +425,10 @@ fn ensure_origin_attached_issues_bounded_mount_when_absent() {
     assert!(res.is_ok());
     let calls = runner.calls.borrow().clone();
     assert_eq!(calls.len(), 1);
-    // DT-11: the sealed launcher is the program; the elevation boundary
+    // contract requirement: the sealed launcher is the program; the elevation boundary
     // and `wsl.exe` are argv elements it creates windowless. A shell or
     // `powershell.exe -Command` anywhere here would reinterpret the host
-    // path and regress DT-1.
+    // path and regress contract requirement.
     assert_eq!(
         calls[0],
         concat!(
@@ -598,7 +598,7 @@ fn ensure_origin_attached_propagates_host_mount_failure() {
 
 #[test]
 fn the_host_argv_uses_the_windowless_launcher() {
-    // DT-11: the sealed launcher is the program. It creates the elevation
+    // contract requirement: the sealed launcher is the program. It creates the elevation
     // boundary with CREATE_NO_WINDOW, and `wsl.exe` plus the host path are
     // argv elements nothing re-parses. `powershell.exe -Command` would
     // cross the same boundary but hand the host path to a shell.

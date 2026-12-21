@@ -8,7 +8,7 @@
 use std::io;
 
 use super::worker_custody::Reservation;
-use super::worker_startup::{InitialStartResult, StartOutcome, Startup};
+use super::worker_startup::{InitialStartResult, StartOutcome, Startup, StartupFailure};
 use super::{
     ChildWorkerProcess, IpcCacheClient, IsolatedWorkerSupervisor, WorkerChildHandle,
     WorkerSpawnParams, gpu_worker_request, worker_registry,
@@ -43,7 +43,7 @@ pub(super) fn launch(params: &WorkerSpawnParams) -> StartOutcome {
     match worker_registry::registry().reserve(params.expected_adapter.as_ref()) {
         Ok(reservation) => launch_reserved(params, reservation),
         Err(error) => StartOutcome {
-            result: Err(error.to_string()),
+            result: Err(StartupFailure::Failed(error.to_string())),
             creator_child: None,
         },
     }
@@ -74,7 +74,7 @@ fn launch_reserved_with_executable(
 ) -> StartOutcome {
     let mut creator_child = None;
     let result = spawn_retained(params, reservation, &mut creator_child, executable)
-        .map_err(|error| error.to_string());
+        .map_err(|error| StartupFailure::Failed(error.to_string()));
     StartOutcome {
         result,
         creator_child,

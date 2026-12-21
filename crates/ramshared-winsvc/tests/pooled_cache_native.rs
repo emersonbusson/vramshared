@@ -5,7 +5,6 @@
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-winsvc/tests/pooled_cache_native.rs
 //! Windows/Hyper-V native lab E2E fixtures for selectable Independent/Pooled VRAM cache.
-//! SPEC: the protocol specification §ITEM-1, §ITEM-6.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Instant;
@@ -19,7 +18,7 @@ use ramshared_winsvc::pooled_cache::allocation::{
 };
 use ramshared_winsvc::vm_id_resolve::parse_guid;
 
-/// ITEM-1 native Windows/Hyper-V preflight fixture: requires live Windows host & lab env.
+/// verification item native Windows/Hyper-V preflight fixture: requires live Windows host & lab env.
 ///
 /// Run on Windows build/lab agent:
 /// `cargo test -p ramshared-winsvc --test pooled_cache_native native_pair_preflight_reports_both_roles_and_refuses_missing_identity -- --ignored --exact`
@@ -65,7 +64,7 @@ fn native_pair_preflight_reports_both_roles_and_refuses_missing_identity() {
     );
 }
 
-/// ITEM-6 installed dual-guest paired profile & compaction cycle qualification.
+/// verification item installed dual-guest paired profile & compaction cycle qualification.
 ///
 /// Run on Windows Hyper-V lab with disposable pair and signed installed packages:
 /// `cargo test -p ramshared-winsvc --test pooled_cache_native installed_pair_qualifies_profiles_and_compaction_cycles -- --ignored --exact`
@@ -82,7 +81,7 @@ fn installed_pair_qualifies_profiles_and_compaction_cycles() {
     );
 }
 
-/// ITEM-6 native saved/restored VM fencing fixture (Pass 2 DT-11).
+/// verification item native saved/restored VM fencing fixture (Pass 2 contract requirement).
 ///
 /// Run on Windows Hyper-V lab:
 /// `cargo test -p ramshared-winsvc --test pooled_cache_native installed_pool_fences_saved_or_restored_guest_before_lookup -- --ignored --exact`
