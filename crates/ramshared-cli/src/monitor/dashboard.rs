@@ -1,15 +1,14 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/dashboard.rs
 //! Operator dashboard: a compact story-first main screen plus pressure,
 //! details and glossary views.
 
 mod cache_panel;
 mod compression;
-mod gpu_status;
+pub(super) mod gpu_status;
 mod header;
 mod host_memory;
 mod lifecycle;
@@ -140,7 +139,13 @@ fn draw_main(
     let calm = lifecycle.calm_panels();
     draw_memory(frame, top[0], observation, language, calm);
     if calm {
-        draw_calm_gpu(frame, top[1], lifecycle, language);
+        draw_calm_gpu(
+            frame,
+            top[1],
+            lifecycle,
+            metadata.detected_gpu.as_ref(),
+            language,
+        );
         draw_calm_cache(frame, rows[2 + offset], lifecycle, language);
     } else {
         let gpu_width = usize::from(top[1].width.saturating_sub(2));
@@ -152,6 +157,7 @@ fn draw_main(
             frame,
             top[1],
             observation,
+            metadata.detected_gpu.as_ref(),
             language,
             busy_line,
             gpu_process_rows,
@@ -318,6 +324,7 @@ fn draw_gpu(
     frame: &mut Frame<'_>,
     area: Rect,
     observation: &Observation,
+    detected_gpu: Option<&gpu_status::DetectedGpuSummary>,
     language: Language,
     busy_line: String,
     process_rows: Vec<String>,
@@ -352,6 +359,9 @@ fn draw_gpu(
             fmt_bytes(gpu.vram_reserve_enforced_mib.saturating_mul(MIB), language)
         )));
     } else {
+        if let Some(detected) = detected_gpu {
+            lines.extend(gpu_status::detected_gpu_lines(detected, language));
+        }
         lines.push(Line::from(pick(
             language,
             " Worker VRAM budget: not measured",

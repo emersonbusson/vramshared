@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/render.rs
 //! Terminal rendering for the monitor.
 //!
@@ -679,6 +678,25 @@ pub(super) fn format_grouped_number(value: u64) -> String {
     grouped.chars().rev().collect()
 }
 
+use super::dashboard::gpu_status::{DetectedGpuSummary, observe_detected_gpu_once};
+
+/// Renders the dashboard header identity, preferring the installed sealed release
+/// tag (e.g. `v1.0.9-rc.3`) over the workspace crate semver when running an
+/// installed release build.
+pub(super) fn format_dashboard_version_line(
+    crate_version: &str,
+    running_release: Option<&str>,
+    commit: &str,
+    tree_state: &str,
+) -> String {
+    let display_version = running_release
+        .map(str::trim)
+        .filter(|rel| !rel.is_empty())
+        .map(|rel| rel.strip_prefix('v').unwrap_or(rel))
+        .unwrap_or(crate_version);
+    format_build_identity(display_version, commit, tree_state)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DashboardMetadata {
     pub(super) version_line: String,
@@ -687,11 +705,12 @@ pub(super) struct DashboardMetadata {
     pub(super) restart_executable: Option<PathBuf>,
     pub(super) runtime_notice: Option<String>,
     /// `Update installed · from → to` / `Updated from → to`. Names both
-    /// releases so the operator can see which transition happened (SPEC
-    /// contract requirement / NFR-5).
+    /// releases so the operator can see which transition happened.
     pub(super) update_notice: Option<String>,
     /// True when `/opt/ramshared/current` resolves to an installed release.
     pub(super) release_installed: bool,
+    /// Read-only hardware GPU adapter summary shown when worker telemetry is absent.
+    pub(super) detected_gpu: Option<DetectedGpuSummary>,
 }
 
 impl DashboardMetadata {
@@ -730,15 +749,17 @@ impl DashboardMetadata {
             direct_install.as_ref(),
             active_install.as_ref(),
         );
+        let running_release = current_release_version();
         let update_notice = client_banner(
             reexec_origin,
-            current_release_version().as_deref(),
+            running_release.as_deref(),
             selected_release_version().as_deref(),
             previous_release_hint().as_deref(),
         );
         Self {
-            version_line: format_build_identity(
+            version_line: format_dashboard_version_line(
                 env!("CARGO_PKG_VERSION"),
+                running_release.as_deref(),
                 BUILD_GIT_SHA,
                 BUILD_TREE_STATE,
             ),
@@ -756,6 +777,7 @@ impl DashboardMetadata {
             runtime_notice: runtime_notice.map(str::to_string),
             update_notice,
             release_installed: active_install.is_some(),
+            detected_gpu: observe_detected_gpu_once(),
         }
     }
 }

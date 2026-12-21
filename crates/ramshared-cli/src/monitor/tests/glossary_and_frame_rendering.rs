@@ -1,7 +1,7 @@
 // Author: Emerson Busson
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/tests/glossary_and_frame_rendering.rs
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -280,6 +280,7 @@ fn dashboard_renders_notices_and_risk_states() {
         runtime_notice: Some("runtime notice".into()),
         update_notice: Some("update notice".into()),
         release_installed: true,
+        detected_gpu: None,
     };
     // Each case pins the product verdict and the protection claim
     // separately. Folding them into one match is what printed

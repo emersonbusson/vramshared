@@ -1,8 +1,7 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/dashboard/tests.rs
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 use super::*;
@@ -340,6 +339,7 @@ fn metadata() -> DashboardMetadata {
         runtime_notice: None,
         update_notice: None,
         release_installed: true,
+        detected_gpu: None,
     }
 }
 
@@ -1602,4 +1602,133 @@ fn dashboard_shows_only_measured_pooled_cache_status() {
         labels.not_measured
     );
     assert!(origin_only.contains(&expected), "{origin_only}");
+}
+
+#[test]
+fn dashboard_header_uses_installed_release_version_and_gpu_panel_shows_detected_adapter() {
+    use super::super::render::format_dashboard_version_line;
+    use super::gpu_status::DetectedGpuSummary;
+    use crate::readiness::d3d12_probe::{D3d12Observation, ObservedAdapterKind};
+
+    let sha = "148ddc467680152b9c42f960c86e998cd65136eb";
+    assert_eq!(
+        format_dashboard_version_line("1.0.8", Some("v1.0.9-rc.3"), sha, "clean"),
+        "RamShared CLI v1.0.9-rc.3 · 148ddc46 (clean)"
+    );
+    assert_eq!(
+        format_dashboard_version_line("1.0.8", Some("1.0.9-rc.3"), sha, "clean"),
+        "RamShared CLI v1.0.9-rc.3 · 148ddc46 (clean)"
+    );
+    assert_eq!(
+        format_dashboard_version_line("1.0.8", None, sha, "clean"),
+        "RamShared CLI v1.0.8 · 148ddc46 (clean)"
+    );
+    assert_eq!(
+        format_dashboard_version_line("1.0.8", Some("   "), sha, "clean"),
+        "RamShared CLI v1.0.8 · 148ddc46 (clean)"
+    );
+
+    let mk = |kind, desc: Option<&str>, dedicated| D3d12Observation {
+        adapter_kind: kind,
+        description: desc.map(str::to_string),
+        dedicated_reported_bytes: dedicated,
+        shared_system_bytes: 16 * GIB,
+        claims_physical_vram: false,
+        admitted_bytes: 0,
+        admission_reason: "host-placement-authority-absent",
+    };
+
+    for refused in [
+        ObservedAdapterKind::Software,
+        ObservedAdapterKind::NonRender,
+        ObservedAdapterKind::Ambiguous,
+    ] {
+        assert!(
+            DetectedGpuSummary::from_d3d12(&mk(refused, Some("Basic"), 0)).is_none(),
+            "must hide non-hardware adapter {refused:?}"
+        );
+    }
+
+    let uma = DetectedGpuSummary::from_d3d12(&mk(
+        ObservedAdapterKind::IntegratedUma,
+        Some(" AMD Radeon(TM) Graphics "),
+        2_130_460_672,
+    ))
+    .expect("integrated UMA summary");
+    let discrete = DetectedGpuSummary::from_d3d12(&mk(
+        ObservedAdapterKind::Discrete,
+        Some("NVIDIA GeForce RTX 2060"),
+        6 * GIB,
+    ))
+    .expect("discrete summary");
+    let hw_unnamed = DetectedGpuSummary::from_d3d12(&mk(
+        ObservedAdapterKind::HardwareRender,
+        Some("   "),
+        2 * GIB,
+    ))
+    .expect("hardware render fallback name");
+    assert_eq!(hw_unnamed.name, "GPU");
+
+    let mut obs = active_cache_observation();
+    obs.gpu = None;
+    obs.status.insert("cache_state".into(), json!("OFF"));
+    obs.status.insert("origin_state".into(), json!("OFF"));
+    obs.status.insert("overall_state".into(), json!("BLOCKED"));
+
+    let mut meta = metadata();
+    meta.version_line = format_dashboard_version_line("1.0.8", Some("v1.0.9-rc.3"), sha, "clean");
+    meta.detected_gpu = Some(uma.clone());
+
+    let draw_screen = |o: &Observation, m: &DashboardMetadata, lang: Language| {
+        let mut terminal = Terminal::new(TestBackend::new(148, 36)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, o, &DashHistory::default(), m, lang, Screen::Main))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+
+    let rendered_en = draw_screen(&obs, &meta, Language::En);
+    assert!(rendered_en.contains("RamShared CLI v1.0.9-rc.3 · 148ddc46 (clean)"));
+    assert!(rendered_en.contains("Adapter: AMD Radeon(TM) Graphics"));
+    assert!(rendered_en.contains("Mode: integrated-uma · 2.0 GiB carve-out · 0 B admitted"));
+    assert!(rendered_en.contains("Worker VRAM budget: not measured"));
+
+    let rendered_pt = draw_screen(&obs, &meta, Language::PtBr);
+    assert!(rendered_pt.contains("Adaptador: AMD Radeon(TM) Graphics"));
+    assert!(rendered_pt.contains("Modo: UMA integrada · 2,0 GiB carve-out · 0 B admitido"));
+
+    // Discrete and generic hardware-render lines render truthfully in both languages.
+    meta.detected_gpu = Some(discrete);
+    let discrete_en = draw_screen(&obs, &meta, Language::En);
+    assert!(discrete_en.contains("Adapter: NVIDIA GeForce RTX 2060"));
+    assert!(discrete_en.contains("Mode: discrete · 6.0 GiB reported"));
+    let discrete_pt = draw_screen(&obs, &meta, Language::PtBr);
+    assert!(discrete_pt.contains("Modo: dedicada · 6,0 GiB reportados"));
+
+    meta.detected_gpu = Some(hw_unnamed);
+    let hw_en = draw_screen(&obs, &meta, Language::En);
+    assert!(hw_en.contains("Mode: hardware-render · 2.0 GiB reported · 0 B admitted"));
+    let hw_pt = draw_screen(&obs, &meta, Language::PtBr);
+    assert!(hw_pt.contains("Modo: render de hardware · 2,0 GiB reportados · 0 B admitido"));
+
+    // Calm STANDBY panel also surfaces the detected adapter.
+    let mut standby = active_cache_observation();
+    standby.gpu = None;
+    standby.status.insert("cache_state".into(), json!("OFF"));
+    standby.status.insert("origin_state".into(), json!("OFF"));
+    standby.status.insert("overall_state".into(), json!("OFF"));
+    standby
+        .status
+        .insert("protection_state".into(), json!("OFF"));
+    standby.status.insert("guardian_state".into(), json!("OFF"));
+    standby.status.insert("tiers".into(), json!({}));
+    meta.detected_gpu = Some(uma);
+    let calm_en = draw_screen(&standby, &meta, Language::En);
+    assert!(calm_en.contains("Adapter: AMD Radeon(TM) Graphics"));
 }

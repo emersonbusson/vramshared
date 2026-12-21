@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/dashboard/lifecycle.rs
 //! Lifecycle presentation for `ramshared top` before, during and after install.
 //!
-//! SPEC `telemetry-and-lifecycle-ux` contract requirement. The classifier is fail-closed: a
-//! calm, non-live view is chosen only when every tier is verifiably `OFF`, no
-//! daemon is alive, no managed swap or ghost exists and the sample is fresh.
-//! Anything uncertain stays [`LifecyclePresentation::Live`], whose rendering
-//! (including red `BLOCKED`) is untouched.
+//! The classifier is fail-closed: a calm, non-live view is chosen only when
+//! every tier is verifiably `OFF`, no daemon is alive, no managed swap or ghost
+//! exists and the sample is fresh. Anything uncertain stays
+//! [`LifecyclePresentation::Live`], whose rendering (including red `BLOCKED`)
+//! is untouched.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -267,6 +266,7 @@ pub(super) fn draw_calm_gpu(
     frame: &mut Frame<'_>,
     area: Rect,
     presentation: LifecyclePresentation,
+    detected_gpu: Option<&super::gpu_status::DetectedGpuSummary>,
     language: Language,
 ) {
     let status = match presentation {
@@ -286,8 +286,11 @@ pub(super) fn draw_calm_gpu(
             " Cache VRAM: aguardando instalação",
         ),
     };
-    let lines = vec![
-        heading(status),
+    let mut lines = vec![heading(status)];
+    if let Some(detected) = detected_gpu {
+        lines.extend(super::gpu_status::detected_gpu_lines(detected, language));
+    }
+    lines.extend([
         plain(pick(
             language,
             " GPU budget and busy time appear automatically",
@@ -304,7 +307,7 @@ pub(super) fn draw_calm_gpu(
             " $ ramshared check   → GPU & disk readiness",
             " $ ramshared check   → prontidão de GPU e disco",
         )),
-    ];
+    ]);
     frame.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(Borders::ALL).title(" GPU "))

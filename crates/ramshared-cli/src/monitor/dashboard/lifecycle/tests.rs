@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/vramshared
+// Source: https://github.com/emersonbusson/ramshared
 // File: crates/ramshared-cli/src/monitor/dashboard/lifecycle/tests.rs
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -72,6 +71,7 @@ fn meta(release_installed: bool) -> DashboardMetadata {
         runtime_notice: None,
         update_notice: None,
         release_installed,
+        detected_gpu: None,
     }
 }
 
