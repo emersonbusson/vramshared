@@ -692,3 +692,86 @@ fn device_codec_reclaim_keeps_slab_inside_runtime_hysteresis_and_aborts_below_ha
         Err(VramError::Busy)
     ));
 }
+
+/// `carveout_runtime_buffer_admits_without_pressure_latch_and_preserves_discrete_640_mib`
+///:
+///
+/// A verified 2.0 GiB iGPU carve-out with an 813 MiB display floor and 32 MiB
+/// runtime buffer must admit its ~480 MiB slab without latching
+/// `pressure_constrained` on heartbeat, whereas the default discrete constructor
+/// keeps enforcing the sealed `640 MiB` runtime buffer unchanged.
+#[test]
+fn carveout_runtime_buffer_admits_without_pressure_latch_and_preserves_discrete_640_mib() {
+    use super::codec_fixtures::CodecProvider;
+    use ramshared_vram::device_codec::{GpuDeviceCodec, ReferenceLz4Codec};
+
+    const MIB: u64 = 1024 * 1024;
+    let dedicated_total = 2_130_460_672u64; // 2,031.77 MiB BIOS carve-out
+    let display_floor = dedicated_total.saturating_mul(2).div_ceil(5); // ~812.71 MiB
+    let desktop_used = 707 * MIB;
+    let free_before_slab = dedicated_total - desktop_used;
+    let provider = CodecProvider::new(dedicated_total, free_before_slab);
+
+    // Default discrete path keeps RUNTIME_FREE_BUFFER_BYTES (256 MiB):
+    // 1324.77 - (812.71 + 256) = 256.06 MiB (strictly less than the 480 MiB carve-out target).
+    let discrete_cfg = GpuWorkerConfig {
+        target_bytes: 512 * MIB,
+        chunk_bytes: (2 * MIB) as usize,
+        reserve_floor_bytes: display_floor,
+        compression_enabled: true,
+    };
+    let discrete_worker = GpuCacheWorker::new(&provider, discrete_cfg);
+    let expected_discrete =
+        free_before_slab.saturating_sub(display_floor + RUNTIME_FREE_BUFFER_BYTES);
+    assert_eq!(
+        discrete_worker.target_bytes(),
+        expected_discrete,
+        "default constructor must preserve sealed RUNTIME_FREE_BUFFER_BYTES"
+    );
+
+    // Carve-out path with 32 MiB runtime cushion admits ~480 MiB cleanly.
+    let mut carveout_worker = GpuCacheWorker::new_with_device_codec_and_runtime_buffer(
+        &provider,
+        discrete_cfg,
+        CARVEOUT_RUNTIME_BUFFER_MIN_BYTES,
+        Some(|_, _, _| {
+            let mut codec = ReferenceLz4Codec::new();
+            codec.set_deadline(std::time::Duration::from_secs(10));
+            Ok(Box::new(codec) as Box<dyn GpuDeviceCodec>)
+        }),
+    );
+    let admitted = carveout_worker.target_bytes();
+    assert!(
+        (460 * MIB..=512 * MIB).contains(&admitted),
+        "expected ~480 MiB carve-out target, got {} MiB",
+        admitted / MIB
+    );
+    assert!(carveout_worker.slab_bridge.is_some());
+
+    // Simulate the device slab now resident in VRAM: free stays >= display_floor + 32 MiB,
+    // so heartbeat reclaim must NOT latch pressure_constrained.
+    provider.set_free(free_before_slab - admitted);
+    assert!(matches!(
+        carveout_worker.reclaim_under_host_pressure(),
+        Ok(0)
+    ));
+    assert!(
+        !carveout_worker.pressure_constrained,
+        "healthy carve-out headroom must not latch pressure_constrained"
+    );
+
+    // Dipping into the 32 MiB cushion (above display_floor) latches pressure_constrained.
+    provider.set_free(display_floor + 16 * MIB);
+    assert!(matches!(
+        carveout_worker.reclaim_under_host_pressure(),
+        Ok(0)
+    ));
+    assert!(carveout_worker.pressure_constrained);
+
+    // Breaching display_floor fails closed with Busy.
+    provider.set_free(display_floor - MIB);
+    assert!(matches!(
+        carveout_worker.reclaim_under_host_pressure(),
+        Err(VramError::Busy)
+    ));
+}

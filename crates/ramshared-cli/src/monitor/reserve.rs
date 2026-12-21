@@ -46,6 +46,7 @@ pub(super) fn reserve_floor_mib(bytes: u64) -> u64 {
 /// conversion — the literal lives with the reserve authority, so a local `640`
 /// would be an unvalidated mirror of the value the worker enforces — and is
 /// never rounded to MiB and back before the policy sees it.
+#[cfg(test)]
 pub(super) fn vram_reserve_fields(
     total_bytes: Option<u64>,
     budget_bytes: u64,
@@ -56,11 +57,51 @@ pub(super) fn vram_reserve_fields(
     u64,    // sealed percent
     u64,    // runtime buffer MiB
 ) {
+    vram_reserve_fields_for_backend("", total_bytes, budget_bytes)
+}
+
+/// Backend-aware reserve block for live GPU observations.
+///
+/// Discrete backends (`cuda`, `vulkan`, etc.) report the sealed manifest floor
+/// (`max(2048 MiB, 20%) + 640 MiB` runtime buffer). Verified AMD/WSL2 D3D12
+/// carve-out workers enforce the reconciled iGPU carve-out policy
+/// (`max(768 MiB, 40%) + 32 MiB` staging cushion) so a 2.0 GiB BIOS carve-out
+/// reports its true ~845 MiB safety floor instead of an impossible 2.6 GiB.
+pub(super) fn vram_reserve_fields_for_backend(
+    backend: &str,
+    total_bytes: Option<u64>,
+    budget_bytes: u64,
+) -> (
+    u64,    // enforced MiB
+    String, // source
+    u64,    // sealed min MiB
+    u64,    // sealed percent
+    u64,    // runtime buffer MiB
+) {
     use ramshared_vram::{
-        RUNTIME_FREE_BUFFER_BYTES, ReserveFloorPolicy, enforced_free_floor_from_configured,
+        CARVEOUT_DISPLAY_FLOOR_MIN_BYTES, RUNTIME_FREE_BUFFER_BYTES, ReserveFloorPolicy,
+        enforced_free_floor_from_configured,
     };
-    let policy = ReserveFloorPolicy::sealed();
+    const CARVEOUT_RUNTIME_BUFFER_BYTES: u64 = 32 * 1024 * 1024;
+    const CARVEOUT_DISPLAY_FLOOR_PERCENT: u64 = 40;
+
     let capacity = ReserveFloorPolicy::helper_capacity(total_bytes, budget_bytes);
+    if backend.eq_ignore_ascii_case("d3d12") {
+        let display_floor = capacity
+            .saturating_mul(2)
+            .div_ceil(5)
+            .max(CARVEOUT_DISPLAY_FLOOR_MIN_BYTES);
+        let enforced = display_floor.saturating_add(CARVEOUT_RUNTIME_BUFFER_BYTES);
+        return (
+            reserve_floor_mib(enforced),
+            "carveout-igpu".to_string(),
+            reserve_floor_mib(CARVEOUT_DISPLAY_FLOOR_MIN_BYTES),
+            CARVEOUT_DISPLAY_FLOOR_PERCENT,
+            reserve_floor_mib(CARVEOUT_RUNTIME_BUFFER_BYTES),
+        );
+    }
+
+    let policy = ReserveFloorPolicy::sealed();
     let enforced = enforced_free_floor_from_configured(
         policy.configured_reserve_bytes(capacity),
         capacity,

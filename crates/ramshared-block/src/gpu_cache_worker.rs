@@ -37,7 +37,11 @@ pub use slab_ipc::{
     MSG_SLAB_RECOVER_BATCH_RESP, MSG_SLAB_TELEMETRY_REQ, MSG_SLAB_TELEMETRY_RESP,
     decode_compress_batch_resp, decode_recover_batch_resp, encode_compress_batch_req,
     encode_recover_batch_req, run_gpu_worker_loop_with_device_codec,
+    run_gpu_worker_loop_with_device_codec_and_runtime_buffer,
 };
+
+/// Minimum runtime staging buffer permitted for verified carve-out iGPU workers (`32 MiB`).
+pub const CARVEOUT_RUNTIME_BUFFER_MIN_BYTES: u64 = 32 * 1024 * 1024;
 
 pub const FRAME_HEADER_LEN: usize = 32;
 pub const MAX_IPC_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -114,14 +118,23 @@ fn unix_time_ms() -> u64 {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn effective_target_from_budget(budget: &GpuBudgetSnapshot, config: GpuWorkerConfig) -> u64 {
+    effective_target_from_budget_with_runtime(budget, config, RUNTIME_FREE_BUFFER_BYTES)
+}
+
+fn effective_target_from_budget_with_runtime(
+    budget: &GpuBudgetSnapshot,
+    config: GpuWorkerConfig,
+    runtime_buffer_bytes: u64,
+) -> u64 {
     if !budget.can_admit(0) {
         return 0;
     }
     budget.safe_target_bytes(
         config.target_bytes,
         config.reserve_floor_bytes,
-        RUNTIME_FREE_BUFFER_BYTES,
+        runtime_buffer_bytes,
     )
 }
 
@@ -269,6 +282,7 @@ impl<P: VramProvider> CacheChunk<'_, P> {
 pub struct GpuCacheWorker<'p, P: VramProvider + 'p> {
     provider: &'p P,
     config: GpuWorkerConfig,
+    runtime_buffer_bytes: u64,
     effective_target_bytes: u64,
     chunks: HashMap<u64, CacheChunk<'p, P>>,
     disabled: bool,

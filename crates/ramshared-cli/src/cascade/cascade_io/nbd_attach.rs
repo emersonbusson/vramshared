@@ -138,6 +138,7 @@ fn capture_lifecycle_binding(
     swap_dev: &str,
     config: &NbdAttachConfig<'_>,
     zram_device: &str,
+    preserved_foreign_zram: &[BoundDeviceIdentity],
 ) -> Result<LifecycleBinding, CascadeError> {
     let daemon_instance_id = daemon_instance_id_from_pid(daemon_pid).ok_or_else(|| {
         CascadeError::Precondition("daemon PID/start identity is unavailable".into())
@@ -160,6 +161,11 @@ fn capture_lifecycle_binding(
         devices.push(zram);
     }
     devices.sort();
+    let mut preserved = preserved_foreign_zram.to_vec();
+    for foreign_zram in &preserved {
+        revalidate_bound_device(foreign_zram)?;
+    }
+    preserved.sort();
     let binding = LifecycleBinding {
         schema_version: LIFECYCLE_BINDING_SCHEMA,
         boot_id: current_boot_id()?,
@@ -178,6 +184,7 @@ fn capture_lifecycle_binding(
             configuration_sha256: config.configuration_sha256.to_ascii_lowercase(),
         },
         devices,
+        preserved_foreign_zram: preserved,
     };
     validate_lifecycle_binding(&binding)?;
     #[cfg(not(test))]
@@ -218,6 +225,7 @@ fn reconcile_uncertain_nbd_attach<R: CommandRunner>(
     paths: &RuntimePaths,
     before: &[BoundDeviceIdentity],
     config: &NbdAttachConfig<'_>,
+    preserved_foreign_zram: &[BoundDeviceIdentity],
     primary: CascadeError,
 ) -> CascadeError {
     let first = match detect_live_managed_devices() {
@@ -289,6 +297,7 @@ fn reconcile_uncertain_nbd_attach<R: CommandRunner>(
             config.swap_dev,
             config,
             config.zram_device,
+            preserved_foreign_zram,
         ) {
             Ok(binding) => binding,
             Err(error) => {
@@ -350,11 +359,22 @@ pub(super) fn nbd_client_attach_args(
     args
 }
 
+#[cfg(test)]
 pub(super) fn connect_nbd_with<R: CommandRunner>(
     runner: &R,
     daemon: &mut std::process::Child,
     paths: &RuntimePaths,
     config: NbdAttachConfig<'_>,
+) -> Result<(), CascadeError> {
+    connect_nbd_with_preserved(runner, daemon, paths, config, &[])
+}
+
+pub(super) fn connect_nbd_with_preserved<R: CommandRunner>(
+    runner: &R,
+    daemon: &mut std::process::Child,
+    paths: &RuntimePaths,
+    config: NbdAttachConfig<'_>,
+    preserved_foreign_zram: &[BoundDeviceIdentity],
 ) -> Result<(), CascadeError> {
     let NbdAttachConfig {
         connections,
@@ -419,10 +439,18 @@ pub(super) fn connect_nbd_with<R: CommandRunner>(
             paths,
             &before_attach,
             &binding_config,
+            preserved_foreign_zram,
             error,
         ));
     }
-    let binding = capture_lifecycle_binding(paths, daemon.id(), swap_dev, &binding_config, binding_config.zram_device)
+    let binding = capture_lifecycle_binding(
+        paths,
+        daemon.id(),
+        swap_dev,
+        &binding_config,
+        binding_config.zram_device,
+        preserved_foreign_zram,
+    )
         .map_err(|error| {
             CascadeError::UnsafeContainment(format!(
                 "NBD attached but exact lifecycle binding could not be sealed ({error}); backend and daemon preserved"

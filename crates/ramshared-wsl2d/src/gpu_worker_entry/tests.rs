@@ -156,8 +156,10 @@ struct CudaObservation {
 struct TestGpuHardware {
     cuda: Vec<Option<CudaObservation>>,
     vulkan: Vec<(bool, GpuBudgetSnapshot)>,
+    d3d12: Option<GpuAdapterCandidate>,
     limit_to_cuda: bool,
     refuse_cuda: bool,
+    d3d12_discovered: RefCell<usize>,
     queried_cuda_budgets: RefCell<Vec<u32>>,
     launches: RefCell<Vec<(GpuBackendKind, u32, u64)>>,
 }
@@ -194,6 +196,14 @@ impl GpuWorkerHardware for TestGpuHardware {
         }
     }
 
+    fn discover_d3d12_carveout(&mut self, request: &WorkerRequest) -> Option<GpuAdapterCandidate> {
+        *self.d3d12_discovered.borrow_mut() += 1;
+        let candidate = self.d3d12.clone()?;
+        request
+            .accepts_adapter(Some(&candidate.identity))
+            .then_some(candidate)
+    }
+
     fn run_cuda(&self, worker: WorkerLaunch<'_>) -> Result<(), String> {
         self.launches.borrow_mut().push((
             worker.selected.backend,
@@ -207,6 +217,15 @@ impl GpuWorkerHardware for TestGpuHardware {
     }
 
     fn run_vulkan(&self, worker: WorkerLaunch<'_>) -> Result<(), String> {
+        self.launches.borrow_mut().push((
+            worker.selected.backend,
+            worker.selected.ordinal,
+            worker.config.target_bytes,
+        ));
+        Ok(())
+    }
+
+    fn run_d3d12(&self, worker: WorkerLaunch<'_>) -> Result<(), String> {
         self.launches.borrow_mut().push((
             worker.selected.backend,
             worker.selected.ordinal,
@@ -364,4 +383,92 @@ fn cuda_context_budget_only_contracts_the_worker_target() {
         assert_eq!(selected.target_bytes, config.target_bytes);
         assert_eq!(selected.chunk_bytes, config.chunk_bytes);
     }
+}
+
+#[test]
+fn d3d12_carveout_fallback_respects_cuda_vulkan_precedence_and_refuses_unverified_launch() {
+    let now = Instant::now();
+    let vulkan = identity("vulkan", 2);
+    let d3d12 = sample_candidate(GpuBackendKind::D3d12, 48 * MIB);
+
+    // 1. When Vulkan passes, D3D12 carve-out discovery is NOT even invoked.
+    let (_peer, socket) = UnixStream::pair().unwrap();
+    let mut host = DefaultMethodHost {
+        socket: Some(socket),
+    };
+    let mut hardware = TestGpuHardware {
+        vulkan: vec![(true, budget(vulkan, 32 * MIB, now))],
+        d3d12: Some(d3d12.clone()),
+        ..TestGpuHardware::default()
+    };
+    run_worker_with_hardware(&worker_args(), &mut host, &mut hardware).unwrap();
+    assert_eq!(*hardware.d3d12_discovered.borrow(), 0);
+    assert_eq!(
+        *hardware.launches.borrow(),
+        [(GpuBackendKind::Vulkan, 0, 32 * MIB)]
+    );
+
+    // 2. When neither CUDA nor Vulkan passes, D3D12 carve-out fallback activates.
+    let (_peer, socket) = UnixStream::pair().unwrap();
+    let mut host = DefaultMethodHost {
+        socket: Some(socket),
+    };
+    let mut fallback_hw = TestGpuHardware {
+        d3d12: Some(d3d12.clone()),
+        ..TestGpuHardware::default()
+    };
+    run_worker_with_hardware(&worker_args(), &mut host, &mut fallback_hw).unwrap();
+    assert_eq!(*fallback_hw.d3d12_discovered.borrow(), 1);
+    assert_eq!(
+        *fallback_hw.launches.borrow(),
+        [(GpuBackendKind::D3d12, 0, 48 * MIB)]
+    );
+
+    // 3. Expected adapter pinning rejects mismatched D3D12 respawns.
+    let mut pinned_args = worker_args();
+    let expected_other_d3d12 = GpuAdapterIdentity {
+        backend: "d3d12".into(),
+        key: "luid:00000000:00000009".into(),
+        luid: Some("00000000:00000009".into()),
+        node_mask: Some(1),
+    };
+    pinned_args.extend([
+        "--adapter-identity".into(),
+        serde_json::to_string(&expected_other_d3d12).unwrap(),
+    ]);
+    let (peer, socket) = UnixStream::pair().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut host = DefaultMethodHost {
+            socket: Some(socket),
+        };
+        let mut pinned_hw = TestGpuHardware {
+            d3d12: Some(d3d12),
+            ..TestGpuHardware::default()
+        };
+        run_worker_with_hardware(&pinned_args, &mut host, &mut pinned_hw).unwrap();
+        assert!(pinned_hw.launches.borrow().is_empty());
+    });
+    let mut client = IpcCacheClient::new(peer, Duration::from_secs(2), 64 * MIB);
+    client.perform_handshake().unwrap();
+    assert_eq!(client.state(), CacheState::Unavailable);
+    drop(client);
+    worker.join().unwrap();
+
+    // 4. NativeGpuHardware refuses direct run_d3d12 without verified B1 authority.
+    let native = NativeGpuHardware::default();
+    let (_peer, socket) = UnixStream::pair().unwrap();
+    let selected = sample_candidate(GpuBackendKind::D3d12, 48 * MIB);
+    let err = native
+        .run_d3d12(WorkerLaunch {
+            socket: &socket,
+            selected: &selected,
+            config: GpuWorkerConfig::default(),
+            host_catalog: None,
+            host: &ProductionGpuWorkerEntryHost,
+        })
+        .unwrap_err();
+    assert!(
+        err.contains("no authenticated host placement authority"),
+        "expected B1 fail-closed error, got: {err}"
+    );
 }

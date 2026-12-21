@@ -377,6 +377,31 @@ where
     super::run_gpu_worker_loop_with_worker(socket, worker, super::WORKER_FRAME_READ_TIMEOUT)
 }
 
+pub fn run_gpu_worker_loop_with_device_codec_and_runtime_buffer<P, F>(
+    socket: UnixStream,
+    provider: P,
+    config: GpuWorkerConfig,
+    runtime_buffer_bytes: u64,
+    make_codec: F,
+) -> Result<(), String>
+where
+    P: VramProvider,
+    F: for<'p> FnOnce(
+        &'p P,
+        u64,
+        u32,
+    )
+        -> Result<Box<dyn ramshared_vram::device_codec::GpuDeviceCodec + 'p>, String>,
+{
+    let worker = GpuCacheWorker::new_with_device_codec_and_runtime_buffer(
+        &provider,
+        config,
+        runtime_buffer_bytes,
+        Some(make_codec),
+    );
+    super::run_gpu_worker_loop_with_worker(socket, worker, super::WORKER_FRAME_READ_TIMEOUT)
+}
+
 pub(super) fn handle_slab_frame<P: VramProvider>(
     worker: &mut GpuCacheWorker<'_, P>,
     hdr: &FrameHeader,

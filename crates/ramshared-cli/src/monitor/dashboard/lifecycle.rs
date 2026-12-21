@@ -267,6 +267,7 @@ pub(super) fn draw_calm_gpu(
     area: Rect,
     presentation: LifecyclePresentation,
     detected_gpu: Option<&super::gpu_status::DetectedGpuSummary>,
+    host_wddm_gpu: Option<&super::host_wddm_gpu::HostWddmGpuSample>,
     language: Language,
 ) {
     let status = match presentation {
@@ -289,6 +290,17 @@ pub(super) fn draw_calm_gpu(
     let mut lines = vec![heading(status)];
     if let Some(detected) = detected_gpu {
         lines.extend(super::gpu_status::detected_gpu_lines(detected, language));
+    }
+    if let Some(sample) =
+        host_wddm_gpu.filter(|sample| sample.is_fresh_at(std::time::Instant::now()))
+    {
+        let inner_width = usize::from(area.width.saturating_sub(2));
+        lines.extend(super::gpu_status::host_wddm_gpu_lines(
+            sample,
+            detected_gpu,
+            language,
+            inner_width,
+        ));
     }
     lines.extend([
         plain(pick(

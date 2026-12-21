@@ -80,6 +80,7 @@ pub(super) fn released_binding(devices: &[BoundDeviceIdentity]) -> LifecycleBind
             configuration_sha256: "0".repeat(64),
         },
         devices: devices.to_vec(),
+        preserved_foreign_zram: Vec::new(),
     }
 }
 

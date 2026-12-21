@@ -143,23 +143,32 @@ pub(super) fn stabilized_process_rows(
             .map(|rec| super::dashboard::fmt_bytes(rec.physical_cache_slab_bytes, language));
         let active_codec = codec_activity_line(observation, language)
             .is_some_and(|line| !line.contains("idle") && !line.contains("ocioso"));
+        let backend = match observation
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.adapter.backend.as_str())
+        {
+            Some("d3d12") => "D3D12",
+            Some("vulkan") => "Vulkan",
+            _ => "CUDA",
+        };
         let worker_row = match (language, active_codec, slab) {
             (Language::En, true, Some(slab)) => {
-                format!(" RamShared CUDA worker · active ({slab} slab)")
+                format!(" RamShared {backend} worker · active ({slab} slab)")
             }
             (Language::En, false, Some(slab)) => {
-                format!(" RamShared CUDA worker · ready ({slab} slab)")
+                format!(" RamShared {backend} worker · ready ({slab} slab)")
             }
-            (Language::En, true, None) => " RamShared CUDA worker · active".into(),
-            (Language::En, false, None) => " RamShared CUDA worker · ready".into(),
+            (Language::En, true, None) => format!(" RamShared {backend} worker · active"),
+            (Language::En, false, None) => format!(" RamShared {backend} worker · ready"),
             (Language::PtBr, true, Some(slab)) => {
-                format!(" Worker CUDA RamShared · ativo (slab {slab})")
+                format!(" Worker {backend} RamShared · ativo (slab {slab})")
             }
             (Language::PtBr, false, Some(slab)) => {
-                format!(" Worker CUDA RamShared · pronto (slab {slab})")
+                format!(" Worker {backend} RamShared · pronto (slab {slab})")
             }
-            (Language::PtBr, true, None) => " Worker CUDA RamShared · ativo".into(),
-            (Language::PtBr, false, None) => " Worker CUDA RamShared · pronto".into(),
+            (Language::PtBr, true, None) => format!(" Worker {backend} RamShared · ativo"),
+            (Language::PtBr, false, None) => format!(" Worker {backend} RamShared · pronto"),
         };
         rows.push(worker_row);
     }

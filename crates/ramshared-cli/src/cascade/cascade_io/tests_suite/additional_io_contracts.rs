@@ -292,3 +292,172 @@ fn nbd_attach_reconciliation_and_writeback_edges_preserve_containment() {
     assert!(paths3.lifecycle_binding_file.exists());
     assert!(paths3.swap_dev_file.exists());
 }
+
+#[test]
+fn coexist_foreign_zram_pins_immutable_zram_sets_prio_and_teardown_leaves_zram_untouched() {
+    // 1. CLI argument preconditions: fail closed unless exact opt-in tuple.
+    let ok_args = crate::cascade::parse_up_args_verdict_for_test(&[
+        "--vram",
+        "4096",
+        "--zram",
+        "0",
+        "--accept-wsl2-nbd",
+        "--coexist-foreign-zram",
+    ]);
+    assert!(
+        ok_args.is_ok(),
+        "valid coexist args must parse: {ok_args:?}"
+    );
+    for bad in [
+        &[
+            "--vram",
+            "4096",
+            "--zram",
+            "512",
+            "--accept-wsl2-nbd",
+            "--coexist-foreign-zram",
+        ][..],
+        &["--vram", "4096", "--zram", "0", "--coexist-foreign-zram"][..],
+        &[
+            "--vram",
+            "4096",
+            "--zram",
+            "0",
+            "--accept-wsl2-nbd",
+            "--zram-writeback-tier",
+            "--coexist-foreign-zram",
+        ][..],
+    ] {
+        assert!(
+            crate::cascade::parse_up_args_verdict_for_test(bad).is_err(),
+            "invalid coexist flags must be refused: {bad:?}"
+        );
+    }
+
+    // 2. Priority & swap-table planning.
+    let swaps_valid = parse_proc_swaps(
+        "Filename Type Size Used Priority\n\
+         /dev/zram0 partition 10485760 4823449 100\n\
+         /dev/sdz partition 8388608 253644 -2\n",
+    )
+    .expect("valid swaps");
+    let (vram_prio, min_zram_prio, foreign_paths) =
+        plan_foreign_zram_coexistence(&swaps_valid).expect("coexistence plan");
+    assert_eq!(vram_prio, 50);
+    assert_eq!(min_zram_prio, 100);
+    assert_eq!(foreign_paths, vec!["/dev/zram0".to_string()]);
+
+    let swaps_low_zram = parse_proc_swaps(
+        "Filename Type Size Used Priority\n\
+         /dev/zram0 partition 10485760 0 10\n\
+         /dev/sdz partition 8388608 0 -2\n",
+    )
+    .expect("low zram swaps");
+    assert_eq!(
+        plan_foreign_zram_coexistence(&swaps_low_zram)
+            .expect("prio 9")
+            .0,
+        9
+    );
+
+    for bad_swaps in [
+        "Filename Type Size Used Priority\n/dev/sdz partition 8388608 0 -2\n",
+        "Filename Type Size Used Priority\n/dev/zram0 partition 1048576 0 1\n/dev/sdz partition 8388608 0 -2\n",
+        "Filename Type Size Used Priority\n/dev/zram0 partition 1048576 0 100\n/dev/nbd0 partition 1048576 0 50\n/dev/sdz partition 8388608 0 -2\n",
+        "Filename Type Size Used Priority\n/dev/zram0 (deleted) partition 1048576 0 100\n/dev/sdz partition 8388608 0 -2\n",
+        "Filename Type Size Used Priority\n/dev/zram0 partition 1048576 0 100\n/dev/sdz partition 8388608 0 0\n",
+    ] {
+        let parsed = parse_proc_swaps(bad_swaps).expect("parse bad swaps");
+        assert!(
+            plan_foreign_zram_coexistence(&parsed).is_err(),
+            "unsafe coexist swap table must be refused:\n{bad_swaps}"
+        );
+    }
+
+    // 3. Binding schema disjointness & teardown plan immutability.
+    let nbd = bound_device_fixture("/dev/nbd0", ManagedDeviceKind::Nbd);
+    let foreign_zram = bound_device_fixture("/dev/zram0", ManagedDeviceKind::Zram);
+    let mut binding = lifecycle_binding_fixture(vec![nbd.clone()]);
+    binding.preserved_foreign_zram = vec![foreign_zram.clone()];
+    validate_lifecycle_binding(&binding).expect("disjoint preserved foreign zram is valid");
+
+    // Refusal: overlapping path or non-zram kind in preserved_foreign_zram.
+    let mut bad_overlap = lifecycle_binding_fixture(vec![nbd.clone(), foreign_zram.clone()]);
+    bad_overlap.preserved_foreign_zram = vec![foreign_zram.clone()];
+    assert!(validate_lifecycle_binding(&bad_overlap).is_err());
+    let mut bad_kind = lifecycle_binding_fixture(vec![nbd.clone()]);
+    bad_kind.preserved_foreign_zram = vec![nbd.clone()];
+    assert!(validate_lifecycle_binding(&bad_kind).is_err());
+
+    // Teardown plan must touch ONLY /dev/nbd0 + daemon, NEVER foreign /dev/zram0.
+    let active_swaps = parse_proc_swaps(
+        "Filename Type Size Used Priority\n\
+         /dev/zram0 partition 10485760 4823449 100\n\
+         /dev/nbd0 partition 5242880 0 50\n\
+         /dev/sdz partition 8388608 253644 -2\n",
+    )
+    .expect("active coexist swaps");
+    let plan = plan_nbd_lifecycle(
+        &binding,
+        &active_swaps,
+        &[nbd.clone(), foreign_zram.clone()],
+    )
+    .expect("coexist teardown plan");
+    let plan_debug = format!("{plan:?}");
+    assert!(plan_debug.contains("Swapoff") && plan_debug.contains("/dev/nbd0"));
+    assert!(plan_debug.contains("DisconnectNbd"));
+    assert!(plan_debug.contains("StopDaemon"));
+    assert!(
+        !plan_debug.contains("/dev/zram0"),
+        "teardown plan must never schedule swapoff or reset on preserved foreign zram: {plan_debug}"
+    );
+
+    // Post-detach live-set proof requires preserved foreign zram to stay live with exact identity.
+    prove_exact_live_device_set(&binding, std::slice::from_ref(&foreign_zram), &[])
+        .expect("post-detach live set with untouched foreign zram passes");
+    assert!(
+        prove_exact_live_device_set(&binding, &[], &[]).is_err(),
+        "missing preserved foreign zram must fail post-detach proof"
+    );
+    assert!(
+        prove_exact_live_device_set(&binding, &[nbd.clone(), foreign_zram.clone()], &[]).is_err(),
+        "still-live nbd must fail post-detach proof"
+    );
+
+    // 4. `down` without lifecycle binding treats non-ghost foreign zram as already-off no-op,
+    // while still refusing ghost zram or unbound nbd.
+    let dir = TestDir::new();
+    let paths = RuntimePaths::under(&dir.path);
+    let runner = ScriptedRunner::new(Vec::new());
+    let _seams = ParentSeams::install(
+        "Filename Type Size Used Priority\n\
+         /dev/zram0 partition 10485760 4823449 100\n\
+         /dev/sdz partition 8388608 253644 -2\n",
+        0,
+    );
+    down_with_runtime(&runner, &paths)
+        .expect("down without binding must leave foreign zram untouched as no-op");
+    assert!(runner.calls().is_empty());
+
+    let _ghost = ParentSeams::install(
+        "Filename Type Size Used Priority\n\
+         /dev/zram0 (deleted) partition 10485760 0 100\n\
+         /dev/sdz partition 8388608 0 -2\n",
+        0,
+    );
+    assert!(
+        down_with_runtime(&runner, &paths).is_err(),
+        "ghost zram without binding must still be refused"
+    );
+
+    let _unbound_nbd = ParentSeams::install(
+        "Filename Type Size Used Priority\n\
+         /dev/nbd0 partition 5242880 0 50\n\
+         /dev/sdz partition 8388608 0 -2\n",
+        0,
+    );
+    assert!(
+        down_with_runtime(&runner, &paths).is_err(),
+        "unbound nbd without binding must still be refused"
+    );
+}

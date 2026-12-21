@@ -56,19 +56,25 @@ pub(super) fn plan_nbd_lifecycle(
     let mut actions = Vec::new();
     let swap_paths: std::collections::HashSet<String> =
         swaps.iter().map(|entry| entry.canonical_path()).collect();
-    for device in live_devices {
+    // Act strictly on RamShared-owned `binding.devices`; immutable
+    // `binding.preserved_foreign_zram` entries are NEVER swapped off or reset.
+    let live_managed: Vec<&BoundDeviceIdentity> = live_devices
+        .iter()
+        .filter(|device| binding.devices.contains(device))
+        .collect();
+    for device in &live_managed {
         if swap_paths.contains(&device.path) {
-            actions.push(NbdLifecycleAction::Swapoff(device.clone()));
+            actions.push(NbdLifecycleAction::Swapoff((*device).clone()));
         }
     }
     for kind in [ManagedDeviceKind::Zram, ManagedDeviceKind::Nbd] {
-        for device in live_devices.iter().filter(|device| device.kind == kind) {
+        for device in live_managed.iter().filter(|device| device.kind == kind) {
             match kind {
                 ManagedDeviceKind::Zram => {
-                    actions.push(NbdLifecycleAction::ResetZram(device.clone()))
+                    actions.push(NbdLifecycleAction::ResetZram((*device).clone()))
                 }
                 ManagedDeviceKind::Nbd => {
-                    actions.push(NbdLifecycleAction::DisconnectNbd(device.clone()))
+                    actions.push(NbdLifecycleAction::DisconnectNbd((*device).clone()))
                 }
                 ManagedDeviceKind::Ublk => unreachable!("validated NBD binding excludes ublk"),
             }
@@ -478,6 +484,15 @@ fn headroom_for_device_with_absorber_and_host(
     )
 }
 
+fn has_unowned_lifecycle_swap(swaps: &[SwapEntry]) -> bool {
+    swaps.iter().any(|entry| {
+        (entry.is_ghost() && entry.is_managed_or_orphan_vram_tier())
+            || is_nbd_device_path(&entry.filename)
+            || is_ublk_device_path(&entry.filename)
+            || is_ramshared_mapper_path(&entry.filename)
+    })
+}
+
 pub(super) fn down_with_runtime<R: CommandRunner>(
     runner: &R,
     paths: &RuntimePaths,
@@ -487,9 +502,7 @@ pub(super) fn down_with_runtime<R: CommandRunner>(
         || paths.swap_dev_file.exists()
         || paths.zram_dev_file.exists()
         || paths.socket.exists();
-    let has_managed_swap = current_entries
-        .iter()
-        .any(SwapEntry::is_managed_or_orphan_vram_tier);
+    let has_managed_swap = has_unowned_lifecycle_swap(&current_entries);
     if !paths.lifecycle_binding_file.exists() {
         if !has_runtime_evidence && !has_managed_swap {
             eprintln!("[down] no sealed lifecycle is present — no action");
@@ -684,7 +697,7 @@ fn evaluate_down_plan_with_swaps(
             || paths.swap_dev_file.exists()
             || paths.zram_dev_file.exists()
             || paths.socket.exists();
-        let has_managed_swap = swaps.iter().any(SwapEntry::is_managed_or_orphan_vram_tier);
+        let has_managed_swap = has_unowned_lifecycle_swap(swaps);
         if !has_runtime_evidence && !has_managed_swap {
             return Ok(None);
         }
@@ -761,15 +774,7 @@ fn render_plan(decision: &HeadroomDecision, json: bool) -> Result<String, Cascad
             .map_err(|error| CascadeError::Io(format!("encode swapoff plan: {error}")));
     }
     let mut rendered = format!(
-        "managed_swap={} B
-available={} B
-remaining_swap_free={} B (reported, not credited)
-reserve={} B
-margin={} B
-required={} B
-deficit={} B
-verdict={:?}
-reason={}",
+        "managed_swap={} B\navailable={} B\nremaining_swap_free={} B (reported, not credited)\nreserve={} B\nmargin={} B\nrequired={} B\ndeficit={} B\nverdict={:?}\nreason={}",
         decision.managed_bytes,
         decision.available_bytes,
         decision.remaining_free_bytes,

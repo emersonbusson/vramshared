@@ -9,16 +9,20 @@
 
 use std::time::{Duration, Instant};
 
-use ramshared_vram::device_codec::{CodecError, PAGE_BYTES, PageDecodeStatus};
+use ramshared_vram::device_codec::{PAGE_BYTES, PageDecodeStatus};
 use ramshared_vram::slab_pool::VramSlabTicket;
 use ramshared_vram::{
     CodecId, CodecStatus, GpuBudgetSnapshot, GpuCacheCodec, VramMemory, VramOutputReservation,
     VramProvider, VramSpan, crc32,
 };
 
+mod store;
+pub(super) use store::CompressedStore;
+use store::codec_error_text;
+
 use crate::compressed_cache::{
-    CacheEntry, CacheRepresentation, MAX_EXTENT_LEN, ReadCoverage, SlabSpan, VramSpanAllocator,
-    insert_sorted_entry, invalidate_overlaps, read_coverage_sorted, split_extent,
+    CacheEntry, CacheRepresentation, MAX_EXTENT_LEN, ReadCoverage, SlabSpan, insert_sorted_entry,
+    invalidate_overlaps, read_coverage_sorted, split_extent,
 };
 use crate::gpu_worker_slab_bridge::GpuWorkerSlabBridge;
 
@@ -29,83 +33,6 @@ use super::{GpuCacheWorker, GpuWorkerConfig, RUNTIME_FREE_BUFFER_BYTES};
 pub const CODEC_SUBDEADLINE: Duration = ramshared_vram::device_codec::CODEC_SUBDEADLINE;
 /// Overall cache-read budget the codec sub-deadline sits inside.
 pub const CACHE_READ_BUDGET: Duration = Duration::from_millis(180);
-
-fn codec_error_text(error: &CodecError) -> String {
-    match error {
-        CodecError::BackendFailure(detail) => detail.clone(),
-        other => format!("{other:?}"),
-    }
-}
-
-/// Optional compressed extent index (`contract requirement..contract requirement`): empty when disabled (`contract requirement`); faults never touch raw (`contract requirement`).
-pub(super) struct CompressedStore {
-    pub(super) entries: Vec<CacheEntry>,
-    pub(super) allocator: VramSpanAllocator,
-    max_entry_len: u64,
-    generation: u64,
-    codec_faults: u64,
-    codec_integrity_errors: u64,
-    codec_decode_errors: u64,
-    codec_timeouts: u64,
-    /// Non-zero count asserted by `worker_teardown_waits_for_codec_completion` before drop.
-    completed_ops: u64,
-    /// Set while one codec operation is in flight.
-    in_flight: bool,
-}
-
-impl CompressedStore {
-    pub(super) fn new(physical_target_bytes: u64) -> Self {
-        Self {
-            entries: Vec::new(),
-            allocator: VramSpanAllocator::new(physical_target_bytes),
-            max_entry_len: MAX_EXTENT_LEN as u64,
-            generation: 0,
-            codec_faults: 0,
-            codec_integrity_errors: 0,
-            codec_decode_errors: 0,
-            codec_timeouts: 0,
-            completed_ops: 0,
-            in_flight: false,
-        }
-    }
-
-    fn next_generation(&mut self) -> u64 {
-        self.generation = self.generation.saturating_add(1);
-        self.generation
-    }
-
-    /// contract requirement: record a codec-only fault. The raw cache keeps serving.
-    ///
-    /// The typed counters feed the telemetry envelope; `codec_faults`
-    /// stays the aggregate so existing triage callers keep working.
-    fn note_codec_fault(&mut self) {
-        self.codec_faults = self.codec_faults.saturating_add(1);
-        self.in_flight = false;
-    }
-
-    /// contract requirement: a checksum refused an entry before decode.
-    fn note_integrity_error(&mut self) {
-        self.codec_integrity_errors = self.codec_integrity_errors.saturating_add(1);
-        self.note_codec_fault();
-    }
-
-    /// A decode/encode step failed without being a checksum or timeout.
-    pub(super) fn note_decode_error(&mut self) {
-        self.codec_decode_errors = self.codec_decode_errors.saturating_add(1);
-        self.note_codec_fault();
-    }
-
-    /// contract requirement: the codec sub-deadline fired.
-    pub(super) fn note_codec_timeout(&mut self) {
-        self.codec_timeouts = self.codec_timeouts.saturating_add(1);
-        self.note_codec_fault();
-    }
-
-    fn note_codec_completion(&mut self) {
-        self.completed_ops = self.completed_ops.saturating_add(1);
-        self.in_flight = false;
-    }
-}
 
 impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
     pub(super) fn new_with_device_codec<F>(
@@ -124,6 +51,31 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         Self::new_with_device_codec_and_host_budget(provider, config, 1, None, None, make_codec)
     }
 
+    pub(super) fn new_with_device_codec_and_runtime_buffer<F>(
+        provider: &'p P,
+        config: GpuWorkerConfig,
+        runtime_buffer_bytes: u64,
+        make_codec: Option<F>,
+    ) -> Self
+    where
+        F: FnOnce(
+            &'p P,
+            u64,
+            u32,
+        )
+            -> Result<Box<dyn ramshared_vram::device_codec::GpuDeviceCodec + 'p>, String>,
+    {
+        Self::new_with_device_codec_and_host_budget_and_runtime(
+            provider,
+            config,
+            1,
+            None,
+            None,
+            runtime_buffer_bytes.max(super::CARVEOUT_RUNTIME_BUFFER_MIN_BYTES),
+            make_codec,
+        )
+    }
+
     pub fn new_with_device_codec_and_host_budget<F>(
         provider: &'p P,
         config: GpuWorkerConfig,
@@ -140,8 +92,40 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         )
             -> Result<Box<dyn ramshared_vram::device_codec::GpuDeviceCodec + 'p>, String>,
     {
+        Self::new_with_device_codec_and_host_budget_and_runtime(
+            provider,
+            config,
+            worker_count,
+            shared_budget,
+            host_observation,
+            RUNTIME_FREE_BUFFER_BYTES,
+            make_codec,
+        )
+    }
+
+    fn new_with_device_codec_and_host_budget_and_runtime<F>(
+        provider: &'p P,
+        config: GpuWorkerConfig,
+        worker_count: u32,
+        shared_budget: Option<super::host_budget::SharedHostMetadataBudget>,
+        host_observation: Option<super::host_budget::HostMemoryObservation>,
+        runtime_buffer_bytes: u64,
+        make_codec: Option<F>,
+    ) -> Self
+    where
+        F: FnOnce(
+            &'p P,
+            u64,
+            u32,
+        )
+            -> Result<Box<dyn ramshared_vram::device_codec::GpuDeviceCodec + 'p>, String>,
+    {
         let effective_target = match provider.budget_snapshot() {
-            Ok(budget) => super::effective_target_from_budget(&budget, config),
+            Ok(budget) => super::effective_target_from_budget_with_runtime(
+                &budget,
+                config,
+                runtime_buffer_bytes,
+            ),
             Err(_) => 0,
         };
         let mut config = config;
@@ -194,6 +178,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
         Self {
             provider,
             config,
+            runtime_buffer_bytes,
             effective_target_bytes: effective_target,
             chunks: std::collections::HashMap::new(),
             disabled: false,
@@ -343,7 +328,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
     /// forbidden — it would let a slab allocation consume the runtime buffer
     /// and the `ceil(capacity/5)` safety share.
     pub fn codec_admission_required_free(&self, budget: &GpuBudgetSnapshot) -> u64 {
-        budget.required_free_bytes(self.config.reserve_floor_bytes, RUNTIME_FREE_BUFFER_BYTES)
+        budget.required_free_bytes(self.config.reserve_floor_bytes, self.runtime_buffer_bytes)
     }
 
     /// `true` when one more codec/slab allocation of `needed` bytes is admissible
@@ -454,11 +439,28 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
     }
 
     /// Ensures the provider-owned codec scratch buffer can fit one call.
+    #[cfg(test)]
     pub(super) fn ensure_codec_workspace<'w>(
         provider: &'p P,
         codec_workspace: &'w mut Option<P::Mem<'p>>,
         codec: &dyn GpuCacheCodec<P::Mem<'p>>,
         reserve_floor: u64,
+    ) -> Option<&'w mut P::Mem<'p>> {
+        Self::ensure_codec_workspace_with_runtime(
+            provider,
+            codec_workspace,
+            codec,
+            reserve_floor,
+            RUNTIME_FREE_BUFFER_BYTES,
+        )
+    }
+
+    pub(super) fn ensure_codec_workspace_with_runtime<'w>(
+        provider: &'p P,
+        codec_workspace: &'w mut Option<P::Mem<'p>>,
+        codec: &dyn GpuCacheCodec<P::Mem<'p>>,
+        reserve_floor: u64,
+        runtime_buffer_bytes: u64,
     ) -> Option<&'w mut P::Mem<'p>> {
         let workspace_needed = codec.workspace_bytes(1, MAX_EXTENT_LEN).unwrap_or(1).max(1);
         let workspace_ready = codec_workspace
@@ -466,7 +468,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             .is_some_and(|mem| mem.len() >= workspace_needed);
         if !workspace_ready {
             let budget = provider.budget_snapshot().ok()?;
-            let floor = budget.required_free_bytes(reserve_floor, RUNTIME_FREE_BUFFER_BYTES);
+            let floor = budget.required_free_bytes(reserve_floor, runtime_buffer_bytes);
             if !budget.can_admit(0)
                 || budget.available_bytes() < floor.saturating_add(workspace_needed as u64)
             {
@@ -535,11 +537,12 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 // VRAM. A mismatch refuses the entry **without** invoking the
                 // decoder.
                 let computed = {
-                    let workspace = Self::ensure_codec_workspace(
+                    let workspace = Self::ensure_codec_workspace_with_runtime(
                         provider,
                         &mut self.codec_workspace,
                         codec,
                         self.config.reserve_floor_bytes,
+                        self.runtime_buffer_bytes,
                     );
                     let (Some(workspace), Some(slab)) =
                         (workspace, self.compressed_slabs.get(address.slab_index))
@@ -684,11 +687,12 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             };
         self.compressed.in_flight = true;
         let results = {
-            let workspace = Self::ensure_codec_workspace(
+            let workspace = Self::ensure_codec_workspace_with_runtime(
                 self.provider,
                 &mut self.codec_workspace,
                 codec,
                 self.config.reserve_floor_bytes,
+                self.runtime_buffer_bytes,
             );
             let (Some(workspace), Some(slab)) =
                 (workspace, self.compressed_slabs.get_mut(address.slab_index))
@@ -731,11 +735,12 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             }
         };
         let stored_crc = {
-            let workspace = Self::ensure_codec_workspace(
+            let workspace = Self::ensure_codec_workspace_with_runtime(
                 self.provider,
                 &mut self.codec_workspace,
                 codec,
                 self.config.reserve_floor_bytes,
+                self.runtime_buffer_bytes,
             );
             let (Some(workspace), Some(slab)) =
                 (workspace, self.compressed_slabs.get(address.slab_index))

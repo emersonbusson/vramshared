@@ -23,6 +23,7 @@ fn empty_dashboard_metadata() -> DashboardMetadata {
         update_notice: None,
         release_installed: true,
         detected_gpu: None,
+        host_wddm_gpu: None,
     }
 }
 

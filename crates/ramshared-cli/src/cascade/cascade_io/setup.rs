@@ -20,7 +20,7 @@ pub(super) fn check_safety_net(
     let vram_bytes = vram_mb
         .checked_mul(1024 * 1024)
         .ok_or_else(|| CascadeError::Arg("--vram: overflow (MiB value is too large)".into()))?;
-    let absorber_free = lower_tier_free_bytes()?;
+    let absorber_free = lower_tier_free_bytes_below(prios.vram)?;
     let mem_available = mem_available_bytes();
     let net = vram_safety_net(absorber_free, mem_available, vram_bytes);
     if !net.is_safe() && !force {
@@ -252,11 +252,22 @@ pub(super) fn stop_daemon_bounded(daemon: &mut std::process::Child) {
     eprintln!("[up] the daemon did not stop within 5 s after the zram refusal; terminated");
 }
 
+#[cfg(test)]
 pub(super) fn setup_new_cascade<R: CommandRunner>(
     runner: &R,
     paths: &RuntimePaths,
     args: &UpArgs,
     prios: &TierPriorities,
+) -> Result<std::process::Child, CascadeError> {
+    setup_new_cascade_with_preserved(runner, paths, args, prios, &[])
+}
+
+pub(super) fn setup_new_cascade_with_preserved<R: CommandRunner>(
+    runner: &R,
+    paths: &RuntimePaths,
+    args: &UpArgs,
+    prios: &TierPriorities,
+    preserved_foreign_zram: &[BoundDeviceIdentity],
 ) -> Result<std::process::Child, CascadeError> {
     ensure_origin_attached(
         runner,
@@ -364,7 +375,7 @@ pub(super) fn setup_new_cascade<R: CommandRunner>(
             total_bytes: 0,
             throughput_mib_per_s: None,
         });
-        connect_nbd_with(
+        connect_nbd_with_preserved(
             runner,
             &mut daemon,
             paths,
@@ -387,6 +398,7 @@ pub(super) fn setup_new_cascade<R: CommandRunner>(
                 host_manifest_sha256: &args.host_manifest_sha256,
                 configuration_sha256: &args.configuration_sha256,
             },
+            preserved_foreign_zram,
         )?;
         Ok(daemon)
     })();
@@ -446,7 +458,7 @@ pub(super) fn setup_new_cascade<R: CommandRunner>(
 }
 
 pub(super) fn up_with_config(mut a: UpArgs) -> Result<(), CascadeError> {
-    let prios = TierPriorities::default();
+    let mut prios = TierPriorities::default();
     let runner = SystemCommandRunner;
     let paths = RuntimePaths::system();
     validate_order(prios).map_err(|e| CascadeError::Precondition(e.to_string()))?;
@@ -465,8 +477,35 @@ pub(super) fn up_with_config(mut a: UpArgs) -> Result<(), CascadeError> {
         return status(false);
     }
 
-    // Unbound enumeration is detection-only, including active swap with used_kb == 0.
-    refuse_unbound_managed_devices()?;
+    let preserved_foreign_zram = if a.coexist_foreign_zram {
+        let (vram_prio, min_zram_prio, expected_zram_paths) =
+            plan_foreign_zram_coexistence(&entries_now)?;
+        prios.zram = min_zram_prio;
+        prios.vram = vram_prio;
+        validate_order(prios).map_err(|e| CascadeError::Precondition(e.to_string()))?;
+        let live_now = detect_live_managed_devices()?;
+        if live_now
+            .iter()
+            .any(|device| device.kind != ManagedDeviceKind::Zram)
+        {
+            return Err(CascadeError::Precondition(
+                "--coexist-foreign-zram refused: unbound nbd/ublk device is already live".into(),
+            ));
+        }
+        let mut live_zram_paths: Vec<String> =
+            live_now.iter().map(|device| device.path.clone()).collect();
+        live_zram_paths.sort();
+        if live_zram_paths != expected_zram_paths {
+            return Err(CascadeError::Precondition(format!(
+                "--coexist-foreign-zram refused: live zram sysfs set ({live_zram_paths:?}) differs from /proc/swaps ({expected_zram_paths:?})"
+            )));
+        }
+        live_now
+    } else {
+        // Unbound enumeration is detection-only, including active swap with used_kb == 0.
+        refuse_unbound_managed_devices()?;
+        Vec::new()
+    };
 
     let entries_after = read_swaps()?;
     if cascade_already_healthy(&entries_after) {
@@ -477,6 +516,7 @@ pub(super) fn up_with_config(mut a: UpArgs) -> Result<(), CascadeError> {
 
     check_safety_net(a.vram_mb, a.force, &prios)?;
     a.disk_baseline_kib = disk_swap_used_kib(&entries_after);
-    let _daemon = setup_new_cascade(&runner, &paths, &a, &prios)?;
+    let _daemon =
+        setup_new_cascade_with_preserved(&runner, &paths, &a, &prios, &preserved_foreign_zram)?;
     status(false)
 }

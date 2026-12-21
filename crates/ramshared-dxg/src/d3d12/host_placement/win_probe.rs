@@ -21,6 +21,15 @@ use crate::AdapterLuid;
 use crate::d3d12::DeviceError;
 use crate::d3d12::com_abi::DxcoreHardwareId;
 
+fn windows_powershell_program() -> &'static str {
+    const ABS: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+    if std::path::Path::new(ABS).is_file() {
+        ABS
+    } else {
+        "powershell.exe"
+    }
+}
+
 /// Bounded read-only Windows DXGI query mapping a WSL2 guest `DxcoreHardwareId`
 /// + `dedicated_total_bytes` 5-tuple to the exact unique Windows host WDDM LUID.
 pub fn resolve_windows_host_luid(
@@ -71,7 +80,7 @@ public static class RamSharedDxgiMap {
 [RamSharedDxgiMap]::Dump()
 "#;
     let buf = run_bounded_command(
-        "powershell.exe",
+        windows_powershell_program(),
         &["-NoProfile", "-NonInteractive", "-Command", ps_cmd],
         timeout,
         "dxgi_map",
@@ -89,7 +98,7 @@ pub fn observe_wddm_segment_windows(
     }
     let ps_cmd = "(Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage','\\GPU Adapter Memory(*)\\Shared Usage' -ErrorAction Stop).CounterSamples | ForEach-Object { ($_.Path + '|' + ([uint64][Math]::Round($_.CookedValue)).ToString([System.Globalization.CultureInfo]::InvariantCulture)) }";
     let buf = run_bounded_command(
-        "powershell.exe",
+        windows_powershell_program(),
         &["-NoProfile", "-NonInteractive", "-Command", ps_cmd],
         timeout,
         "wddm_counter_query_failed",

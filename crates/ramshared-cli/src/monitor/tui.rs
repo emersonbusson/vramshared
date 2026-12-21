@@ -38,6 +38,7 @@ pub(super) fn run_tui(options: &MonitorOptions) -> Result<(), MonitorError> {
     let mut active_handoff = read_handoff_env();
     update_wake::notify(process_origin, active_handoff.is_some());
 
+    let mut live_runtime = LiveTuiRuntime::new();
     loop {
         let mut terminal = ratatui::init();
         let result = tui_loop_with_handoff(
@@ -48,20 +49,24 @@ pub(super) fn run_tui(options: &MonitorOptions) -> Result<(), MonitorError> {
             runtime_notice.as_deref(),
             &mut identity_cache,
             IDENTITY_REFRESH_INTERVAL,
-            &mut LiveTuiRuntime,
+            &mut live_runtime,
             &mut active_handoff,
         );
 
         match result {
             Ok(TuiExit::UserRequested) => {
+                drop(live_runtime);
                 ratatui::restore();
                 return Ok(());
             }
             Err(error) => {
+                drop(live_runtime);
                 ratatui::restore();
                 return Err(error);
             }
             Ok(TuiExit::Restart(executable)) => {
+                // Stop any in-flight host WDDM probe before replacing the process.
+                live_runtime.stop_background_pollers();
                 // Keep the alternate screen active across in-place `exec` so an
                 // update never flashes the user's shell scrollback.
                 leave_raw_mode_for_handoff();
@@ -112,12 +117,33 @@ pub(super) trait TuiRuntime {
         allow_reexec: bool,
         runtime_notice: Option<&str>,
     ) -> DashboardMetadata;
+    /// Instant non-blocking read of the latest fresh read-only Windows host WDDM sample.
+    fn host_wddm_gpu(&self) -> Option<dashboard::host_wddm_gpu::HostWddmGpuSample> {
+        None
+    }
 }
 
-/// Production seams: crossterm, [`collect_observation`] and
-/// [`DashboardMetadata::current`]. Behaviour is exactly the pre-injection
-/// loop: `poll` then `read`, live collection, the live identity probe.
-pub(super) struct LiveTuiRuntime;
+/// Production seams: crossterm, [`collect_observation`],
+/// [`DashboardMetadata::current`], and an optional read-only background host
+/// WDDM GPU poller for WSL2 hosts without a live VRAM worker.
+pub(super) struct LiveTuiRuntime {
+    host_wddm: Option<dashboard::host_wddm_gpu::HostWddmGpuPoller>,
+}
+
+impl LiveTuiRuntime {
+    fn new() -> Self {
+        let detected = dashboard::gpu_status::observe_detected_gpu_once();
+        Self {
+            host_wddm: dashboard::host_wddm_gpu::HostWddmGpuPoller::start_if_applicable(
+                detected.as_ref(),
+            ),
+        }
+    }
+
+    fn stop_background_pollers(&mut self) {
+        self.host_wddm = None;
+    }
+}
 
 impl TuiRuntime for LiveTuiRuntime {
     fn next_event(&mut self, wait: Duration) -> Option<Event> {
@@ -140,6 +166,12 @@ impl TuiRuntime for LiveTuiRuntime {
         runtime_notice: Option<&str>,
     ) -> DashboardMetadata {
         DashboardMetadata::current(identity_cache, process_origin, allow_reexec, runtime_notice)
+    }
+
+    fn host_wddm_gpu(&self) -> Option<dashboard::host_wddm_gpu::HostWddmGpuSample> {
+        self.host_wddm
+            .as_ref()
+            .and_then(dashboard::host_wddm_gpu::HostWddmGpuPoller::latest_fresh)
     }
 }
 
@@ -453,6 +485,7 @@ pub(super) fn tui_loop_with_handoff<B: Backend>(
         if exit_after_benchmark && !benchmark.owns_work() {
             return Ok(TuiExit::UserRequested);
         }
+        dashboard_metadata.host_wddm_gpu = runtime.host_wddm_gpu();
         let _ = terminal.draw(|frame| {
             if benchmark.visible {
                 benchmark.draw(frame, ui.language);

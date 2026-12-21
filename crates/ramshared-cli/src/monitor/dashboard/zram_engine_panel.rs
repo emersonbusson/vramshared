@@ -110,11 +110,19 @@ pub(super) fn draw_zram_engine_panel(
         ])
         .split(area.inner(ratatui::layout::Margin::new(1, 1)));
     let zram = extract_zram_metrics(observation);
-    let left = build_left_lines(observation, cache, zram.as_ref(), history, language);
+    let left_width = usize::from(columns[0].width);
+    let left = build_left_lines(
+        observation,
+        cache,
+        zram.as_ref(),
+        history,
+        language,
+        left_width,
+    );
     let right = build_right_lines(observation, zram.as_ref(), history, language);
     frame.render_widget(block, area);
-    frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: true }), columns[0]);
-    frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: true }), columns[2]);
+    frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), columns[0]);
+    frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), columns[2]);
 }
 
 fn build_left_lines(
@@ -123,6 +131,7 @@ fn build_left_lines(
     zram: Option<&ZramDetailMetrics>,
     history: &DashHistory,
     language: Language,
+    left_width: usize,
 ) -> Vec<Line<'static>> {
     let text = text(language);
     let mode_reason = cache
@@ -138,33 +147,70 @@ fn build_left_lines(
             .to_string()
         });
     let mode_line = format!(
-        "{}: {} · {}",
+        " {}: {} · {}",
         pick(language, "Mode", "Modo"),
         status_label(language, &cache.state),
         mode_reason,
     );
+    let engine_wide = pick(
+        language,
+        " Engine: Tier 1 ZRAM (zstd/lzo-rle + cold recompress) · Tier 2 spill pump · Tier 3 disk",
+        " Motor: Tier 1 ZRAM (zstd/lzo-rle + recompressão fria) · bomba Tier 2 · disco Tier 3",
+    );
+    let engine_compact = pick(
+        language,
+        " Engine: T1 ZRAM (zstd/lzo-rle) · T2 spill pump · T3 disk",
+        " Motor: T1 ZRAM (zstd/lzo-rle) · bomba T2 · disco T3",
+    );
+    let engine_line = if engine_wide.chars().count() <= left_width {
+        engine_wide
+    } else {
+        engine_compact
+    };
+    let guards_wide = pick(
+        language,
+        " Guards: swapoff-first teardown · PSI governor · cgroup isolation · SHA-256 stress",
+        " Proteções: teardown swapoff-first · governador PSI · isolamento cgroup · stress SHA-256",
+    );
+    let guards_compact = pick(
+        language,
+        " Guards: swapoff-first · PSI governor · cgroup · SHA-256 stress",
+        " Proteções: swapoff-first · PSI · cgroup · stress SHA-256",
+    );
+    let guards_line = if guards_wide.chars().count() <= left_width {
+        guards_wide
+    } else {
+        guards_compact
+    };
+    let state_line = if cache.state == "OFF" && !history.cache_active.iter().any(|&active| active) {
+        format!(
+            " {}  {}",
+            text.state,
+            pick(
+                language,
+                "standalone ZRAM (VRAM cache off)",
+                "ZRAM autônomo (cache VRAM desligado)",
+            )
+        )
+    } else {
+        let lane_width = STATE_LANE_WIDTH.min(left_width.saturating_sub(10).max(8));
+        format!(" {} {}", text.state, state_lane(history, lane_width))
+    };
     vec![
         Line::from(mode_line),
-        Line::from(format_zram_ram_bar_line(zram, language)),
-        Line::from(format_zram_anatomy_line(zram, language)),
-        Line::from(format_zram_cpu_line(observation, history, language)),
+        Line::from(format_zram_ram_bar_line(zram, language, left_width)),
+        Line::from(format_zram_anatomy_line(zram, language, left_width)),
+        Line::from(format_zram_cpu_line(
+            observation,
+            history,
+            language,
+            left_width,
+        )),
         Line::from(format_spill_and_origin_line(observation, zram, language)),
         Line::from(format_control_and_psi_line(observation, language)),
-        Line::from(pick(
-            language,
-            " Engine: Tier 1 ZRAM (zstd/lzo-rle + cold recompress) · Tier 2 spill pump · Tier 3 disk",
-            " Motor: Tier 1 ZRAM (zstd/lzo-rle + recompressão fria) · bomba Tier 2 · disco Tier 3",
-        )),
-        Line::from(pick(
-            language,
-            " Guards: swapoff-first teardown · PSI governor · cgroup isolation · SHA-256 stress",
-            " Proteções: teardown swapoff-first · governador PSI · isolamento cgroup · stress SHA-256",
-        )),
-        Line::from(format!(
-            " {} {}",
-            text.state,
-            state_lane(history, STATE_LANE_WIDTH)
-        )),
+        Line::from(engine_line),
+        Line::from(guards_line),
+        Line::from(state_line),
     ]
 }
 
@@ -172,28 +218,57 @@ fn format_zram_cpu_line(
     observation: &Observation,
     history: &DashHistory,
     language: Language,
+    left_width: usize,
 ) -> String {
     if let Some(rate) = history.last_zram_cpu_rate {
-        let spark = sparkline(&history.zram_cpu_pct, 100, ZRAM_CPU_SPARK_WIDTH);
         let host_pct = language.number(format!("{:.1}", rate.host_cpu_pct));
         let core_pct = language.number(format!("{:.1}", rate.core_cpu_pct));
         let read_mb = language.number(format!("{:.1}", rate.read_mib_per_s));
         let write_mb = language.number(format!("{:.1}", rate.write_mib_per_s));
-        let r_lat = format_avg_us(rate.read_avg_us, language);
-        let w_lat = format_avg_us(rate.write_avg_us, language);
-        return format!(
-            " ZRAM CPU  {spark} {host_pct}% {} ({core_pct}% 1c) · R {read_mb} MiB/s ({r_lat}) · W {write_mb} MiB/s ({w_lat})",
+        let idle = rate.host_cpu_pct < 0.05
+            && rate.core_cpu_pct < 0.05
+            && rate.read_mib_per_s < 0.05
+            && rate.write_mib_per_s < 0.05;
+        if idle {
+            return format!(
+                " ZRAM CPU  {} ({host_pct}% {}) · R {read_mb} · W {write_mb} MiB/s",
+                pick(language, "idle", "ocioso"),
+                pick(language, "host", "total"),
+            );
+        }
+        let spark = sparkline(&history.zram_cpu_pct, 100, ZRAM_CPU_SPARK_WIDTH);
+        let r_lat = rate
+            .read_avg_us
+            .map(|us| format!(" ({}µs/op)", language.number(format!("{us:.1}"))))
+            .unwrap_or_default();
+        let w_lat = rate
+            .write_avg_us
+            .map(|us| format!(" ({}µs/op)", language.number(format!("{us:.1}"))))
+            .unwrap_or_default();
+        let wide = format!(
+            " ZRAM CPU  {spark} {host_pct}% {} ({core_pct}% 1c) · R {read_mb} MiB/s{r_lat} · W {write_mb} MiB/s{w_lat}",
             pick(language, "host", "total"),
         );
+        if wide.chars().count() <= left_width {
+            return wide;
+        }
+        let spark_short = sparkline(&history.zram_cpu_pct, 100, 8);
+        let medium = format!(
+            " ZRAM CPU  {spark_short} {host_pct}% ({core_pct}% 1c) · R {read_mb} · W {write_mb} MiB/s"
+        );
+        if medium.chars().count() <= left_width {
+            return medium;
+        }
+        return format!(" ZRAM CPU  {host_pct}% ({core_pct}% 1c) · R {read_mb} W {write_mb} MiB/s");
     }
     let Some(sample) = observation.zram_cpu.as_ref() else {
         return format!(" ZRAM CPU: {}", text(language).not_measured);
     };
     let total_secs =
         sample.read_ticks_ms.saturating_add(sample.write_ticks_ms) as f64 / MS_PER_SEC_F64;
-    let r_us = (sample.read_ios > 0)
+    let r_us = (sample.read_ios > 0 && sample.read_ticks_ms > 0)
         .then(|| (sample.read_ticks_ms as f64 * US_PER_MS_F64) / sample.read_ios as f64);
-    let w_us = (sample.write_ios > 0)
+    let w_us = (sample.write_ios > 0 && sample.write_ticks_ms > 0)
         .then(|| (sample.write_ticks_ms as f64 * US_PER_MS_F64) / sample.write_ios as f64);
     format!(
         " ZRAM CPU  {} {}s ({} CPUs) · R {} · W {}",
@@ -212,7 +287,11 @@ fn format_avg_us(avg_us: Option<f64>, language: Language) -> String {
     )
 }
 
-fn format_zram_ram_bar_line(zram: Option<&ZramDetailMetrics>, language: Language) -> String {
+fn format_zram_ram_bar_line(
+    zram: Option<&ZramDetailMetrics>,
+    language: Language,
+    left_width: usize,
+) -> String {
     let Some(metrics) = zram else {
         return format!(" ZRAM RAM: {}", text(language).not_measured);
     };
@@ -227,21 +306,36 @@ fn format_zram_ram_bar_line(zram: Option<&ZramDetailMetrics>, language: Language
             )
         );
     }
-    let bar = make_tier_bar(metrics.mem_used_bytes, metrics.orig_bytes, ZRAM_BAR_WIDTH);
+    let mem = fmt_bytes(metrics.mem_used_bytes, language);
+    let orig = fmt_bytes(metrics.orig_bytes, language);
     let ratio = metrics
         .ratio()
         .map(|r| format!("{}:1", language.number(format!("{r:.2}"))))
         .unwrap_or_else(|| pick(language, "same-filled", "mesmo-valor").to_string());
     let saved = fmt_bytes(metrics.net_ram_saved(), language);
-    format!(
-        " ZRAM RAM  {bar} {} -> {} ({ratio} · {algo} · +{saved} {})",
-        fmt_bytes(metrics.mem_used_bytes, language),
-        fmt_bytes(metrics.orig_bytes, language),
-        pick(language, "saved", "economizados"),
-    )
+    let saved_word = pick(language, "saved", "economizados");
+    let wide = format!(
+        " ZRAM RAM  {} {mem} -> {orig} ({ratio} · {algo} · +{saved} {saved_word})",
+        make_tier_bar(metrics.mem_used_bytes, metrics.orig_bytes, ZRAM_BAR_WIDTH),
+    );
+    if wide.chars().count() <= left_width {
+        return wide;
+    }
+    let medium = format!(
+        " ZRAM RAM  {} {mem} -> {orig} ({ratio} · {algo} · +{saved} {saved_word})",
+        make_tier_bar(metrics.mem_used_bytes, metrics.orig_bytes, 10),
+    );
+    if medium.chars().count() <= left_width {
+        return medium;
+    }
+    format!(" ZRAM RAM  {mem} -> {orig} ({ratio} · {algo} · +{saved} {saved_word})")
 }
 
-fn format_zram_anatomy_line(zram: Option<&ZramDetailMetrics>, language: Language) -> String {
+fn format_zram_anatomy_line(
+    zram: Option<&ZramDetailMetrics>,
+    language: Language,
+    left_width: usize,
+) -> String {
     let Some(metrics) = zram else {
         return pick(
             language,
@@ -274,11 +368,21 @@ fn format_zram_anatomy_line(zram: Option<&ZramDetailMetrics>, language: Language
             )
         },
     );
-    format!(
-        " {}: {payload} · zsmalloc: {overhead} ({overhead_pct}) · {}: {same} · huge 1:1: {huge}",
-        pick(language, "compressed", "comprimido"),
-        pick(language, "same", "iguais"),
-    )
+    let compr_lbl = pick(language, "compressed", "comprimido");
+    let same_lbl = pick(language, "same", "iguais");
+    let wide = format!(
+        " {compr_lbl}: {payload} · zsmalloc: {overhead} ({overhead_pct}) · {same_lbl}: {same} · huge 1:1: {huge}"
+    );
+    if wide.chars().count() <= left_width {
+        return wide;
+    }
+    let medium = format!(
+        " {compr_lbl}: {payload} · zsmalloc: {overhead} ({overhead_pct}) · {same_lbl}: {same}"
+    );
+    if medium.chars().count() <= left_width {
+        return medium;
+    }
+    format!(" {compr_lbl}: {payload} · zsmalloc: {overhead} ({overhead_pct})")
 }
 
 fn format_spill_and_origin_line(
@@ -400,7 +504,7 @@ fn build_right_lines(
     let tier3 = format_tier_summary(observation, "disk", language);
     let origin_state = status_label(language, observation.string("origin_state"));
     vec![
-        Line::from(format!("ZRAM {}", text.now.to_uppercase())),
+        Line::from(format!(" ZRAM {}", text.now.to_uppercase())),
         Line::from(format!(" {:<11} {algo}", pick(language, "codec", "codec"))),
         Line::from(format!(" {:<11} {ratio}", pick(language, "ratio", "taxa"))),
         Line::from(format!(
@@ -413,7 +517,10 @@ fn build_right_lines(
         )),
         Line::from(format!(" {:<11} {zram_cpu}", "ZRAM CPU")),
         Line::from(format!(" {:<11} {huge}", "huge 1:1")),
-        Line::from(pick(language, "CASCADE TIERS", "CAMADAS CASCATA")),
+        Line::from(format!(
+            " {}",
+            pick(language, "CASCADE TIERS", "CAMADAS CASCATA")
+        )),
         Line::from(format!(" Tier 1      {tier1}")),
         Line::from(format!(" Tier 2      {origin_state}")),
         Line::from(format!(" Tier 3      {tier3}")),

@@ -63,7 +63,7 @@ see [Documentation/admin-guide/install-and-wizard.rst](Documentation/admin-guide
 | Scenario | Fit for vRamShared |
 | --- | --- |
 | **WSL2 or Linux host with 8–16 GiB RAM and idle discrete GPU VRAM** running Rust/C++ builds, Docker, browsers, or heavy dev workloads | **Strong fit** — compresses hot RAM in ZRAM (`~3.48:1`), spills cold/incompressible pages to SSD, and serves hot spill reads from VRAM (`~4.93:1` CUDA/PTX LZ4) |
-| **Integrated GPU (UMA / AMD iGPU)** | **Origin-only (`ZRAM + SSD`) today** — reports adapter topology truthfully with `0 B` VRAM admitted without verified host placement authority, avoiding double-accounting shared system RAM |
+| **Integrated GPU (UMA / AMD iGPU)** | **Origin-only (`ZRAM + SSD`) for live swap today** — reports adapter topology truthfully with `0 B` admitted without verified host placement authority; supports isolated non-swap-mutating `ramshared bench --gpu-d3d12` carve-out placement verification and signed HLSL `cs_6_0` DXIL GPU Compute LZ4 qualification |
 | **Machine with no GPU** wanting structured ZRAM + SSD swap management, safe teardown, and `ramshared top` observability | **Works** — runs cleanly in origin-only mode (`ZRAM -> SSD`) with full fail-closed safety |
 | **Workstation with plenty of free RAM** that never hits swap | **Not needed** — if you are not paging, a swap cascade adds no benefit |
 | **GPU VRAM 100% saturated continuously** (e.g., full-VRAM LLM training/inference) | **Limited VRAM cache benefit** — vRamShared automatically yields VRAM headroom to your GPU workload and falls back to `ZRAM + SSD` |
@@ -216,7 +216,7 @@ ramshared stress --cascade --waves 3 --duration-sec 225 --drain-sec 18 --entropy
 | `ramshared status [--json]` | Snapshot of release coherence, tier occupancy, origin state, GPU cache state, and control plane |
 | `ramshared top` | Interactive real-time TUI dashboard (English & `pt-BR` via `[l]`, pressure `[p]`, details `[d]`, flicker-free live upgrade re-exec) |
 | `ramshared monitor [--jsonl] [--compact] [--once]` | Scriptable JSONL / plain-text telemetry stream and heartbeat publisher |
-| `ramshared stress` / `bench` | Multi-wave fill-compress-verify-drain stress governor with `--waves`, `--drain-sec`, `--entropy-profile`, and SHA-256 verification |
+| `ramshared stress` / `bench` | Multi-wave fill-compress-verify-drain stress governor (`--waves`, `--drain-sec`, `--entropy-profile`) and isolated non-swap-mutating AMD/WSL2 D3D12 carve-out + DXIL GPU LZ4 benchmark (`bench --gpu-d3d12 --mib 64..=512 --mode compute\|copy\|both`) |
 | `ramshared swap-rebalance --plan \| --apply --target <DEV>` | Drain a single fallback swap device back into higher-priority tiers without tearing down the cascade |
 | `ramshared run --class <CLASS> -- <CMD>` / `session` | Launch memory-bounded workloads inside `ramshared-workloads.slice` |
 | `ramshared diagnose export --output <FILE>` | Export a bounded (`<= 16 MiB`), redacted diagnostic bundle or summarize event logs |
@@ -233,9 +233,9 @@ Release bundles and packages (`.deb`, `.rpm`, sealed Linux bundle) are built
 from a single payload manifest (`scripts/package/package-payload-manifest.sh`):
 
 ```bash
-RAMSHARED_PACKAGE_VERSION=v1.0.8 ./scripts/package/build-linux-bundle.sh
-./scripts/package/build-deb-package.sh v1.0.8
-./scripts/package/build-rpm-package.sh v1.0.8
+RAMSHARED_PACKAGE_VERSION=v1.0.9 ./scripts/package/build-linux-bundle.sh
+./scripts/package/build-deb-package.sh v1.0.9
+./scripts/package/build-rpm-package.sh v1.0.9
 ```
 
 ## Documentation

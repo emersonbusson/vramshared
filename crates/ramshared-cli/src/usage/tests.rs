@@ -252,6 +252,18 @@ fn every_accepted_flag_is_accepted_by_its_parser() {
         "--force-no-safety-net",
     ]);
     assert!(up.is_ok(), "every advertised up flag must parse");
+    let up_coexist = crate::cascade::parse_up_args_verdict_for_test(&[
+        "--vram",
+        "4096",
+        "--zram",
+        "0",
+        "--accept-wsl2-nbd",
+        "--coexist-foreign-zram",
+    ]);
+    assert!(
+        up_coexist.is_ok(),
+        "--coexist-foreign-zram must parse with --zram 0 --accept-wsl2-nbd"
+    );
 
     for bench_args in [
         vec![

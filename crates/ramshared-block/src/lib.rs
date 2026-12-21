@@ -48,10 +48,12 @@ pub use elastic_cache::{
 };
 #[cfg(unix)]
 pub use gpu_cache_worker::{
-    FRAME_HEADER_LEN, FrameHeader, GpuCacheWorker, GpuWorkerConfig, MSG_SLAB_COMPRESS_BATCH_REQ,
-    MSG_SLAB_COMPRESS_BATCH_RESP, MSG_SLAB_RECOVER_BATCH_REQ, MSG_SLAB_RECOVER_BATCH_RESP,
-    MSG_SLAB_TELEMETRY_REQ, MSG_SLAB_TELEMETRY_RESP, WORKER_FRAME_READ_TIMEOUT,
-    run_gpu_worker_loop, run_gpu_worker_loop_with_device_codec,
+    CARVEOUT_RUNTIME_BUFFER_MIN_BYTES, FRAME_HEADER_LEN, FrameHeader, GpuCacheWorker,
+    GpuWorkerConfig, MSG_SLAB_COMPRESS_BATCH_REQ, MSG_SLAB_COMPRESS_BATCH_RESP,
+    MSG_SLAB_RECOVER_BATCH_REQ, MSG_SLAB_RECOVER_BATCH_RESP, MSG_SLAB_TELEMETRY_REQ,
+    MSG_SLAB_TELEMETRY_RESP, WORKER_FRAME_READ_TIMEOUT, run_gpu_worker_loop,
+    run_gpu_worker_loop_with_device_codec,
+    run_gpu_worker_loop_with_device_codec_and_runtime_buffer,
     run_gpu_worker_loop_with_frame_read_timeout,
 };
 pub use gpu_worker_slab_bridge::{

@@ -185,7 +185,7 @@ pub(crate) fn run_probe_at(
     let started_wall = unix_time_ms().ok_or(HostObservationError::ProbeFailed)?;
     let started_mono = Instant::now();
     let mut cmd = Command::new(executable);
-    cmd.args(args);
+    cmd.args(args).stdin(std::process::Stdio::null());
     let out = run_capture_command(
         &mut cmd,
         "wsl2 pre-start host memory probe",
