@@ -1,10 +1,9 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-dxg/src/d3d12/ffi.rs
-//! Pinned WSL2 DXCore/D3D12 loader custody, verified COM ABI layouts, and backend ops (`contract requirement`).
+//! Pinned WSL2 DXCore/D3D12 loader custody, verified COM ABI layouts, and backend ops.
 
 use std::ffi::{CString, c_void};
 use std::mem::{align_of, offset_of, size_of};
@@ -13,7 +12,7 @@ use std::ptr::NonNull;
 
 use super::DeviceError;
 
-/// `ID3D12Fence::GetCompletedValue` returns `u64::MAX` on device removal (`contract requirement`).
+/// `ID3D12Fence::GetCompletedValue` returns `u64::MAX` on device removal.
 pub const FENCE_DEVICE_REMOVED_SENTINEL: u64 = u64::MAX;
 pub const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005_u32 as i32;
 pub const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007_u32 as i32;
@@ -24,7 +23,7 @@ pub const D3D12_HEAP_TYPE_READBACK: u32 = 3;
 pub const D3D12_COMMAND_LIST_TYPE_COPY: u32 = 3;
 pub const D3D12_RESIDENCY_PRIORITY_MINIMUM: u32 = 0x2800_0000;
 
-/// Verified `IDXCoreAdapter` vtable slots on WSL2 `libdxcore.so` (`contract requirement`).
+/// Verified `IDXCoreAdapter` vtable slots on WSL2 `libdxcore.so`.
 pub const DXCORE_ADAPTER_SLOT_RELEASE: usize = 2;
 pub const DXCORE_ADAPTER_SLOT_IS_VALID: usize = 3;
 pub const DXCORE_ADAPTER_SLOT_IS_PROP_SUPPORTED: usize = 5;
@@ -138,7 +137,7 @@ pub fn validate_custody_stat(stat: &libc::stat, expect_dir: bool) -> Result<(), 
     Ok(())
 }
 
-/// Rejects dynamic-linker preload or library path injection before `dlopen` (`contract requirement`).
+/// Rejects dynamic-linker preload or library path injection before `dlopen`.
 pub fn validate_loader_env<'a>(
     vars: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<(), DeviceError> {
@@ -258,9 +257,10 @@ pub struct Bindings {
     _dxcore_handle: LibHandle,
     pub dxcore_create_factory: NonNull<c_void>,
     pub d3d12_create_device: NonNull<c_void>,
+    pub d3d12_serialize_root_signature: NonNull<c_void>,
 }
 
-/// Validates custody of `root` and its WSL libraries, then loads `DXCore` and `D3D12` (`contract requirement`).
+/// Validates custody of `root` and its WSL libraries, then loads `DXCore` and `D3D12`.
 pub fn load(root: &OwnedFd) -> Result<Bindings, DeviceError> {
     let entries: Vec<(&'static str, String)> = ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"]
         .into_iter()
@@ -269,7 +269,6 @@ pub fn load(root: &OwnedFd) -> Result<Bindings, DeviceError> {
     load_with_env_entries(root, entries.iter().map(|(k, v)| (*k, v.as_str())))
 }
 
-#[cfg(test)]
 pub(crate) fn load_with_env<'a>(
     root: &OwnedFd,
     vars: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -290,11 +289,14 @@ fn load_with_env_entries<'a>(
     let d3d12_handle = LibHandle(dlopen_pinned(&d3d12_fd)?);
     let dxcore_create_factory = lookup_symbol(dxcore_handle.0, "DXCoreCreateAdapterFactory")?;
     let d3d12_create_device = lookup_symbol(d3d12_handle.0, "D3D12CreateDevice")?;
+    let d3d12_serialize_root_signature =
+        lookup_symbol(d3d12_handle.0, "D3D12SerializeRootSignature")?;
     Ok(Bindings {
         _d3d12_handle: d3d12_handle,
         _dxcore_handle: dxcore_handle,
         dxcore_create_factory,
         d3d12_create_device,
+        d3d12_serialize_root_signature,
     })
 }
 

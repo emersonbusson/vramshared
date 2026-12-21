@@ -1,10 +1,9 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-vram/src/carveout_policy.rs
-//! Checked UMA carve-out reserve policy and mode routing (`contract requirement`, `contract requirement`).
+//! Checked UMA carve-out reserve policy and mode routing.
 //!
 //! Keeps `ReserveMode::Discrete(ReserveFloorPolicy)` untouched. For
 //! `ReserveMode::CarveoutIgpu(CarveoutReservePolicy)`, no production
@@ -26,6 +25,27 @@ pub const CARVEOUT_DISPLAY_FLOOR_MIN_BYTES: u64 = 768 * MIB;
 pub const CARVEOUT_TRIAL_CEILING_BYTES: u64 = 512 * MIB;
 /// Allocation rounding granularity (`64 MiB`).
 pub const CARVEOUT_CHUNK_BYTES: u64 = 64 * MIB;
+/// Minimum live placement canary size required to prove carve-out residency (`16 MiB`).
+pub const MIN_PLACEMENT_PROBE_BYTES: u64 = 16 * MIB;
+/// Maximum allowed shared-RAM delta during a dedicated carve-out placement canary (`16 MiB`).
+pub const SHARED_SPILL_TOLERANCE_BYTES: u64 = 16 * MIB;
+/// Maximum acceptable age of a placement verification sample (`5,000 ms`).
+pub const MAX_PLACEMENT_SAMPLE_AGE_MS: u64 = 5_000;
+
+/// Contemporaneous dual-segment measurement proving a canary allocation landed
+/// in the adapter's dedicated BIOS carve-out instead of shared system RAM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlacementVerificationEvidence {
+    pub adapter_luid_high: i32,
+    pub adapter_luid_low: u32,
+    pub dedicated_total_bytes: u64,
+    pub dedicated_used_before_bytes: u64,
+    pub dedicated_used_during_bytes: u64,
+    pub shared_used_before_bytes: u64,
+    pub shared_used_during_bytes: u64,
+    pub probe_bytes: u64,
+    pub sample_age_ms: u64,
+}
 
 /// Sealed admission mode separating discrete physical VRAM from UMA carve-out trials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,33 +83,100 @@ impl Default for CarveoutReservePolicy {
     }
 }
 
-/// Authenticated host placement & all-client segment usage authority (`contract requirement`).
+/// Authenticated host placement & all-client segment usage authority.
 ///
-/// Production code can only construct [`HostPlacementAuthority::absent`]; an
-/// affirmative AMD host producer must pass Steps 1–2.5 in a dedicated contract
-/// before any production constructor may be added.
+/// Production code constructs this either as [`HostPlacementAuthority::absent`]
+/// or via [`HostPlacementAuthority::from_verified_probe`] after proving live
+/// dedicated-segment placement on the exact adapter LUID without shared-RAM spill.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostPlacementAuthority {
     authorized: bool,
+    adapter_luid_high: i32,
+    adapter_luid_low: u32,
 }
 
 impl HostPlacementAuthority {
     /// Production default: no authenticated AMD host placement authority exists.
     pub const fn absent() -> Self {
-        Self { authorized: false }
+        Self {
+            authorized: false,
+            adapter_luid_high: 0,
+            adapter_luid_low: 0,
+        }
+    }
+
+    /// Validates live dual-segment canary evidence and mints an LUID-scoped
+    /// placement authority only when dedicated residency is proven without spill.
+    pub fn from_verified_probe(
+        evidence: PlacementVerificationEvidence,
+    ) -> Result<Self, CarveoutRefusal> {
+        if evidence.adapter_luid_high == 0 && evidence.adapter_luid_low == 0 {
+            return Err(CarveoutRefusal::MissingHostAuthority);
+        }
+        if evidence.sample_age_ms > MAX_PLACEMENT_SAMPLE_AGE_MS
+            || evidence.probe_bytes < MIN_PLACEMENT_PROBE_BYTES
+        {
+            return Err(CarveoutRefusal::StaleOrInconsistentSample);
+        }
+        if evidence.dedicated_total_bytes < MIN_CARVEOUT_ADMITTED_BYTES {
+            return Err(CarveoutRefusal::DedicatedBelowMinimum);
+        }
+        if evidence.dedicated_used_before_bytes > evidence.dedicated_total_bytes
+            || evidence.dedicated_used_during_bytes > evidence.dedicated_total_bytes
+        {
+            return Err(CarveoutRefusal::StaleOrInconsistentSample);
+        }
+        let dedicated_delta = evidence
+            .dedicated_used_during_bytes
+            .saturating_sub(evidence.dedicated_used_before_bytes);
+        let shared_delta = evidence
+            .shared_used_during_bytes
+            .saturating_sub(evidence.shared_used_before_bytes);
+        let required_dedicated_u128 = u128::from(evidence.probe_bytes)
+            .checked_mul(90)
+            .ok_or(CarveoutRefusal::ArithmeticOverflow)?
+            / 100;
+        let required_dedicated = u64::try_from(required_dedicated_u128)
+            .map_err(|_| CarveoutRefusal::ArithmeticOverflow)?;
+        if dedicated_delta < required_dedicated || shared_delta > SHARED_SPILL_TOLERANCE_BYTES {
+            return Err(CarveoutRefusal::PlacementSpilledToSharedRam);
+        }
+        let free_after_probe = evidence
+            .dedicated_total_bytes
+            .saturating_sub(evidence.dedicated_used_during_bytes);
+        if free_after_probe < CARVEOUT_DISPLAY_FLOOR_MIN_BYTES {
+            return Err(CarveoutRefusal::StaleOrInconsistentSample);
+        }
+        Ok(Self {
+            authorized: true,
+            adapter_luid_high: evidence.adapter_luid_high,
+            adapter_luid_low: evidence.adapter_luid_low,
+        })
     }
 
     pub const fn is_authorized(self) -> bool {
         self.authorized
     }
 
+    pub const fn adapter_luid(self) -> Option<(i32, u32)> {
+        if self.authorized {
+            Some((self.adapter_luid_high, self.adapter_luid_low))
+        } else {
+            None
+        }
+    }
+
     #[cfg(test)]
     pub(crate) const fn synthetic_valid_for_test() -> Self {
-        Self { authorized: true }
+        Self {
+            authorized: true,
+            adapter_luid_high: 0,
+            adapter_luid_low: 1,
+        }
     }
 }
 
-/// Contemporaneous scoped observations for carve-out admission (`contract requirement`).
+/// Contemporaneous scoped observations for carve-out admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedSample {
     /// `D`: reported dedicated carve-out bytes.
@@ -116,10 +203,11 @@ pub struct VerifiedSample {
     pub authority: HostPlacementAuthority,
 }
 
-/// Typed refusal reasons for carve-out admission (`contract requirement`).
+/// Typed refusal reasons for carve-out admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CarveoutRefusal {
     MissingHostAuthority,
+    PlacementSpilledToSharedRam,
     StaleOrInconsistentSample,
     DedicatedBelowMinimum,
     InvalidPolicyGeometry,
@@ -133,6 +221,12 @@ impl fmt::Display for CarveoutRefusal {
                 write!(
                     f,
                     "no authenticated host placement and segment-usage authority"
+                )
+            }
+            Self::PlacementSpilledToSharedRam => {
+                write!(
+                    f,
+                    "carve-out placement canary spilled into shared system RAM"
                 )
             }
             Self::StaleOrInconsistentSample => {
@@ -158,7 +252,7 @@ pub struct CarveoutTargetBreakdown {
     pub admitted_bytes: u64,
 }
 
-/// Computes the checked target (or incremental growth) bytes for a carve-out iGPU (`contract requirement`).
+/// Computes the checked target (or incremental growth) bytes for a carve-out iGPU.
 pub fn target(
     policy: &CarveoutReservePolicy,
     sample: &VerifiedSample,
@@ -166,7 +260,7 @@ pub fn target(
     evaluate_breakdown(policy, sample).map(|breakdown| breakdown.admitted_bytes)
 }
 
-/// Evaluates the full checked formula from `contract requirement`, returning both uncapped and
+/// Evaluates the full checked carve-out formula, returning both uncapped and
 /// trial-capped chunk-aligned byte targets.
 pub fn evaluate_breakdown(
     policy: &CarveoutReservePolicy,
@@ -279,7 +373,7 @@ mod tests {
         let valid = HostPlacementAuthority::synthetic_valid_for_test();
         let absent = HostPlacementAuthority::absent();
 
-        // Reproduce all seven contract requirement arithmetic control rows verbatim.
+        // Reproduce all seven carve-out arithmetic control rows verbatim.
         let rows: [(VerifiedSample, Option<(u64, u64)>); 7] = [
             (
                 base_sample(16516, 100, 0, 4, 1024, VEGA_DEDICATED_BYTES, valid),
@@ -367,6 +461,7 @@ mod tests {
         );
         for refusal in [
             CarveoutRefusal::MissingHostAuthority,
+            CarveoutRefusal::PlacementSpilledToSharedRam,
             CarveoutRefusal::StaleOrInconsistentSample,
             CarveoutRefusal::DedicatedBelowMinimum,
             CarveoutRefusal::InvalidPolicyGeometry,
@@ -421,5 +516,86 @@ mod tests {
                 Err(CarveoutRefusal::MissingHostAuthority)
             );
         }
+    }
+
+    #[test]
+    fn verified_probe_admits_and_refuses_spill_stale_or_bad_luid() {
+        let valid_ev = PlacementVerificationEvidence {
+            adapter_luid_high: 0,
+            adapter_luid_low: 0x110a0,
+            dedicated_total_bytes: VEGA_DEDICATED_BYTES,
+            dedicated_used_before_bytes: 737 * MIB,
+            dedicated_used_during_bytes: 753 * MIB,
+            shared_used_before_bytes: 254 * MIB,
+            shared_used_during_bytes: 256 * MIB,
+            probe_bytes: 16 * MIB,
+            sample_age_ms: 400,
+        };
+        let auth = HostPlacementAuthority::from_verified_probe(valid_ev)
+            .expect("valid dedicated carve-out canary must authorize");
+        assert!(auth.is_authorized());
+        assert_eq!(auth.adapter_luid(), Some((0, 0x110a0)));
+        assert_eq!(HostPlacementAuthority::absent().adapter_luid(), None);
+
+        // Zero LUID refused.
+        let mut bad = valid_ev;
+        bad.adapter_luid_low = 0;
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(bad),
+            Err(CarveoutRefusal::MissingHostAuthority)
+        );
+
+        // Stale sample and undersized probe refused.
+        let mut stale = valid_ev;
+        stale.sample_age_ms = MAX_PLACEMENT_SAMPLE_AGE_MS + 1;
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(stale),
+            Err(CarveoutRefusal::StaleOrInconsistentSample)
+        );
+        let mut tiny = valid_ev;
+        tiny.probe_bytes = MIN_PLACEMENT_PROBE_BYTES - 1;
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(tiny),
+            Err(CarveoutRefusal::StaleOrInconsistentSample)
+        );
+
+        // Dedicated below 1 GiB minimum refused.
+        let mut small_carveout = valid_ev;
+        small_carveout.dedicated_total_bytes = 512 * MIB;
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(small_carveout),
+            Err(CarveoutRefusal::DedicatedBelowMinimum)
+        );
+
+        // Usage exceeding total refused.
+        let mut inconsistent = valid_ev;
+        inconsistent.dedicated_used_during_bytes = VEGA_DEDICATED_BYTES + 1;
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(inconsistent),
+            Err(CarveoutRefusal::StaleOrInconsistentSample)
+        );
+
+        // Shared RAM spill or insufficient dedicated residency delta refused.
+        let mut no_ded_delta = valid_ev;
+        no_ded_delta.dedicated_used_during_bytes = 740 * MIB; // only +3 MiB of 16 MiB
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(no_ded_delta),
+            Err(CarveoutRefusal::PlacementSpilledToSharedRam)
+        );
+        let mut spilled_shared = valid_ev;
+        spilled_shared.shared_used_during_bytes = 254 * MIB + SHARED_SPILL_TOLERANCE_BYTES + 1;
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(spilled_shared),
+            Err(CarveoutRefusal::PlacementSpilledToSharedRam)
+        );
+
+        // Below 768 MiB remaining display floor after probe refused.
+        let mut tight_floor = valid_ev;
+        tight_floor.dedicated_used_before_bytes = 1300 * MIB;
+        tight_floor.dedicated_used_during_bytes = 1316 * MIB;
+        assert_eq!(
+            HostPlacementAuthority::from_verified_probe(tight_floor),
+            Err(CarveoutRefusal::StaleOrInconsistentSample)
+        );
     }
 }

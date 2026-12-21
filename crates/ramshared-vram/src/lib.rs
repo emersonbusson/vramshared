@@ -1,5 +1,4 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -13,6 +12,7 @@
 //! Safe Rust only, completely driver-agnostic. Concrete CUDA and Vulkan implementations live in
 //! `ramshared-cuda` and `ramshared-vulkan`.
 //!
+//! Core GPU VRAM provider, slab codec, and reserve-floor contracts.
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -31,6 +31,7 @@ pub mod host_gpu_activity;
 pub mod host_identity;
 /// The single configured-reserve authority for every VRAM admission surface.
 ///
+/// Sealed GPU VRAM reserve-floor authority policy.
 pub mod reserve_policy;
 mod slab_backing;
 pub mod slab_pool;
@@ -39,7 +40,8 @@ pub use adapter_identity::{GpuAdapterIdentity, format_luid};
 pub use carveout_policy::{
     CARVEOUT_CHUNK_BYTES, CARVEOUT_DISPLAY_FLOOR_MIN_BYTES, CARVEOUT_TRIAL_CEILING_BYTES,
     CarveoutRefusal, CarveoutReservePolicy, CarveoutTargetBreakdown, HostPlacementAuthority,
-    MIN_CARVEOUT_ADMITTED_BYTES, ReserveMode, VerifiedSample,
+    MAX_PLACEMENT_SAMPLE_AGE_MS, MIN_CARVEOUT_ADMITTED_BYTES, MIN_PLACEMENT_PROBE_BYTES,
+    PlacementVerificationEvidence, ReserveMode, SHARED_SPILL_TOLERANCE_BYTES, VerifiedSample,
 };
 pub use codec::{
     CodecAlignments, CodecChunkResult, CodecId, CodecStatus, FakeCodec, GpuCacheCodec,
@@ -100,7 +102,7 @@ impl fmt::Display for VramError {
 
 impl std::error::Error for VramError {}
 
-/// An allocated VRAM memory region. Synchronous operations (wipe/zeroing is blocking, contract requirement/§11).
+/// An allocated VRAM memory region. Synchronous operations (wipe/zeroing is blocking).
 ///
 /// **Thread Affinity:** The implementation can be thread-local (CUDA is). It must be used on the
 /// same thread that allocated it. This is why the daemon handles all VRAM I/O on a single thread.
@@ -112,7 +114,7 @@ pub trait VramMemory {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Fills the entire region with zeroes (secure wipe + synchronize). contract requirement/§11.
+    /// Fills the entire region with zeroes (secure wipe + synchronize).
     fn zero(&mut self) -> Result<(), VramError>;
     /// Reads `dst.len()` bytes starting at `off`.
     fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<(), VramError>;
@@ -134,7 +136,7 @@ pub trait VramProvider {
     /// Allocates `bytes` of VRAM. The region is released when dropped (RAII).
     fn alloc(&self, bytes: usize) -> Result<Self::Mem<'_>, VramError>;
 
-    /// Returns free and total VRAM capacities in bytes (used by the residency canary — contract requirement/9/11).
+    /// Returns free and total VRAM capacities in bytes (used by the residency canary).
     fn mem_info(&self) -> Result<(u64, u64), VramError>;
 
     /// Optional GPU cache codec capability.

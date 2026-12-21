@@ -3,7 +3,7 @@
 # Author: Emerson Busson
 # GitHub: https://github.com/emersonbusson
 # LinkedIn: https://www.linkedin.com/in/emersonbusson
-# Source: https://github.com/emersonbusson/ramshared
+# Source: https://github.com/emersonbusson/vramshared
 # File: scripts/ci/check-kernel-checkpatch.sh
 # checkpatch.pl validation of the kernel driver files.
 #

@@ -1,7 +1,7 @@
 // Author: Emerson Busson
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/ramshared
+// Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/monitor/dashboard.rs
 //! Operator dashboard: a compact story-first main screen plus pressure,
 //! details and glossary views.

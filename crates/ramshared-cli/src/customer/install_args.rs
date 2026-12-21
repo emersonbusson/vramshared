@@ -3,7 +3,7 @@
 // Author: Emerson Busson
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
-// Source: https://github.com/emersonbusson/ramshared
+// Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/customer/install_args.rs
 //! Strict argv parser and structured status/plan formatters for `ramshared install`.
 

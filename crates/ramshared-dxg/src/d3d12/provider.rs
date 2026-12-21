@@ -1,10 +1,9 @@
 // Author: Emerson Busson
-// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-dxg/src/d3d12/provider.rs
-//! Single-thread D3D12 copy-queue `VramProvider` and `VramMemory` (`contract requirement`).
+//! Single-thread D3D12 copy-queue `VramProvider` and `VramMemory`.
 //!
 //! Enforces `!Send + !Sync`, fallible interior borrowing (`Busy` on re-entry),
 //! `<= 256 KiB` DMA slices, a single non-restarting deadline across all slices
@@ -30,7 +29,7 @@ pub const STAGING_READBACK_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_STAGING_TOTAL_BYTES: usize = STAGING_UPLOAD_BYTES + STAGING_READBACK_BYTES;
 /// Maximum DMA transfer per copy slice (`256 KiB`).
 pub const MAX_DMA_SLICE_BYTES: usize = 256 * 1024;
-/// Maximum bounded in-flight request queue depth (`contract requirement`).
+/// Maximum bounded in-flight request queue depth.
 pub const MAX_INFLIGHT_QUEUE: usize = 8;
 /// Default single non-restarting operation deadline (`120 ms`).
 pub const DEFAULT_COPY_DEADLINE: Duration = Duration::from_millis(120);
@@ -60,7 +59,7 @@ struct ProviderInner {
     poisoned: bool,
 }
 
-/// Thread-local (`!Send + !Sync`) D3D12 copy-queue provider (`contract requirement`).
+/// Thread-local (`!Send + !Sync`) D3D12 copy-queue provider.
 pub struct D3D12VramProvider {
     node: GuestNode,
     inner: RefCell<ProviderInner>,
@@ -70,14 +69,23 @@ pub struct D3D12VramProvider {
 
 impl D3D12VramProvider {
     pub fn from_ops(node: GuestNode, ops: Box<dyn D3d12BackendOps>) -> Self {
+        let completed = ops.get_completed_fence();
+        let (next_fence, poisoned) = if completed == FENCE_DEVICE_REMOVED_SENTINEL {
+            (1, true)
+        } else {
+            match completed.checked_add(1) {
+                Some(next) if next != FENCE_DEVICE_REMOVED_SENTINEL => (next, false),
+                _ => (1, true),
+            }
+        };
         Self {
             node,
             inner: RefCell::new(ProviderInner {
                 ops,
-                next_fence: 1,
+                next_fence,
                 device_charged_bytes: 0,
                 quarantined_bytes: 0,
-                poisoned: false,
+                poisoned,
             }),
             copy_deadline: DEFAULT_COPY_DEADLINE,
             _not_send_sync: PhantomData,
@@ -337,7 +345,7 @@ fn wait_for_fence_and_reset(
     let mut backoff = Duration::from_micros(25);
     loop {
         let completed = inner.ops.get_completed_fence();
-        // CRITICAL (`contract requirement`): check device-loss sentinel BEFORE numeric fence comparison!
+        // CRITICAL: check device-loss sentinel BEFORE numeric fence comparison!
         if completed == FENCE_DEVICE_REMOVED_SENTINEL {
             inner.poisoned = true;
             return Err(DeviceError::DeviceRemoved);
