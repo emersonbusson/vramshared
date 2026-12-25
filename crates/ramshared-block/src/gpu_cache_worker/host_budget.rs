@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ramshared_vram::VramProvider;
 use ramshared_vram::device_codec::{GpuDeviceCodec, ReferenceLz4Codec};
@@ -23,6 +24,13 @@ use crate::gpu_worker_slab_bridge::{GpuWorkerSlabBridge, SlabBridgeConfig};
 const MIB: u64 = 1024 * 1024;
 const MIN_HOST_RESERVE_BYTES: u64 = 128 * MIB;
 const MAX_HOST_RESERVE_BYTES: u64 = 512 * MIB;
+
+/// Monotonic TTL for caching live `/proc/meminfo` & cgroup observations (`design contract`).
+pub const HOST_MEMORY_PROBE_TTL: Duration = Duration::from_secs(1);
+/// Below this host `MemAvailable`, swap-resilient floor disengages fail-closed (`design contract`).
+pub const EMERGENCY_HOST_AVAILABLE_FLOOR_BYTES: u64 = 128 * MIB;
+/// Maximum swap-resilient metadata floor preserved for admitted frames under normal swap pressure (`design contract`).
+pub const SWAP_RESILIENT_METADATA_FLOOR_MAX_BYTES: u64 = 32 * MIB;
 
 /// Conservative startup metadata reservation per admitted 64 KiB GPU slab frame.
 pub const STARTUP_HOST_BYTES_PER_FRAME: u64 = 1024;
@@ -166,13 +174,41 @@ impl SharedHostMetadataBudget {
     }
 }
 
+/// Computes the global multi-worker ledger ceiling from a live host observation
+/// without letting normal swap-time `MemAvailable` dips thrash-evict already
+/// admitted GPU cache slabs (`design contract`, Audit C5).
+///
+/// Never clamps `dynamic` to a single worker's `limit_bytes` (so concurrent
+/// adapters share the full host ceiling); shrinks fail-closed when `available_host_bytes`
+/// falls below [`EMERGENCY_HOST_AVAILABLE_FLOOR_BYTES`] or cgroup headroom tightens.
+pub(super) fn effective_live_ceiling_bytes(
+    obs: HostMemoryObservation,
+    limit_bytes: u64,
+    admitted_fixed_bytes: u64,
+) -> u64 {
+    let dynamic = obs.total_metadata_ceiling_bytes();
+    if obs.available_host_bytes < EMERGENCY_HOST_AVAILABLE_FLOOR_BYTES {
+        return dynamic;
+    }
+    let cgroup_cap = obs
+        .cgroup_headroom_bytes
+        .map_or(u64::MAX, |headroom| headroom / 2);
+    let resilient_floor = limit_bytes
+        .min(SWAP_RESILIENT_METADATA_FLOOR_MAX_BYTES)
+        .max(admitted_fixed_bytes)
+        .min(cgroup_cap);
+    dynamic.max(resilient_floor)
+}
+
 /// Active per-worker host-metadata admission and tracking state.
 #[derive(Debug)]
 pub(super) struct WorkerHostMetadataGuard {
     ledger: SharedHostMetadataBudget,
     worker_id: u64,
     limit_bytes: u64,
+    admitted_fixed_bytes: u64,
     override_observation: Option<HostMemoryObservation>,
+    cached_observation: Mutex<Option<(Instant, HostMemoryObservation)>>,
 }
 
 impl WorkerHostMetadataGuard {
@@ -198,14 +234,18 @@ impl WorkerHostMetadataGuard {
             admitted /= 2;
         }
         let frames = u32::try_from(admitted).unwrap_or(u32::MAX);
+        let admitted_fixed_bytes = u64::from(frames).saturating_mul(per_fixed);
         let limit_bytes = frames_metadata_limit(frames, worker_limit);
+        let seeded = obs.map(|o| (Instant::now(), o));
         (
             frames,
             Self {
                 ledger,
                 worker_id,
                 limit_bytes,
+                admitted_fixed_bytes,
                 override_observation,
+                cached_observation: Mutex::new(seeded),
             },
         )
     }
@@ -214,14 +254,40 @@ impl WorkerHostMetadataGuard {
         self.limit_bytes
     }
 
+    pub(super) fn observe_cached_at<F>(
+        &self,
+        now: Instant,
+        probe: F,
+    ) -> Option<HostMemoryObservation>
+    where
+        F: FnOnce() -> Option<HostMemoryObservation>,
+    {
+        if let Some(fixed) = self.override_observation {
+            return Some(fixed);
+        }
+        if let Ok(guard) = self.cached_observation.lock()
+            && let Some((ts, obs)) = *guard
+            && now.saturating_duration_since(ts) < HOST_MEMORY_PROBE_TTL
+        {
+            return Some(obs);
+        }
+        let fresh = probe()?;
+        // Never cache `None` on transient probe failure (Audit C5).
+        if let Ok(mut guard) = self.cached_observation.lock() {
+            *guard = Some((now, fresh));
+        }
+        Some(fresh)
+    }
+
     pub(super) fn update_usage(&self, new_bytes: u64) -> bool {
         if new_bytes > self.limit_bytes {
             return false;
         }
         let total_cap = self
-            .override_observation
-            .or_else(HostMemoryObservation::probe_live)
-            .map_or(self.limit_bytes, |o| o.total_metadata_ceiling_bytes());
+            .observe_cached_at(Instant::now(), HostMemoryObservation::probe_live)
+            .map_or(self.limit_bytes, |o| {
+                effective_live_ceiling_bytes(o, self.limit_bytes, self.admitted_fixed_bytes)
+            });
         self.ledger
             .try_set_reservation(self.worker_id, new_bytes, total_cap)
     }

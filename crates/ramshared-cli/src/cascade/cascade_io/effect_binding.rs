@@ -275,7 +275,11 @@ pub(super) fn write_lifecycle_binding(
 pub(super) fn read_lifecycle_binding(
     paths: &RuntimePaths,
 ) -> Result<LifecycleBinding, CascadeError> {
-    let payload = read_lifecycle_binding_payload(&paths.lifecycle_binding_file)?;
+    read_binding_at(&paths.lifecycle_binding_file)
+}
+
+pub(super) fn read_binding_at(path: &Path) -> Result<LifecycleBinding, CascadeError> {
+    let payload = read_lifecycle_binding_payload(path)?;
     let binding = serde_json::from_slice::<LifecycleBinding>(&payload).map_err(|error| {
         CascadeError::Precondition(format!("invalid lifecycle binding: {error}"))
     })?;

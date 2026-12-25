@@ -154,13 +154,13 @@ fn build_left_lines(
     );
     let engine_wide = pick(
         language,
-        " Engine: Tier 1 ZRAM (zstd/lzo-rle + cold recompress) · Tier 2 spill pump · Tier 3 disk",
-        " Motor: Tier 1 ZRAM (zstd/lzo-rle + recompressão fria) · bomba Tier 2 · disco Tier 3",
+        " Engine: Tier 1 ZRAM · Tier 2 spill pump · Tier 3 disk",
+        " Motor: Tier 1 ZRAM · bomba Tier 2 · disco Tier 3",
     );
     let engine_compact = pick(
         language,
-        " Engine: T1 ZRAM (zstd/lzo-rle) · T2 spill pump · T3 disk",
-        " Motor: T1 ZRAM (zstd/lzo-rle) · bomba T2 · disco T3",
+        " Engine: T1 ZRAM · T2 spill pump · T3 disk",
+        " Motor: T1 ZRAM · bomba T2 · disco T3",
     );
     let engine_line = if engine_wide.chars().count() <= left_width {
         engine_wide

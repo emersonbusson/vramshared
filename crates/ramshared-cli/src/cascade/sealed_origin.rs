@@ -469,6 +469,58 @@ pub(super) fn proof_is_fresh(modified: SystemTime, now: SystemTime, max_age: Dur
     }
 }
 
+// A publisher can replace the path between reads. Bind content and age to
+// the same handle, and never fall back to an earlier successful heartbeat.
+fn read_guardian_proof(path: &Path, file: &fs::File) -> std::io::Result<(String, SystemTime)> {
+    use std::io::{Error, ErrorKind, Read};
+    const MAX_BYTES: u64 = 16 * 1024;
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() > MAX_BYTES {
+        return Err(Error::from(ErrorKind::InvalidData));
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    let after = file.metadata()?;
+    if text.len() as u64 != before.len()
+        || after.len() != before.len()
+        || after.modified()? != before.modified()?
+    {
+        return Err(Error::from(ErrorKind::InvalidData));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = fs::symlink_metadata(path)?;
+        if (current.dev(), current.ino()) != (before.dev(), before.ino()) {
+            return Err(Error::from(ErrorKind::WouldBlock));
+        }
+    }
+    Ok((text, before.modified()?))
+}
+
+fn read_current_guardian_proof(
+    mut read: impl FnMut() -> std::io::Result<(String, SystemTime)>,
+) -> std::io::Result<(String, SystemTime)> {
+    use std::io::ErrorKind;
+    let start = std::time::Instant::now();
+    match read() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound
+                    | ErrorKind::Interrupted
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::OutOfMemory
+            ) && start.elapsed() < Duration::from_millis(50) =>
+        {
+            // A single retry covers transient interop and rename failures.
+            std::thread::yield_now();
+            read()
+        }
+        result => result,
+    }
+}
+
 pub(super) fn guardian_state_from_files(
     safe_mode: &Path,
     health: &Path,
@@ -490,8 +542,17 @@ pub(super) fn guardian_state_from_files(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return (GuardianState::Blocked, Some("safe_mode_unreadable".into())),
     }
-    let text = match fs::read_to_string(health) {
-        Ok(text) => text,
+    let (text, modified) = match read_current_guardian_proof(|| {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        read_guardian_proof(health, &options.open(health)?)
+    }) {
+        Ok(proof) => proof,
         Err(_) => {
             return (
                 GuardianState::Blocked,
@@ -499,11 +560,7 @@ pub(super) fn guardian_state_from_files(
             );
         }
     };
-    let fresh = fs::metadata(health)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .is_some_and(|modified| proof_is_fresh(modified, SystemTime::now(), max_age));
-    if !fresh {
+    if !proof_is_fresh(modified, SystemTime::now(), max_age) {
         return (GuardianState::Blocked, Some("guardian_state_stale".into()));
     }
     let json = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -526,7 +583,13 @@ pub(super) fn guardian_state_from_files(
         );
     }
     match value.get("state").and_then(serde_json::Value::as_str) {
-        Some("HEALTHY") => (GuardianState::Healthy, None),
+        Some("HEALTHY") => match fs::symlink_metadata(safe_mode) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (GuardianState::Healthy, None)
+            }
+            Ok(_) => (GuardianState::SafeMode, None),
+            Err(_) => (GuardianState::Blocked, Some("safe_mode_unreadable".into())),
+        },
         Some("SAFE_MODE") => (GuardianState::SafeMode, None),
         _ => (
             GuardianState::Blocked,
@@ -615,5 +678,65 @@ mod uma_hint_contract_tests {
             "host_manifest_sha256=not-a-sha256",
         );
         assert!(parse_sealed_origin_config(&bad_hash).is_err());
+    }
+}
+
+#[cfg(test)]
+mod guardian_read_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn guardian_only_retries_transient_reads_once() {
+        let mut attempts = 0;
+        let result = read_current_guardian_proof(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(Error::from(ErrorKind::OutOfMemory))
+            } else {
+                Ok(("fresh".into(), SystemTime::UNIX_EPOCH))
+            }
+        });
+        assert_eq!(result.unwrap().0, "fresh");
+        for (kind, count) in [
+            (ErrorKind::NotFound, 2),
+            (ErrorKind::InvalidData, 1),
+            (ErrorKind::PermissionDenied, 1),
+        ] {
+            attempts = 0;
+            let error = read_current_guardian_proof(|| {
+                attempts += 1;
+                Err(Error::from(kind))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, count);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn guardian_replacement_cannot_refresh_an_old_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("health");
+        fs::write(&path, "old").unwrap();
+        let old = fs::File::open(&path).unwrap();
+
+        let new = dir.path().join("new");
+        fs::write(&new, "fresh").unwrap();
+        fs::rename(&new, &path).unwrap();
+        assert_eq!(
+            read_guardian_proof(&path, &old).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            read_guardian_proof(&path, &fs::File::open(&path).unwrap())
+                .unwrap()
+                .0,
+            "fresh"
+        );
+        fs::write(&path, vec![b'x'; 16385]).unwrap();
+        assert!(read_guardian_proof(&path, &fs::File::open(&path).unwrap()).is_err());
     }
 }

@@ -8,7 +8,7 @@
 
 use super::*;
 
-/// Formats cache occupancy with explicit VRAM-cache labels (DT-8).
+/// Formats cache occupancy with explicit VRAM-cache labels.
 ///
 /// Every figure here is cache occupancy in the worker's logical address space
 /// or in provider VRAM. None of them is guest or host RAM, and no label may
@@ -16,7 +16,7 @@ use super::*;
 /// logical", never as memory available to the host.
 ///
 /// The two store counters name **cache residency**, not a compression
-/// mechanism. DT-9 compression is off by default and this tier stores raw
+/// mechanism. When compression is off by default this tier stores raw
 /// pages at 1:1, so "compressed payload" named a mechanism the tier does not
 /// use — the same false noun `huge_pages` used before it was renamed to
 /// `incompressible`. The wire keys stay `compressed_payload_bytes` /
@@ -108,7 +108,7 @@ pub(super) fn compact_report(observation: &Observation) -> String {
     } else {
         "unavailable".to_string()
     };
-    // DT-8: cache occupancy is rendered on its own line with explicit
+    // Cache occupancy is rendered on its own line with explicit
     // VRAM-cache labels, never merged into the guest/host memory figures.
     // The row owns its two refusals; see [`cache_telemetry_row`].
     let cache_line = cache_telemetry_row(
@@ -144,11 +144,129 @@ pub(super) fn run_compact(options: &MonitorOptions) -> Result<(), MonitorError> 
     }
 }
 
+// The host needs boot identity even before a storage daemon is admitted.
+// Keep the authentication domain separate from every control-plane frame.
+fn guardian_proof(key: &[u8; 32], distro: &str, boot: &str, epoch_ms: u64) -> String {
+    use std::fmt::Write as _;
+    let mut frame = format!("RamShared/Guardian/v1|{distro}|{boot}|{epoch_ms}");
+    let tag = ramshared_ipc::compute_hmac(key, frame.as_bytes());
+    frame.push('|');
+    for byte in tag {
+        let _ = write!(frame, "{byte:02x}");
+    }
+    frame
+}
+
+const GUARDIAN_HEARTBEAT: &str = "/mnt/c/wsl-forensics/ramshared-heartbeat.json";
+
+fn publish_guardian_proof(
+    path: &Path,
+    epoch_ms: u64,
+    config: &Path,
+    secret: &Path,
+    owner: u32,
+) -> Option<()> {
+    use crate::cascade::sealed_identity::read_sealed_identity;
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let identity = read_sealed_identity(config).ok()?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(secret)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    let mut key = [0u8; 32];
+    if !meta.is_file()
+        || meta.uid() != owner
+        || meta.mode() & 0o077 != 0
+        || meta.len() != key.len() as u64
+        || meta.nlink() != 1
+    {
+        return None;
+    }
+    file.read_exact(&mut key).ok()?;
+    let frame = guardian_proof(&key, &identity.distro, boot.trim(), epoch_ms);
+    write_atomic(&path.with_added_extension("proof"), &frame).ok()
+}
+
+fn write_heartbeat(
+    path: &Path,
+    line: &str,
+    resident_guardian: bool,
+    proof: impl FnOnce() -> Option<()>,
+) -> Result<bool, MonitorError> {
+    match write_atomic(path, line) {
+        Ok(()) => Ok(proof().is_some()),
+        Err(_) if resident_guardian => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn publish_sample(
+    path: &Path,
+    line: &str,
+    epoch_ms: u64,
+    resident: bool,
+) -> Result<bool, MonitorError> {
+    write_heartbeat(path, line, resident, || {
+        if path != Path::new(GUARDIAN_HEARTBEAT) {
+            return Some(());
+        }
+        publish_guardian_proof(
+            path,
+            epoch_ms,
+            Path::new(crate::cascade::sealed_identity::GUARDIAN_CONFIG_FILE),
+            Path::new("/etc/ramshared/vsock.key"),
+            0,
+        )
+    })
+}
+
+fn guardian_writer() -> std::io::Result<continuity::Lane<(u64, String)>> {
+    let mut was_published = true;
+    continuity::Lane::start("rs-heartbeat", move |(epoch, line): (u64, String)| {
+        let published =
+            publish_sample(Path::new(GUARDIAN_HEARTBEAT), &line, epoch, true).unwrap_or(false);
+        if published != was_published {
+            was_published = published;
+            if published {
+                eprintln!("Guardian proof publication resumed");
+            } else {
+                eprintln!("Guardian proof unavailable, keeping local monitoring active");
+            }
+        }
+    })
+}
+
 pub(super) fn run_jsonl(options: &MonitorOptions) -> Result<(), MonitorError> {
     let benchmark_evidence = options.benchmark_evidence_path();
+    let resident =
+        !options.once && options.heartbeat.as_deref() == Some(Path::new(GUARDIAN_HEARTBEAT));
+    let mut probe = None;
+    let mut writer = None;
     loop {
-        let observation = collect_observation(&benchmark_evidence)?;
-        if options.output.is_some() {
+        // Retry failed thread creation or a terminated owner on the next
+        // tick. A blocked owner remains the only owner of its operation.
+        if resident && probe.as_ref().is_none_or(continuity::Probe::finished) {
+            probe = continuity::Probe::start(read_external_status).ok();
+        }
+        if resident && writer.as_ref().is_none_or(continuity::Lane::finished) {
+            writer = guardian_writer().ok();
+        }
+        let status = if resident {
+            probe
+                .as_ref()
+                .and_then(|reader| reader.sample(Duration::from_millis(200)))
+                .and_then(Result::ok)
+        } else {
+            Some(read_external_status()?)
+        };
+        let complete = status.is_some();
+        let observation = collect_local(&benchmark_evidence, status);
+        if complete && options.output.is_some() && observation.sample_age_ms < 1000 {
             crate::cascade::root_status_cache::publish_from_observation(
                 &observation.status,
                 observation.epoch_ms,
@@ -160,7 +278,13 @@ pub(super) fn run_jsonl(options: &MonitorOptions) -> Result<(), MonitorError> {
             append_rotating(path, &line, max_log_bytes())?;
         }
         if let Some(path) = &options.heartbeat {
-            write_atomic(path, &line)?;
+            if resident {
+                if let Some(writer) = &writer {
+                    writer.submit((observation.epoch_ms, line.clone()));
+                }
+            } else {
+                publish_sample(path, &line, observation.epoch_ms, false)?;
+            }
         }
         println!("{line}");
         if options.once {
@@ -313,5 +437,189 @@ pub(super) fn publish_flight_sample(observation: &mut Observation, dir: Option<&
         observation
             .errors
             .push(FLIGHT_SAMPLE_UNAVAILABLE.to_string());
+    }
+}
+
+#[cfg(test)]
+mod compact_continuity_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn guardian_proof_custody_and_interrupted_publication() -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("ramshared-proof-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root)?;
+        let uid = root.metadata()?.uid();
+        let config = root.join("config");
+        let secret = root.join("key");
+        let path = root.join("heartbeat");
+        let proof = path.with_added_extension("proof");
+        fs::write(
+            &config,
+            r#"{"schema_version":2,"task_name":"RamSharedWslGuardian.v1","guardian_policy":{},"distro":"Debian","user_sid":"S-1-5-21-1-2-3-1001"}"#,
+        )?;
+        let publish = || publish_guardian_proof(&path, 123, &config, &secret, uid);
+        assert!(publish().is_none());
+        fs::write(&secret, [3u8; 32])?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644))?;
+        assert!(publish().is_none());
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+        assert!(publish_guardian_proof(&path, 123, &config, &secret, uid ^ 1).is_none());
+        let link = root.join("link");
+        symlink(&secret, &link)?;
+        assert!(publish_guardian_proof(&path, 123, &config, &link, uid).is_none());
+        fs::remove_file(&link)?;
+        fs::hard_link(&secret, &link)?;
+        assert!(publish().is_none());
+        fs::remove_file(&link)?;
+        fs::write(&secret, [3u8; 31])?;
+        assert!(publish().is_none());
+        fs::write(&secret, [3u8; 32])?;
+        fs::create_dir(&path)?;
+        assert!(matches!(
+            write_heartbeat(&path, "a", true, publish),
+            Ok(false)
+        ));
+        assert!(write_heartbeat(&path, "b", false, publish).is_err());
+        assert!(!proof.exists());
+        fs::remove_dir(&path)?;
+        assert!(matches!(
+            write_heartbeat(&path, "c", true, publish),
+            Ok(true)
+        ));
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        assert_eq!(
+            fs::read_to_string(proof)?.trim(),
+            guardian_proof(&[3; 32], "Debian", boot.trim(), 123)
+        );
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn guardian_cross_platform_proof_vector() {
+        let key = std::array::from_fn(|n| n as u8);
+        let boot = "01234567-89ab-4def-8123-456789abcdef";
+        assert_eq!(
+            guardian_proof(&key, "Ubuntu-24.04", boot, 1798000000000),
+            "RamShared/Guardian/v1|Ubuntu-24.04|01234567-89ab-4def-8123-456789abcdef|1798000000000|8bc75bf4a0b6dd0e8778dfacad8350a703541c7ae8d12ce3c1c8d92a0e899dd9"
+        );
+    }
+
+    #[test]
+    fn missing_host_status_preserves_local_evidence_without_a_cached_healthy_state() {
+        let sample = collect_local(Path::new("/nonexistent/ramshared-bench"), None);
+        assert!(
+            sample
+                .errors
+                .iter()
+                .any(|e| e == "cascade_status_unavailable")
+        );
+        assert!(!sample.status.contains_key("control_state"));
+        assert!(!sample.status.contains_key("guardian_state"));
+        assert!(sample.control_plane.boot_tier_latency_ms.is_none());
+        #[cfg(target_os = "linux")]
+        assert!(sample.mem.ram_pair().is_some());
+    }
+
+    #[test]
+    fn exhausted_swap_is_a_measurement_even_when_status_is_unavailable() {
+        let mem = parse_meminfo(
+            "MemTotal: 12249792 kB\nMemAvailable: 123904 kB\nSwapTotal: 18874364 kB\nSwapFree: 0 kB\n",
+        );
+        assert_eq!(mem.ram_pair(), Some((12_249_792, 123_904)));
+        assert_eq!(mem.swap_pair(), Some((18_874_364, 0)));
+        assert!(measurement_errors(true, &mem).is_empty());
+    }
+
+    #[test]
+    fn compact_rendering_atomic_rotation_and_private_flight_samples_enforce_custody()
+    -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        assert_eq!(compact_capacity_cell(None), "unknown");
+        assert_eq!(compact_capacity_cell(Some(512)), "512 KB");
+        assert!(max_log_bytes() > 0);
+
+        let mut obs = collect_local(Path::new("/nonexistent/ramshared-bench"), None);
+        obs.control_plane.memory_psi_available = true;
+        obs.control_plane.memory_psi_full_avg10 = 1.25;
+        obs.status.insert(
+            "capacity".into(),
+            serde_json::json!({
+                "vram_cached_kib": 2048u64,
+                "gpu_headroom_kib": 4096u64,
+            }),
+        );
+        obs.status
+            .insert("overall_state".into(), Value::String("ready".into()));
+        let rendered = compact_report(&obs);
+        assert!(rendered.contains("VRAM cached: 2.0 MB"), "{rendered}");
+        assert!(
+            rendered.contains("SSD authoritative: unknown"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("memory pressure: 1.25%"), "{rendered}");
+
+        obs.control_plane.memory_psi_available = false;
+        let rendered_no_psi = compact_report(&obs);
+        assert!(
+            rendered_no_psi.contains("memory pressure: unavailable"),
+            "{rendered_no_psi}"
+        );
+
+        let root = std::env::temp_dir().join(format!("ramshared-compact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let uid = root.metadata()?.uid();
+
+        // Atomic write refuses a pre-planted deterministic temp file without removing it.
+        let target = root.join("sample.json");
+        let planted_tmp = root.join(format!(".sample.json.{}.tmp", std::process::id()));
+        fs::write(&planted_tmp, "planted")?;
+        assert!(write_atomic(&target, "{\"ok\":true}").is_err());
+        assert_eq!(fs::read_to_string(&planted_tmp)?, "planted");
+        fs::remove_file(&planted_tmp)?;
+
+        write_atomic(&target, "{\"ok\":true}").expect("atomic write succeeds");
+        assert_eq!(fs::read_to_string(&target)?, "{\"ok\":true}\n");
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o600);
+
+        // Rotating JSONL log renames to `.1` once `max_bytes` is reached.
+        let log_path = root.join("logs/monitor.jsonl");
+        append_rotating(&log_path, "line-one", 6).expect("first append");
+        append_rotating(&log_path, "line-two", 6).expect("second append rotates");
+        let rotated = PathBuf::from(format!("{}.1", log_path.to_string_lossy()));
+        assert_eq!(fs::read_to_string(&rotated)?, "line-one\n");
+        assert_eq!(fs::read_to_string(&log_path)?, "line-two\n");
+
+        // Private flight sample directory admits current uid, reuses existing dir, and refuses foreign uid.
+        let shm = root.join("shm");
+        assert!(flight_sample_dir_in(&shm.join("missing-parent"), uid).is_none());
+        fs::create_dir_all(&shm)?;
+        let private_dir = flight_sample_dir_in(&shm, uid).expect("creates private dir");
+        assert_eq!(flight_sample_dir_in(&shm, uid), Some(private_dir.clone()));
+        assert_eq!(
+            fs::metadata(&private_dir)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(flight_sample_dir_in(&shm, uid ^ 1).is_none());
+
+        obs.errors.clear();
+        publish_flight_sample(&mut obs, Some(&private_dir), "{\"flight\":1}");
+        assert!(obs.errors.is_empty());
+        assert_eq!(
+            fs::read_to_string(private_dir.join(FLIGHT_SAMPLE_NAME))?,
+            "{\"flight\":1}\n"
+        );
+        publish_flight_sample(&mut obs, None, "{\"flight\":2}");
+        assert!(obs.errors.iter().any(|e| e == FLIGHT_SAMPLE_UNAVAILABLE));
+
+        let _ = publish_sample(&root.join("custom-hb.json"), "{\"hb\":1}", 500, false)
+            .expect("non-guardian heartbeat succeeds");
+        fs::remove_dir_all(&root)
     }
 }

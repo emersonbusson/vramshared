@@ -560,11 +560,7 @@ pub(super) fn refuse_ghost_swap_state() -> Result<(), CascadeError> {
         .collect();
     let distro = sealed_distro_or_unknown();
     Err(CascadeError::Precondition(format!(
-        "estado sujo: swap fantasma (device deleted) em /proc/swaps: {}. \
-         NAO e seguro continuar. No Windows: capture evidencias, rode \
-         `wsl --terminate {distro}`, reabra a distro, \
-         depois `sudo ramshared down` e `sudo ramshared up ...`. \
-         Nunca mate o daemon com ublk/nbd ativo.",
+        "ghost swap detected in {distro}: {}. Save work and preserve the backend. Inspect kernel swap errors before recovery.",
         detail.join("; ")
     )))
 }
@@ -693,7 +689,7 @@ pub(super) fn refuse_unbound_managed_devices() -> Result<(), CascadeError> {
         OrphanPlan::None => Ok(()),
         OrphanPlan::RefuseDirtyBackend => Err(CascadeError::Precondition(format!(
             "unbound nbd/ublk with used_kb>0 — device preserved: live enumeration does not authorize recovery (risk of hang on dead backend). \
-             On Windows: capture evidence and use only `wsl --terminate {}`; \
+             Save work in {} and inspect kernel swap errors. \
              Never kill -9 ramsharedd with nbd/ublk in /proc/swaps.",
             sealed_distro_or_unknown()
         ))),

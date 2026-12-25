@@ -125,33 +125,14 @@ Or install policykit (pkexec)."
 
 cmd_status() {
   need_bins
-  local out ghosts=0
-  out="$(swapon --show 2>/dev/null || true)"
-  if [[ -z "$out" ]]; then
-    out="(no swap lines — unusual)"
-  fi
-  if grep -qiE 'deleted|\\\\040' /proc/swaps 2>/dev/null; then
-    ghosts=1
-  fi
-  local summary
-  summary="Swap right now:
-
-$out
-
-"
-  if [[ "$ghosts" -eq 1 ]]; then
-    summary+="WARNING: ghost swap detected (deleted device).
-Do not kill processes by hand. Capture evidence, then run: wsl --terminate Ubuntu-24.04
-Then reopen the distro and: sudo $0 stop"
-  elif echo "$out" | grep -qiE 'nbd|zram|ublk'; then
-    summary+="Looks like the cushion is (at least partly) on."
-  else
-    summary+="Only disk swap seen — cushion is off (or never started)."
-  fi
-  echo "$summary"
+  # The CLI owns device identity, refusal and standalone ZRAM detection.
+  local summary rc=0
+  summary=$("$CLI" status 2>&1) || rc=$?
+  printf '%s\n' "$summary"
   if have_gui && [[ "${MODE:-}" == "gui" ]]; then
-    zenity --info --title="RamShared status" --width=520 --text="$summary" 2>/dev/null || true
+    zenity --info --no-markup --title="RamShared status" --width=520 --text="$summary" 2>/dev/null || true
   fi
+  return "$rc"
 }
 
 cmd_check() {
@@ -207,7 +188,7 @@ cmd_stop() {
 Shutdown used the safe path (swap off before stopping the daemon)."
   else
     die_gui "Stop failed.
-If you see ghost swap, capture evidence and run: wsl --terminate Ubuntu-24.04"
+Save work, preserve the backend and inspect ramshared status and the kernel log."
     return 1
   fi
 }

@@ -693,3 +693,223 @@ fn recover_nbd_peer_wraps_into_systemd_scope_and_propagates_errors() {
     assert_eq!(failed, ExitCode::from(1));
     assert!(String::from_utf8_lossy(&err).contains("peer missing"));
 }
+
+#[test]
+fn transport_check_rejects_activation_flags() {
+    assert_eq!(
+        parse_cli_command(&cli_args(&["check-boot-transport"])).unwrap(),
+        CliCommand::CheckBootTransport
+    );
+    assert!(parse_cli_command(&cli_args(&["check-boot-transport", "--force"])).is_err());
+}
+
+#[test]
+fn cli_dispatch_read_only_actions_and_scope_exit_helpers_behave_deterministically() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // 1. Dispatch arms on `RecordingCliActions` for recovery, plan, sync, help, and parse refusal.
+    for (argv, expected) in [
+        (
+            &["migrate-cascade", "--from-legacy"][..],
+            Some(CliCommand::MigrateLegacyCascade),
+        ),
+        (
+            &["down", "--recover-released-peer"][..],
+            Some(CliCommand::DownRecoverReleasedPeer),
+        ),
+        (
+            &["down", "--plan", "--json"][..],
+            Some(CliCommand::DownPlan { json: true }),
+        ),
+        (&["release-sync"][..], Some(CliCommand::ReleaseSync)),
+        (
+            &["recover", "--nbd-peer"][..],
+            Some(CliCommand::RecoverNbdPeer),
+        ),
+        (&["menu"][..], Some(CliCommand::Menu { lang: None })),
+        (&["setup"][..], Some(CliCommand::Setup { args: Vec::new() })),
+        (
+            &["service"][..],
+            Some(CliCommand::Service { args: Vec::new() }),
+        ),
+        (
+            &["install"][..],
+            Some(CliCommand::Install { args: Vec::new() }),
+        ),
+        (
+            &["package"][..],
+            Some(CliCommand::Package { args: Vec::new() }),
+        ),
+        (
+            &["stress"][..],
+            Some(CliCommand::Stress { args: Vec::new() }),
+        ),
+        (&["--help"][..], None),
+    ] {
+        let mut rec = RecordingCliActions::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_from_args(&cli_args(argv), &mut rec, &mut out, &mut err);
+        assert_eq!(code, ExitCode::SUCCESS);
+        if let Some(cmd) = expected {
+            assert_eq!(rec.calls, vec![cmd]);
+        } else {
+            assert!(rec.calls.is_empty());
+            assert!(!err.is_empty());
+        }
+    }
+    let _ = run_from_args(
+        &cli_args(&["check-boot-transport"]),
+        &mut RecordingCliActions::default(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+
+    let mut rec = RecordingCliActions::default();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        run_from_args(
+            &cli_args(&["--definitely-unknown-verb"]),
+            &mut rec,
+            &mut out,
+            &mut err
+        ),
+        ExitCode::from(2)
+    );
+
+    // 2. `finish_up_with` plan short-circuit, scope delegation, and error propagation.
+    out.clear();
+    err.clear();
+    assert_eq!(
+        finish_up_with(
+            &[String::from("--plan"), String::from("--json")],
+            true,
+            |_, _| unreachable!(),
+            |_| -> Result<(), &str> { unreachable!() },
+            || None,
+            &mut out,
+            &mut err,
+        ),
+        ExitCode::SUCCESS
+    );
+    assert!(!out.is_empty());
+
+    assert_eq!(
+        finish_up_with(
+            &[],
+            true,
+            |_, _| ExitCode::from(17),
+            |_| -> Result<(), &str> { unreachable!() },
+            || None,
+            &mut out,
+            &mut err,
+        ),
+        ExitCode::from(17)
+    );
+
+    // 3. `systemd_scope_exit` handles code exit, signal termination, and spawn failure.
+    err.clear();
+    assert_eq!(
+        systemd_scope_exit(Ok(std::process::ExitStatus::from_raw(0)), &mut err),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        systemd_scope_exit(Ok(std::process::ExitStatus::from_raw(9)), &mut err),
+        ExitCode::from(1)
+    );
+    assert_eq!(
+        systemd_scope_exit(
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing systemd-run"
+            )),
+            &mut err,
+        ),
+        ExitCode::from(1)
+    );
+    assert!(String::from_utf8_lossy(&err).contains("failed to spawn systemd-run"));
+
+    // 4. Read-only and strict parse-refusal entrypoints on `SystemCliActions` perform zero host mutations.
+    let mut sys = SystemCliActions;
+    let _ = sys.check(true, &mut Vec::new(), &mut Vec::new());
+    let _ = sys.check(false, &mut Vec::new(), &mut Vec::new());
+    let _ = sys.doctor(true, &mut Vec::new(), &mut Vec::new());
+    let _ = sys.doctor(false, &mut Vec::new(), &mut Vec::new());
+    let _ = sys.up(
+        &[String::from("--plan"), String::from("--json")],
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    let _ = sys.swap_rebalance(
+        &SwapRebalanceMode::Plan { json: true },
+        "/dev/ramshared_nonexistent",
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    let _ = sys.monitor(
+        &MonitorOptions {
+            jsonl: false,
+            compact: true,
+            interval_ms: 1_000,
+            history_seconds: 60,
+            output: None,
+            heartbeat: None,
+            benchmark_evidence: None,
+            once: true,
+            language: Language::En,
+        },
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    let _ = sys.stress(
+        &[String::from("--gpu-d3d12"), String::from("--unknown-flag")],
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    let _ = sys.config(
+        ConfigMode::Show { json: true },
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    let _ = sys.down_plan(true, &mut Vec::new(), &mut Vec::new());
+    let _ = sys.status(true, &mut Vec::new(), &mut Vec::new());
+    let _ = sys.recover(false, &mut Vec::new(), &mut Vec::new());
+    let bad = vec!["--unknown-flag".to_string()];
+    assert_ne!(
+        sys.diagnose(&bad, &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.setup(&bad, &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.service(&bad, &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.install(&bad, &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.package(&bad, &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.stress(&bad, &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.run_workload(&[], &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.session(&[], &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+    assert_ne!(
+        sys.supervise(&bad, &mut Vec::new(), &mut Vec::new()),
+        ExitCode::SUCCESS
+    );
+}

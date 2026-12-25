@@ -15,17 +15,84 @@ use ramshared_block::{
 use ramshared_cuda::{Cuda, Device};
 use ramshared_dxg::d3d12::{
     CARVEOUT_CODEC_DEADLINE, D3d12CarveoutVramProvider, D3d12ComputeLz4Codec, Grant, GuestNode,
-    LiveD3d12Backend, canonical_d3d12_adapter_identity, carveout_reserve_policy,
-    run_default_placement_canary,
+    LiveD3d12Backend, canonical_d3d12_adapter_identity, run_default_placement_canary,
 };
 use ramshared_vram::device_codec::GpuDeviceCodec;
 use ramshared_vram::{
-    FRAME_BYTES, GpuAdapterIdentity, GpuBudgetSnapshot, MIN_CARVEOUT_ADMITTED_BYTES,
-    VerifiedSample, VramProvider, carveout_policy,
+    FRAME_BYTES, GpuAdapterIdentity, GpuBudgetSnapshot, GpuCacheCodec, GpuUtilizationSnapshot,
+    MIN_CARVEOUT_ADMITTED_BYTES, VramError, VramProvider,
 };
+
+/// Wraps a live GPU `VramProvider` inside the isolated `__gpu_worker` child to
+/// re-apply targeted on-fault VMA locking (`mlock2(MLOCK_ONFAULT)`) on startup,
+/// post-codec initialization, and every heartbeat budget probe, preventing
+/// `kswapd` from swapping worker index/metadata pages onto `/dev/nbd0` without
+/// faulting in hundreds of MiB of untouched GPU driver code.
+struct RelockingProvider<P> {
+    inner: P,
+    last_critical_ok: Cell<Option<bool>>,
+}
+
+impl<P> RelockingProvider<P> {
+    fn new(inner: P) -> Self {
+        Self {
+            inner,
+            last_critical_ok: Cell::new(None),
+        }
+    }
+
+    fn inner(&self) -> &P {
+        &self.inner
+    }
+
+    fn relock_and_log(&self, stage: &str, force_log: bool) {
+        let report = crate::memory_lock::relock_worker_targeted_vmas();
+        let ok = report.critical_protected();
+        let prev = self.last_critical_ok.replace(Some(ok));
+        if force_log || prev.is_none() || prev != Some(ok) {
+            eprintln!(
+                "[ramsharedd] worker_vma_lock stage={stage} critical_ok={ok} onfault={} locked_vmas={} locked_span_kib={} skipped_vmas={} skipped_critical_vmas={} failed_vmas={}",
+                report.used_onfault,
+                report.locked_vmas,
+                report.locked_span_kib(),
+                report.skipped_vmas,
+                report.skipped_critical_vmas,
+                report.failed_vmas,
+            );
+        }
+    }
+}
+
+impl<P: VramProvider> VramProvider for RelockingProvider<P> {
+    type Mem<'p>
+        = P::Mem<'p>
+    where
+        Self: 'p;
+
+    fn alloc(&self, bytes: usize) -> Result<Self::Mem<'_>, VramError> {
+        self.inner.alloc(bytes)
+    }
+
+    fn mem_info(&self) -> Result<(u64, u64), VramError> {
+        self.inner.mem_info()
+    }
+
+    fn cache_codec(&self) -> Option<&dyn GpuCacheCodec<Self::Mem<'_>>> {
+        self.inner.cache_codec()
+    }
+
+    fn budget_snapshot(&self) -> Result<GpuBudgetSnapshot, VramError> {
+        self.relock_and_log("heartbeat", false);
+        self.inner.budget_snapshot()
+    }
+
+    fn utilization_snapshot(&self) -> Option<GpuUtilizationSnapshot> {
+        self.inner.utilization_snapshot()
+    }
+}
 use ramshared_vulkan::{VulkanDeviceObservation, VulkanInventory, VulkanProvider};
 use ramshared_wsl2d::gpu_budget::{GpuAdapterCandidate, GpuBackendKind};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -101,30 +168,18 @@ impl GpuWorkerHardware for NativeGpuHardware {
             return None;
         }
         // Pre-compile both HLSL cs_6_0 DXIL compute PSOs during startup so steady-state
-        // cache reads never stall on lazy pipeline compilation (SPEC H-2).
+        // cache reads never stall on lazy pipeline compilation.
         if let Err(err) = backend.init_compute_pipelines() {
             eprintln!("[ramsharedd] D3D12 compute LZ4 PSO initialization failed: {err}");
             return None;
         }
-        let dxcore_budget = backend
-            .query_dxcore_memory_budget(0)
-            .map(|b| b.budget)
-            .unwrap_or(topo.dedicated_video_memory_bytes);
-        let policy = carveout_reserve_policy();
-        let sample = VerifiedSample {
-            dedicated_bytes: topo.dedicated_video_memory_bytes,
-            process_budget_bytes: dxcore_budget,
-            host_segment_used_bytes: canary.after.dedicated_usage_bytes,
-            process_used_bytes: 0,
-            overhead_bytes: 0,
-            cap_bytes: request.config.target_bytes.min(policy.trial_ceiling_bytes),
-            pending_commitment_bytes: 0,
-            current_slab_bytes: 0,
-            pending_slab_bytes: 0,
-            fresh_and_consistent: true,
-            authority: canary.authority,
-        };
-        let admitted = carveout_policy::target(&policy, &sample).ok()?;
+        let admitted = canary
+            .initial_target(
+                backend.query_dxcore_memory_budget(0).ok()?,
+                request.config.target_bytes,
+                Instant::now(),
+            )
+            .ok()?;
         let frame_bytes = FRAME_BYTES as u64;
         let safe_target_bytes = (admitted / frame_bytes) * frame_bytes;
         if safe_target_bytes == 0 {
@@ -173,15 +228,21 @@ impl GpuWorkerHardware for NativeGpuHardware {
         );
         run_gpu_worker_with_selected_wddm_and_host_and_codec(
             socket,
-            provider,
+            RelockingProvider::new(provider),
             worker.selected,
             config,
             worker.host_catalog,
             |target| worker.host.open_dxg_target(target),
             |context, available_bytes, frames| {
-                ramshared_cuda::CudaPtxLz4Codec::new_context_codec(context, available_bytes, frames)
-                    .map(|codec| Box::new(codec) as Box<dyn GpuDeviceCodec + '_>)
-                    .map_err(|error| format!("{error:?}"))
+                let codec = ramshared_cuda::CudaPtxLz4Codec::new_context_codec(
+                    context.inner(),
+                    available_bytes,
+                    frames,
+                )
+                .map(|codec| Box::new(codec) as Box<dyn GpuDeviceCodec + '_>)
+                .map_err(|error| format!("{error:?}"))?;
+                context.relock_and_log("post_codec", true);
+                Ok(codec)
             },
         )
     }
@@ -197,19 +258,22 @@ impl GpuWorkerHardware for NativeGpuHardware {
                 .socket
                 .try_clone()
                 .map_err(|error| error.to_string())?,
-            provider,
+            RelockingProvider::new(provider),
             worker.selected,
             worker.config,
             worker.host_catalog,
             |target| worker.host.open_dxg_target(target),
             |provider, available_bytes, frames| {
-                ramshared_vulkan::compute_lz4_codec::VulkanComputeLz4Codec::new_provider_codec(
-                    provider,
-                    available_bytes,
-                    frames,
-                )
-                .map(|codec| Box::new(codec) as Box<dyn GpuDeviceCodec + '_>)
-                .map_err(|error| format!("{error:?}"))
+                let codec =
+                    ramshared_vulkan::compute_lz4_codec::VulkanComputeLz4Codec::new_provider_codec(
+                        provider.inner(),
+                        available_bytes,
+                        frames,
+                    )
+                    .map(|codec| Box::new(codec) as Box<dyn GpuDeviceCodec + '_>)
+                    .map_err(|error| format!("{error:?}"))?;
+                provider.relock_and_log("post_codec", true);
+                Ok(codec)
             },
         )
     }
@@ -243,7 +307,7 @@ impl GpuWorkerHardware for NativeGpuHardware {
         );
         run_gpu_worker_loop_with_device_codec_and_runtime_buffer(
             socket,
-            provider,
+            RelockingProvider::new(provider),
             carveout_config,
             CARVEOUT_RUNTIME_BUFFER_MIN_BYTES,
             |prov, _available_bytes, frames| {
@@ -256,9 +320,10 @@ impl GpuWorkerHardware for NativeGpuHardware {
                     generation: 1,
                     policy_digest: [0u8; 32],
                 };
-                let mut codec = D3d12ComputeLz4Codec::new(prov.shared_ops(), grant)
+                let mut codec = D3d12ComputeLz4Codec::new(prov.inner().shared_ops(), grant)
                     .map_err(|error| format!("{error:?}"))?;
                 codec.set_deadline(CARVEOUT_CODEC_DEADLINE);
+                prov.relock_and_log("post_codec", true);
                 Ok(Box::new(codec) as Box<dyn GpuDeviceCodec + '_>)
             },
         )
@@ -337,5 +402,94 @@ mod tests {
             safe_target_bytes: 0,
             wddm_binding: None,
         }
+    }
+
+    struct StubVramMem(Vec<u8>);
+
+    impl ramshared_vram::VramMemory for StubVramMem {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn zero(&mut self) -> Result<(), VramError> {
+            self.0.fill(0);
+            Ok(())
+        }
+        fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<(), VramError> {
+            let start = off as usize;
+            dst.copy_from_slice(&self.0[start..start + dst.len()]);
+            Ok(())
+        }
+        fn write_at(&mut self, off: u64, src: &[u8]) -> Result<(), VramError> {
+            let start = off as usize;
+            self.0[start..start + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    struct StubVramProvider;
+
+    impl VramProvider for StubVramProvider {
+        type Mem<'p> = StubVramMem;
+
+        fn alloc(&self, bytes: usize) -> Result<Self::Mem<'_>, VramError> {
+            Ok(StubVramMem(vec![0u8; bytes]))
+        }
+        fn mem_info(&self) -> Result<(u64, u64), VramError> {
+            Ok((256 << 20, 512 << 20))
+        }
+        fn budget_snapshot(&self) -> Result<GpuBudgetSnapshot, VramError> {
+            Ok(GpuBudgetSnapshot {
+                adapter: None,
+                total_bytes: Some(512 << 20),
+                budget_bytes: 512 << 20,
+                used_bytes: 256 << 20,
+                source: ramshared_vram::GpuBudgetSource::DriverReported,
+                sampled_at: Instant::now(),
+            })
+        }
+        fn utilization_snapshot(&self) -> Option<GpuUtilizationSnapshot> {
+            Some(GpuUtilizationSnapshot {
+                gpu_pct: 7,
+                memory_pct: 3,
+                encoder_pct: None,
+                decoder_pct: None,
+            })
+        }
+    }
+
+    #[test]
+    fn relocking_provider_forwards_operations_and_d3d12_refuses_unverified_launch() {
+        use ramshared_vram::VramMemory as _;
+        let wrapped = RelockingProvider::new(StubVramProvider);
+        let _ = wrapped.inner();
+        wrapped.relock_and_log("startup", true);
+        let mut buf = wrapped.alloc(4096).unwrap();
+        assert_eq!(buf.len(), 4096);
+        buf.write_at(0, &[0xAB; 16]).unwrap();
+        let mut readback = [0u8; 16];
+        buf.read_at(0, &mut readback).unwrap();
+        assert_eq!(readback, [0xAB; 16]);
+        buf.zero().unwrap();
+        assert_eq!(wrapped.mem_info().unwrap(), (256 << 20, 512 << 20));
+        assert!(wrapped.cache_codec().is_none());
+        assert_eq!(wrapped.budget_snapshot().unwrap().budget_bytes, 512 << 20);
+        assert_eq!(wrapped.utilization_snapshot().unwrap().gpu_pct, 7);
+
+        let hardware = NativeGpuHardware::default();
+        let (_peer, socket) = UnixStream::pair().unwrap();
+        let selected = candidate(GpuBackendKind::D3d12, "d3d12", 0);
+        let err = hardware
+            .run_d3d12(WorkerLaunch {
+                socket: &socket,
+                selected: &selected,
+                config: GpuWorkerConfig::default(),
+                host_catalog: None,
+                host: &ProductionGpuWorkerEntryHost,
+            })
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "d3d12 worker launch refused: no authenticated host placement authority"
+        );
     }
 }

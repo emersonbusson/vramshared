@@ -122,10 +122,147 @@ fn classify_platform(release: &str, version: &str) -> Option<PlatformKind> {
     None
 }
 
+/// Legacy consent is not evidence that an occupied page remains readable.
+pub fn wsl_nbd_refusal(acknowledged: bool) -> &'static str {
+    if acknowledged {
+        "WSL NBD last-link recovery is unqualified even with --accept-wsl2-nbd. Keep the configured WSL fallback swap active."
+    } else {
+        "WSL NBD last-link recovery is unqualified. Do not use --accept-wsl2-nbd to bypass this refusal. Please keep the configured WSL fallback swap active."
+    }
+}
+
+/// WSL swap needs a current boot decision even when started outside systemd.
+/// A lost peer is a separate incident. Finishing swapoff cannot repair lost pages.
+pub fn check_wsl_swap_evidence() -> Result<(), &'static str> {
+    let boot = read_identity(Path::new("/proc/sys/kernel/random/boot_id"))
+        .ok_or("cannot verify the current boot for WSL swap")?;
+    check_swap_records(Path::new("/run/ramshared"), &boot)
+}
+
+fn check_swap_records(dir: &Path, boot: &str) -> Result<(), &'static str> {
+    let read = |name: &str| -> std::io::Result<serde_json::Value> {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = File::from(open(dir.join(name), flags, Mode::empty())?);
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(4097).read_to_end(&mut bytes)?;
+        if bytes.len() > 4096 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+    };
+    match read("demote-status.json") {
+        Ok(doc) if doc["last_reason"] == "PeerClosed" => {
+            return Err(
+                "WSL NBD peer lost this boot; keep fallback swap active and review kernel swap errors",
+            );
+        }
+        Ok(doc) if doc["in_progress"] == false && doc["total"].is_u64() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("WSL tier release pending or unreadable"),
+    }
+    let hw = read("hardware-health.json").map_err(|_| "WSL hardware health unavailable")?;
+    if hw["schema_version"] != 1
+        || hw["boot_id"] != boot
+        || boot.is_empty()
+        || hw["journal"] != "available"
+        || !hw["mce_kill_count"].is_u64()
+        || !hw["sigbus_mceerr_count"].is_u64()
+        || !hw["unclean_marker_present"].is_boolean()
+    {
+        return Err("WSL hardware health incomplete or from another boot");
+    }
+    match hw["verdict"].as_str() {
+        Some("clean")
+            if hw["mce_kill_count"] == 0
+                && hw["sigbus_mceerr_count"] == 0
+                && hw["unclean_marker_present"] == false =>
+        {
+            Ok(())
+        }
+        Some("clean_override") => Ok(()),
+        _ => Err("WSL swap refused by hardware health; keep fallback swap active"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn system_probe_and_swap_gate_use_current_boot_evidence() {
+        let observed = probe_platform();
+        if observed.release.is_empty() || observed.version.is_empty() {
+            assert_eq!(observed.platform, None);
+        }
+        // Runtime records can change between reads. Only boot identity is stable.
+        if check_wsl_swap_evidence().is_ok() {
+            assert!(read_identity(Path::new("/proc/sys/kernel/random/boot_id")).is_some());
+        }
+    }
+
+    #[test]
+    fn legacy_consent_never_promises_recovery_or_suggests_a_bypass() {
+        for consent in [false, true] {
+            let refusal = wsl_nbd_refusal(consent);
+            assert!(refusal.contains("last-link recovery is unqualified"));
+            assert!(refusal.contains("fallback swap active"));
+            assert!(!refusal.contains("Pass --accept-wsl2-nbd"));
+        }
+    }
+
+    #[test]
+    fn peer_loss_survives_drain_completion_and_health_must_match_boot() {
+        let dir = std::env::temp_dir().join(format!("ramshared-peer-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let health = dir.join("hardware-health.json");
+        let peer = dir.join("demote-status.json");
+        let check = || check_swap_records(&dir, "current");
+        assert!(check().is_err());
+        let mut hw = serde_json::json!({"schema_version":1,"boot_id":"current","journal":"available",
+            "mce_kill_count":0,"sigbus_mceerr_count":0,"unclean_marker_present":false,"verdict":"clean"});
+        std::fs::write(&health, hw.to_string()).unwrap();
+        assert!(check().is_ok());
+        assert!(check_swap_records(&dir, "other").is_err());
+        for data in [
+            "{}",
+            "bad",
+            r#"{"total":1,"in_progress":true}"#,
+            r#"{"total":1,"in_progress":false,"last_reason":"PeerClosed"}"#,
+        ] {
+            std::fs::write(&peer, data).unwrap();
+            assert!(check().is_err());
+        }
+        std::fs::write(
+            &peer,
+            r#"{"total":1,"in_progress":false,"last_reason":"Shutdown"}"#,
+        )
+        .unwrap();
+        assert!(check().is_ok());
+        hw["mce_kill_count"] = 1.into();
+        for verdict in [
+            "clean",
+            "refused_mce",
+            "refused_sigbus",
+            "unknown",
+            "clean_override",
+        ] {
+            hw["verdict"] = verdict.into();
+            std::fs::write(&health, hw.to_string()).unwrap();
+            assert_eq!(check().is_ok(), verdict == "clean_override");
+        }
+        std::fs::write(&peer, vec![0; 4097]).unwrap();
+        assert!(check().is_err());
+        std::fs::remove_file(&peer).unwrap();
+        std::fs::create_dir(&peer).unwrap();
+        assert!(check().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn custom_kernel_interop_and_unknown_evidence_never_authorize_native_writes() {
         let kernel = classify_platform("6.18-custom", "Linux version custom");

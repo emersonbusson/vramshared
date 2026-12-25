@@ -51,6 +51,14 @@ fn sustained_writes_leave_read_windows_without_serving_stale_pages() {
     let mut client = IpcCacheClient::new(client_sock, Duration::from_millis(100), 64 * 1024 * 1024);
     client.perform_handshake().unwrap();
     assert_eq!(client.update(0, &[1; 4096]), CacheMutation::Accepted);
+    // Saturate the bounded write-mirror burst window so the next overwrite of
+    // offset 0 is paused and converted into an ordered invalidation.
+    for slot in 1..u64::from(crate::ipc_cache_client::MAX_WRITE_MIRROR_BURST_FRAMES) {
+        assert_eq!(
+            client.update(slot * 4096, &[9; 4096]),
+            CacheMutation::Accepted
+        );
+    }
     // This write replaces data that may already be cached. Its ordered
     // invalidation must prevent a stale hit during the read window.
     assert_eq!(client.update(0, &[2; 4096]), CacheMutation::Skipped);
@@ -88,6 +96,100 @@ fn sustained_writes_leave_read_windows_without_serving_stale_pages() {
 pub(super) use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub(super) use std::sync::{Arc, Mutex};
 pub(super) use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+fn dm_test_cache() -> (IpcCacheClient, std::thread::JoinHandle<()>) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let config = GpuWorkerConfig {
+        target_bytes: 64 * 1024 * 1024,
+        chunk_bytes: 2 * 1024 * 1024,
+        reserve_floor_bytes: 1536 * 1024 * 1024,
+        compression_enabled: false,
+    };
+    let worker = std::thread::spawn(move || {
+        let provider = FakeProvider::new(8 << 30, 6 << 30);
+        run_gpu_worker_loop(peer, provider, config).unwrap();
+    });
+    let mut cache = IpcCacheClient::new(socket, crate::DEFAULT_READ_TIMEOUT, 64 << 20);
+    cache.perform_handshake().unwrap();
+    (cache, worker)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "only the disposable S22 initramfs can provide the cache endpoint"]
+fn dm_serve_disposable_guest() {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap();
+    for token in ["rdinit=/init", "ktest.scenario=s22"] {
+        assert!(cmdline.split_ascii_whitespace().any(|s| s == token));
+    }
+    assert!(std::path::Path::new("/modules/dm-ramshared.ko").is_file());
+    let sectors = std::fs::read_to_string("/sys/block/dm-0/size").unwrap();
+    let bytes = sectors
+        .trim()
+        .parse::<u64>()
+        .unwrap()
+        .checked_mul(512)
+        .unwrap();
+    let (mut cache, worker) = dm_test_cache();
+    let mut channel = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ramshared-cache")
+        .unwrap();
+    loop {
+        assert!(!worker.is_finished());
+        let result = crate::dm_cache::serve_one(
+            &mut channel,
+            bytes,
+            &mut cache,
+            &crate::AllowCacheAdmission,
+        )
+        .unwrap();
+        assert!(!matches!(result, crate::dm_cache::CacheEvent::Revoked));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dm_channel_uses_the_worker_protocol_and_cold_replacement() {
+    use crate::dm_cache::{CacheEvent, serve_one};
+    use crate::{AllowCacheAdmission, RefuseCacheAdmission};
+    use std::io::Cursor;
+
+    let request = |kind: u64, content: u8| {
+        let mut frame = [content; 4120];
+        frame[..8].copy_from_slice(&1_u64.to_le_bytes());
+        frame[8..16].copy_from_slice(&8_u64.to_le_bytes());
+        frame[16..24].copy_from_slice(&kind.to_le_bytes());
+        Cursor::new(frame.to_vec())
+    };
+    for byte in [0x65, 0xaa] {
+        let (mut cache, worker) = dm_test_cache();
+        let allow = AllowCacheAdmission;
+        assert_eq!(
+            serve_one(&mut request(2, 0), 8192, &mut cache, &allow).unwrap(),
+            CacheEvent::Replied(CacheRead::Miss)
+        );
+        assert_eq!(
+            serve_one(&mut request(1, byte), 8192, &mut cache, &allow).unwrap(),
+            CacheEvent::Offered(CacheMutation::Accepted)
+        );
+        std::thread::sleep(crate::ipc_cache_client::READ_DRAIN_GRACE + Duration::from_millis(10));
+        let mut lookup = request(2, 0);
+        assert_eq!(
+            serve_one(&mut lookup, 8192, &mut cache, &allow).unwrap(),
+            CacheEvent::Replied(CacheRead::Hit)
+        );
+        assert_eq!(&lookup.get_ref()[4144..], &[byte; 4096]);
+        assert_eq!(
+            serve_one(&mut request(2, 0), 8192, &mut cache, &RefuseCacheAdmission).unwrap(),
+            CacheEvent::Revoked
+        );
+        drop(cache);
+        worker.join().unwrap();
+    }
+}
 
 #[test]
 fn worker_handshake_and_read_hit_cycle() {

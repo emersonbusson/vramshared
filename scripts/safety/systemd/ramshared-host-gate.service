@@ -11,8 +11,8 @@ Description=RamShared durable host safe-mode gate importer
 # Never activates swap tiers.
 Wants=ramshared-cascade-health.service
 After=local-fs.target ramshared-cascade-health.service
-Before=ramshared-cascade.service docker.service containerd.service cron.service
-# contract requirement: these two keys are [Unit] settings. In [Service] systemd ignores
+Before=ramshared-cascade.service
+# Contract: these two keys are [Unit] settings. In [Service] systemd ignores
 # them, which made the restart loop unbounded. The burst is five starts in
 # 300 s; a gate that keeps refusing still ends failed instead of looping.
 StartLimitIntervalSec=300
@@ -21,7 +21,8 @@ StartLimitBurst=5
 [Service]
 Type=oneshot
 Slice=ramshared-control.slice
-# contract requirement: classify hardware in the main process. A refusal ends the command
+# Revoke the last lease even if the classifier fails before it can run.
+# Contract: classify hardware in the main process. A refusal ends the command
 # before any host preparation, and systemd can apply RestartPreventExitStatus.
 # verified test case: on a cold WSL2 start the sealed origin VHDX is not attached to
 # the guest. The gate would refuse on the missing device before any cascade
@@ -39,7 +40,7 @@ Slice=ramshared-control.slice
 # the gate still runs, still drops any previous lease first, and still refuses
 # on the absent device or the stale proof. Preparation never outranks
 # verification.
-ExecStart=/bin/sh -ec '/opt/ramshared/current/scripts/safety/hardware-health.sh; /opt/ramshared/current/bin/ramshared ensure-origin || :; /opt/ramshared/current/bin/ramshared ensure-guardian || :; exec /opt/ramshared/current/scripts/safety/ramshared-host-gate.sh'
+ExecStart=/bin/sh -ec '/bin/rm -f -- /run/ramshared/host-resume-lease.json; /opt/ramshared/current/scripts/safety/hardware-health.sh; /opt/ramshared/current/bin/ramshared check-boot-transport; /opt/ramshared/current/bin/ramshared ensure-origin || :; /opt/ramshared/current/bin/ramshared ensure-guardian || :; exec /opt/ramshared/current/scripts/safety/ramshared-host-gate.sh'
 RemainAfterExit=yes
 
 # A cold boot races the guardian. `ensure-guardian` starts the producer, and

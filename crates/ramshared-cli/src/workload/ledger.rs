@@ -384,7 +384,11 @@ pub(super) fn push_admitted_reservation(
         .iter()
         .try_fold(0_u64, |sum, item| sum.checked_add(item.memory_bytes))
         .ok_or("reservation sum overflow")?;
-    if memory_bytes == 0 || reserved.saturating_add(memory_bytes) > aggregate_max {
+    if memory_bytes == 0
+        || reserved
+            .checked_add(memory_bytes)
+            .is_none_or(|sum| sum > aggregate_max)
+    {
         return Err(format!(
             "aggregate workload budget exceeded: reserved={} requested={} max={aggregate_max}",
             reserved, memory_bytes

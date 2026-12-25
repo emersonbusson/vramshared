@@ -298,6 +298,7 @@ pub struct GpuCacheWorker<'p, P: VramProvider + 'p> {
     slab_bridge: Option<GpuWorkerSlabBridge<'p>>,
     slab_pages: std::collections::BTreeMap<u64, ramshared_vram::slab_pool::VramSlabTicket>,
     slab_frame_pages: std::collections::BTreeSet<(u32, u64)>,
+    slab_page_scratch: Vec<[u8; ramshared_vram::device_codec::PAGE_BYTES]>,
     host_metadata_guard: Option<host_budget::WorkerHostMetadataGuard>,
     device_codec_reservation: u64,
 }
@@ -584,6 +585,7 @@ pub(super) fn run_gpu_worker_loop_with_worker<'p, P: VramProvider + 'p>(
     frame_read_timeout: Duration,
 ) -> Result<(), String> {
     let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
+    let mut payload_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut peer_understands_unknown = false;
 
     loop {
@@ -603,19 +605,17 @@ pub(super) fn run_gpu_worker_loop_with_worker<'p, P: VramProvider + 'p>(
             return Err("worker requires unknown-occupancy capability handshake".into());
         }
 
-        let payload = if hdr.payload_len > 0 {
-            if hdr.payload_len as usize > MAX_IPC_PAYLOAD_BYTES {
-                return Err("worker payload len exceeds limit".to_string());
-            }
-            let mut buf = vec![0u8; hdr.payload_len as usize];
-            if !read_exact_until(&mut socket, &mut buf, frame_deadline)? {
-                return Err("worker peer closed mid-frame".to_string());
-            }
-            buf
-        } else {
-            Vec::new()
-        };
+        let payload_len = hdr.payload_len as usize;
+        if payload_len > MAX_IPC_PAYLOAD_BYTES {
+            return Err("worker payload len exceeds limit".to_string());
+        }
+        payload_buf.resize(payload_len, 0);
+        if payload_len > 0 && !read_exact_until(&mut socket, &mut payload_buf, frame_deadline)? {
+            return Err("worker peer closed mid-frame".to_string());
+        }
+        let payload = payload_buf.as_slice();
 
+        let op_start = Instant::now();
         match hdr.msg_type {
             MSG_HANDSHAKE_REQ => {
                 peer_understands_unknown = hdr.aux == CACHED_KIB_UNKNOWN_CAPABILITY;
@@ -679,10 +679,10 @@ pub(super) fn run_gpu_worker_loop_with_worker<'p, P: VramProvider + 'p>(
                 }
             },
             MSG_UPDATE => {
-                worker.handle_update(hdr.offset, &payload);
+                worker.handle_update(hdr.offset, payload);
             }
             MSG_PROMOTE => {
-                worker.handle_promote(hdr.offset, &payload);
+                worker.handle_promote(hdr.offset, payload);
             }
             // contract requirement: one-way, no response. Drop every cached entry
             // overlapping `[offset, offset+aux)`.
@@ -757,13 +757,23 @@ pub(super) fn run_gpu_worker_loop_with_worker<'p, P: VramProvider + 'p>(
                 }
             }
             _ => {
-                if !slab_ipc::handle_slab_frame(&mut worker, &hdr, &payload, &mut socket)? {
+                if !slab_ipc::handle_slab_frame(&mut worker, &hdr, payload, &mut socket)? {
                     return Err(format!(
                         "worker received unsupported message type {}",
                         hdr.msg_type
                     ));
                 }
             }
+        }
+        let op_elapsed = op_start.elapsed();
+        if op_elapsed >= Duration::from_millis(150) {
+            eprintln!(
+                "[ramsharedd] slow_gpu_worker_op msg_type={} payload_len={} aux={} elapsed_ms={}",
+                hdr.msg_type,
+                payload_len,
+                hdr.aux,
+                op_elapsed.as_millis()
+            );
         }
         if worker.is_disabled() {
             break;

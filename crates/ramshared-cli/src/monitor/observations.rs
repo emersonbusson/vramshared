@@ -49,6 +49,122 @@ pub(super) fn unix_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// A private /dev/kmsg cursor never advances another reader. Start at
+/// the tail so old records cannot be counted as new faults after restart.
+#[derive(Default)]
+struct FaultWindow {
+    start: u64,
+    kills: u64,
+    swap_errors: u64,
+    allocation_failures: u64,
+    order4_failures: u64,
+}
+
+impl FaultWindow {
+    fn drain(&mut self, input: &mut impl std::io::Read) -> Option<()> {
+        let mut record = [0u8; 8192];
+        for _ in 0..64 {
+            let len = match input.read(&mut record) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(()),
+                Err(_) | Ok(0) => return None,
+                Ok(n) => n,
+            };
+            let (meta, message) =
+                record[..len].split_at(record[..len].iter().position(|b| *b == b';')?);
+            // Facility zero is reserved for the kernel. Never retain text.
+            let priority = std::str::from_utf8(meta)
+                .ok()?
+                .split(',')
+                .next()?
+                .parse::<u32>()
+                .ok()?;
+            if priority <= 7 {
+                let line = std::str::from_utf8(message.split(|b| *b == b'\n').next()?).ok()?;
+                self.kills += u64::from(line.contains("MCE: Killing"));
+                self.swap_errors += u64::from(line.contains("error on swap-device"));
+                if let Some((_, detail)) = line.rsplit_once(": page allocation failure: order:")
+                    && let Some((order, _)) = detail.split_once(", mode:")
+                    && let Ok(order) = order.parse::<u32>()
+                {
+                    self.allocation_failures += 1;
+                    self.order4_failures += u64::from(order == 4);
+                }
+            }
+        }
+        // A backlog, like a ring overrun, breaks the observation window.
+        None
+    }
+
+    fn advance(&mut self, input: &mut impl std::io::Read, now: u64) -> Option<[u64; 5]> {
+        self.drain(input)?;
+        let elapsed = now.checked_sub(self.start)?;
+        Some([
+            elapsed,
+            self.kills,
+            self.swap_errors,
+            self.allocation_failures,
+            self.order4_failures,
+        ])
+    }
+}
+
+pub(super) fn publish_live_faults(
+    status: &mut serde_json::Map<String, serde_json::Value>,
+    now: u64,
+) {
+    put_faults(status, live_faults(now));
+}
+
+fn put_faults(status: &mut serde_json::Map<String, serde_json::Value>, values: Option<[u64; 5]>) {
+    let fields = [
+        "live_fault_window_ms",
+        "live_mce_kill_count",
+        "live_swap_error_count",
+        "live_page_allocation_failure_count",
+        "live_order4_allocation_failure_count",
+    ];
+    if let Some(values) = values {
+        for (field, value) in fields.into_iter().zip(values) {
+            status.insert(field.into(), value.into());
+        }
+    } else {
+        for field in fields {
+            status.remove(field);
+        }
+    }
+}
+
+fn live_faults(now: u64) -> Option<[u64; 5]> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    thread_local! {
+        static STREAM: std::cell::RefCell<Option<(fs::File, FaultWindow)>> = const { std::cell::RefCell::new(None) };
+    }
+    STREAM.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open("/dev/kmsg")
+                .ok()?;
+            file.seek(SeekFrom::End(0)).ok()?;
+            *slot = Some((
+                file,
+                FaultWindow {
+                    start: now,
+                    ..Default::default()
+                },
+            ));
+        }
+        let (file, window) = slot.as_mut()?;
+        let Some(sample) = window.advance(file, now) else {
+            *slot = None;
+            return None;
+        };
+        Some(sample)
+    })
+}
+
 pub(super) fn parse_meminfo(text: &str) -> MemoryObservation {
     let optional_value = |name: &str| parse_meminfo_value(text, name);
     // Each pair is one measurement and fails closed together. A missing half
@@ -622,7 +738,89 @@ pub(super) fn sanitize_cgroup(value: &str, limit: usize) -> String {
 mod observation_honesty_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::parse_meminfo;
+    use super::{FaultWindow, parse_meminfo, put_faults};
+
+    #[test]
+    fn live_faults_never_inherit_external_counters() {
+        let mut status = serde_json::Map::new();
+        status.insert("other".into(), 1.into());
+        status.insert("live_fault_window_ms".into(), 999.into());
+        status.insert("live_mce_kill_count".into(), 99.into());
+        status.insert("live_swap_error_count".into(), 99.into());
+        status.insert("live_page_allocation_failure_count".into(), 99.into());
+        status.insert("live_order4_allocation_failure_count".into(), 99.into());
+        put_faults(&mut status, None);
+        assert_eq!(status.len(), 1);
+        assert_eq!(status["other"], 1);
+        put_faults(&mut status, Some([100, 0, 0, 7, 3]));
+        assert_eq!(status["live_fault_window_ms"], 100);
+        assert_eq!(status["live_page_allocation_failure_count"], 7);
+        assert_eq!(status["live_order4_allocation_failure_count"], 3);
+        assert_eq!(status["live_mce_kill_count"], 0);
+        assert_eq!(status["live_swap_error_count"], 0);
+        put_faults(&mut status, None);
+        assert_eq!(status.len(), 1);
+        assert_eq!(status["other"], 1);
+    }
+
+    #[test]
+    fn live_faults_count_only_observed_kernel_records() {
+        use std::io::{ErrorKind, Read};
+        struct Messages<'a>(&'a [&'a [u8]], ErrorKind);
+        impl Read for Messages<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some((record, rest)) = self.0.split_first() else {
+                    return Err(self.1.into());
+                };
+                self.0 = rest;
+                buf[..record.len()].copy_from_slice(record);
+                Ok(record.len())
+            }
+        }
+        let mut window = FaultWindow {
+            start: 1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            window.advance(&mut Messages(&[], ErrorKind::WouldBlock), 1250),
+            Some([250, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            window.advance(&mut Messages(&[], ErrorKind::WouldBlock), 999),
+            None
+        );
+        let records: &[&[u8]] = &[
+            b"3,1,10,-;MCE: Killing a task\n",
+            b"12,2,11,-;MCE: Killing spoof\n",
+            b"4,3,12,-;Read-error on swap-device\n",
+            b"6,4,13,-;ordinary message\n",
+            b"4,5,14,-;task: page allocation failure: order:4, mode:0x40c40\n",
+            b"4,6,15,-;task: page allocation failure: order:40, mode:0x00\n",
+            b"4,7,16,-;task: page allocation failure: order:4x, mode:0x00\n",
+            b"12,8,17,-;spoof: page allocation failure: order:4, mode:0x00\n",
+            b"4,9,18,-;trace\n task: page allocation failure: order:4, mode:0x00\n",
+        ];
+        assert_eq!(
+            window.advance(&mut Messages(records, ErrorKind::WouldBlock), 1500),
+            Some([500, 1, 1, 2, 1])
+        );
+        assert!(
+            window
+                .drain(&mut Messages(&[], ErrorKind::BrokenPipe))
+                .is_none()
+        );
+        assert!(
+            window
+                .drain(&mut Messages(&[b"invalid"], ErrorKind::WouldBlock))
+                .is_none()
+        );
+        assert!(
+            window
+                .drain(&mut Messages(&[records[0]; 64], ErrorKind::WouldBlock))
+                .is_none()
+        );
+        assert!(window.drain(&mut std::io::empty()).is_none());
+    }
 
     #[test]
     fn memory_observation_emits_none_for_missing_fields_never_zero() {

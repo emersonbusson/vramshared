@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::super::classify::observation_sample_is_stale;
 use super::super::i18n::Language;
-use super::super::model::Observation;
+use super::super::model::{MemoryScope, Observation};
 use super::super::render::DashboardMetadata;
 use super::operation_banner::has_active_operation;
 use super::pick;
@@ -43,6 +43,8 @@ pub(super) enum LifecyclePresentation {
     NotInstalled,
     /// A release is installed and every tier is cleanly stopped.
     Standby,
+    /// WSL cannot admit a new NBD tier even after a clean boot.
+    WslStandby,
     /// Live product (healthy or faulted): the existing fail-closed views.
     Live,
 }
@@ -62,6 +64,14 @@ pub(super) fn classify_lifecycle(
     observation: &Observation,
     metadata: &DashboardMetadata,
 ) -> LifecyclePresentation {
+    // A stopped tier can still have a latched fault. Do not offer startup
+    // commands or readiness claims in the GPU and cache panels.
+    if observation
+        .string("hardware_health")
+        .starts_with("refused_")
+    {
+        return LifecyclePresentation::Live;
+    }
     let cascade_live = is_cascade_live(observation);
     if has_active_operation(observation) {
         return LifecyclePresentation::ActiveOperation { cascade_live };
@@ -77,10 +87,12 @@ pub(super) fn classify_lifecycle(
     {
         return LifecyclePresentation::Live;
     }
-    if metadata.release_installed {
-        LifecyclePresentation::Standby
-    } else {
-        LifecyclePresentation::NotInstalled
+    if !metadata.release_installed {
+        return LifecyclePresentation::NotInstalled;
+    }
+    match observation.memory_scope {
+        MemoryScope::LinuxHost => LifecyclePresentation::Standby,
+        MemoryScope::Wsl | MemoryScope::Wsl2 => LifecyclePresentation::WslStandby,
     }
 }
 
@@ -126,7 +138,7 @@ pub(super) fn header_verdict(
             ),
             Color::Cyan,
         )),
-        LifecyclePresentation::Standby => Some((
+        LifecyclePresentation::Standby | LifecyclePresentation::WslStandby => Some((
             pick(language, "STANDBY", "EM ESPERA"),
             pick(language, "cascade stopped", "cascata parada"),
             Color::Yellow,
@@ -178,11 +190,34 @@ pub(super) fn header_verdict(
     }
 }
 
-/// Footer (`NOW` / `ACTION`) lines for a calm lifecycle state.
+/// A refusal overrides activation advice even after the swap row disappears.
 pub(super) fn footer_lines(
     presentation: LifecyclePresentation,
     language: Language,
+    hardware: &str,
 ) -> Option<(&'static str, &'static str)> {
+    if hardware.starts_with("refused_") {
+        let now = match hardware {
+            "refused_mce" | "refused_sigbus" => pick(
+                language,
+                "NOW Processes may still exit with SIGBUS after swap removal.",
+                crate::monitor::pt_br::MEMORY_FAULT_STATUS,
+            ),
+            _ => pick(
+                language,
+                "NOW Tier activation blocked by the health check.",
+                crate::monitor::pt_br::REFUSED_STATUS,
+            ),
+        };
+        return Some((
+            now,
+            pick(
+                language,
+                "ACTION Save your work. Review the kernel log before reactivation.",
+                crate::monitor::pt_br::REFUSED_ACTION,
+            ),
+        ));
+    }
     match presentation {
         LifecyclePresentation::NotInstalled => Some((
             pick(
@@ -194,6 +229,18 @@ pub(super) fn footer_lines(
                 language,
                 "ACTION Run 'ramshared menu' or 'sudo ramshared install --plan' to set up.",
                 crate::monitor::pt_br::SETUP_ACTION,
+            ),
+        )),
+        LifecyclePresentation::WslStandby => Some((
+            pick(
+                language,
+                "NOW NBD swap is disabled on WSL. Losing the peer can make pages unreadable.",
+                crate::monitor::pt_br::WSL_NBD_STATUS,
+            ),
+            pick(
+                language,
+                "ACTION Check active swap with 'swapon --show'. Leave existing devices in place.",
+                crate::monitor::pt_br::WSL_NBD_ACTION,
             ),
         )),
         LifecyclePresentation::Standby => Some((
@@ -271,6 +318,11 @@ pub(super) fn draw_calm_gpu(
     language: Language,
 ) {
     let status = match presentation {
+        LifecyclePresentation::WslStandby => pick(
+            language,
+            " VRAM cache: stopped (WSL NBD disabled)",
+            crate::monitor::pt_br::WSL_CACHE_STOPPED,
+        ),
         LifecyclePresentation::Standby => pick(
             language,
             " VRAM cache: stopped (ready to start)",
@@ -289,7 +341,9 @@ pub(super) fn draw_calm_gpu(
     };
     let mut lines = vec![heading(status)];
     if let Some(detected) = detected_gpu {
-        lines.extend(super::gpu_status::detected_gpu_lines(detected, language));
+        lines.extend(super::gpu_status::detected_gpu_lines_for_state(
+            detected, true, language,
+        ));
     }
     if let Some(sample) =
         host_wddm_gpu.filter(|sample| sample.is_fresh_at(std::time::Instant::now()))
@@ -301,6 +355,12 @@ pub(super) fn draw_calm_gpu(
             language,
             inner_width,
         ));
+        let budget_rows = usize::from(area.height.saturating_sub(lines.len() as u16 + 5)).min(2);
+        lines.extend(
+            super::gpu_status::host_wddm_process_rows(sample, language, budget_rows)
+                .into_iter()
+                .map(Line::from),
+        );
     }
     lines.extend([
         plain(pick(
@@ -361,8 +421,8 @@ pub(super) fn draw_calm_cache(
         )),
         plain(pick(
             language,
-            " Tier 3  SSD       authoritative origin (never lost)",
-            " Tier 3  SSD       origem autoritativa (nunca perde)",
+            " Tier 3  SSD       authoritative origin",
+            " Tier 3  SSD       origem autoritativa",
         )),
         Line::from(""),
         plain(pick(
@@ -381,6 +441,10 @@ pub(super) fn draw_calm_cache(
 fn next_steps(presentation: LifecyclePresentation, language: Language) -> Vec<Line<'static>> {
     let mut lines = vec![heading(pick(language, " NEXT STEPS", " PRÓXIMOS PASSOS"))];
     match presentation {
+        LifecyclePresentation::WslStandby => {
+            lines.push(command(" $ swapon --show"));
+            lines.push(command(" $ ramshared status"));
+        }
         LifecyclePresentation::Standby => {
             lines.push(command(" $ ramshared menu"));
             lines.push(command(" $ sudo systemctl start ramshared-cascade"));

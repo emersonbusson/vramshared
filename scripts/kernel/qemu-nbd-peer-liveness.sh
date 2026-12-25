@@ -29,7 +29,13 @@
 #                                       pages (the SIGBUS shape)
 #   s3 peer hang (SIGSTOP)            — the read sticks; SIGCONT recovers
 #   s4 daemon stop (SIGTERM)          — graceful stop, kernel behavior
+#   s22 disk-backed dm target       — hit, corrupt, miss, timeout, worker death
+#       KTEST_DM_MODULE=dm-ramshared.ko, KTEST_DM_BUS=virtio|scsi
+#       KTEST_DM_WORKER=ramshared-block lib test executable for Rust IPC
+#   s21 independent virtio swap     — kill optional broker, verify child and parent
 #   s5 reconnect and restart          — fresh connect + swapon works
+#      KTEST_S5_CONNECTIONS=1|2 and KTEST_S5_ACCEL=auto|kvm|tcg.
+#      Require kvm for timing comparisons. TCG is a functional diagnostic.
 #   s6 serving-rate leg (opt-in)      — the product's origin path in a
 #                                       guest, served by the serve pool
 #                                       (design contract,
@@ -80,10 +86,18 @@ MODS="${4:-/lib/modules/6.18.40.1-microsoft-standard-WSL2+.build2.bak/kernel/dri
 RECOVERY_CLI=${KTEST_RECOVERY_CLI:-}
 EMERGENCY_TEST=${KTEST_EMERGENCY_TEST:-}
 SCENARIOS=${KTEST_SCENARIOS:-s1 s2 s3 s4 s5}
+S5_CONNECTIONS=${KTEST_S5_CONNECTIONS:-1}
+S5_ACCEL=${KTEST_S5_ACCEL:-auto}
+case "$S5_CONNECTIONS" in 1|2) ;; *) echo "invalid S5 connection count" >&2; exit 2 ;; esac
+case "$S5_ACCEL" in auto|kvm|tcg) ;; *) echo "invalid S5 acceleration" >&2; exit 2 ;; esac
+if [[ " $SCENARIOS " == *" s5 "* && "$S5_ACCEL" == kvm && ! -w /dev/kvm ]]; then
+  echo "S5 timing requires access to /dev/kvm" >&2
+  exit 2
+fi
 [[ "$SCENARIOS" =~ [^[:space:]] ]] || { echo "no scenario selected" >&2; exit 2; }
 for scenario in $SCENARIOS; do
   case "$scenario" in
-    s1|s2|s3|s4|s5|s6|s7|s9|s10|s11|s12|s13|s14|s15|s16|s17|s18|s19|s20) ;;
+    s1|s2|s3|s4|s5|s6|s7|s9|s10|s11|s12|s13|s14|s15|s16|s17|s18|s19|s20|s21|s22) ;;
     *) echo "unsupported scenario: $scenario" >&2; exit 2 ;;
   esac
 done
@@ -104,6 +118,26 @@ command -v gcc >/dev/null || { echo "gcc missing (helpers build from source)" >&
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 IRD="$WORK/irfs"; mkdir -p "$IRD/bin" "$IRD/modules"
 cp /bin/busybox "$IRD/bin/busybox"
+DM_TOOLS=()
+if [[ " $SCENARIOS " == *" s22 "* ]]; then
+  case "${KTEST_DM_BUS:-virtio}" in virtio|scsi) ;; *) echo "invalid S22 bus" >&2; exit 2 ;; esac
+  case "${KTEST_DM_MODE:-fixture}" in
+    fixture) ;;
+    steady|loss) [[ -n "${KTEST_DM_WORKER:-}" ]] || { echo "paired S22 requires Rust worker" >&2; exit 2; } ;;
+    *) echo "invalid S22 mode" >&2; exit 2 ;;
+  esac
+  [[ -f "${KTEST_DM_MODULE:-}" && -w /dev/kvm ]] || { echo "s22 requires module and KVM" >&2; exit 2; }
+  cp "$KTEST_DM_MODULE" "$IRD/modules/dm-ramshared.ko"
+  if [[ -n "${KTEST_DM_WORKER:-}" ]]; then
+    [[ -f "$KTEST_DM_WORKER" && -x "$KTEST_DM_WORKER" ]] || { echo "invalid S22 block test executable" >&2; exit 2; }
+    DM_TOOLS+=("$KTEST_DM_WORKER")
+    cp "$KTEST_DM_WORKER" "$IRD/dm-worker"
+  fi
+  gcc -O2 -Wall -Werror -static "$(dirname "$0")/dm-cache-fixture.c" -o "$IRD/cache-fixture"
+  gcc -O2 -Wall -Wextra -Werror -static "$(dirname "$0")/session-witness.c" -o "$IRD/session-witness" -lutil
+  DM_TOOLS+=("$(command -v dmsetup)")
+  cp "${DM_TOOLS[-1]}" "$IRD/dmsetup"
+fi
 cp "$DAEMON" "$IRD/ramsharedd"
 cp "$NBD_CLIENT" "$IRD/nbd-client"
 EMERGENCY_TOOLS=()
@@ -141,6 +175,7 @@ cat > "$WORK/memhog.c" <<'C'
 #include <unistd.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <sys/wait.h>
 static char **g_chunks;
 static size_t g_mb;
 static volatile sig_atomic_t g_touch = 0;
@@ -206,6 +241,23 @@ int main(int argc, char **argv) {
             g_touch = 0;
         }
         if (g_verify) {
+            /* The first post-drain read must be by a new descendant. */
+            pid_t reader = -1;
+            if (argc > 4 && strcmp(argv[4], "fork") == 0) {
+                sleep(1);
+                reader = fork();
+                if (reader < 0) return 3;
+                if (reader > 0) {
+                    int status;
+                    if (waitpid(reader, &status, 0) != reader) return 4;
+                    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                        if (WIFSIGNALED(status))
+                            fprintf(stderr, "child_signal=%d\n", WTERMSIG(status));
+                        fprintf(stderr, "child_verify_failed\n");
+                        return 4;
+                    }
+                }
+            }
             unsigned long long mismatches = 0;
             for (size_t i = 0; i < g_mb; i++) {
                 volatile unsigned long long *words = (volatile unsigned long long *)chunks[i];
@@ -213,6 +265,10 @@ int main(int argc, char **argv) {
                     unsigned long long expected = 0x9e3779b97f4a7c15ULL ^ ((unsigned long long)i << 32) ^ j;
                     if (words[j] != expected) mismatches++;
                 }
+            }
+            if (reader == 0) {
+                fprintf(stderr, "child_verify bytes=%zu mismatches=%llu\n", g_mb * chunk, mismatches);
+                _exit(mismatches != 0);
             }
             fprintf(stderr, "full_verify bytes=%zu mismatches=%llu\n", g_mb * chunk, mismatches);
             g_verify = 0;
@@ -1715,7 +1771,7 @@ BLKID=$(command -v blkid)
 [ -n "$BLKID" ] || { echo "blkid missing" >&2; exit 2; }
 mkdir -p "$IRD$(dirname "$BLKID")"
 cp "$BLKID" "$IRD$BLKID"
-for bin in "$DAEMON" "$NBD_CLIENT" "$BLKID" ${RECOVERY_CLI:+"$RECOVERY_CLI"} ${EMERGENCY_TEST:+"$EMERGENCY_TEST"} "${EMERGENCY_TOOLS[@]}"; do
+for bin in "$DAEMON" "$NBD_CLIENT" "$BLKID" ${RECOVERY_CLI:+"$RECOVERY_CLI"} ${EMERGENCY_TEST:+"$EMERGENCY_TEST"} "${EMERGENCY_TOOLS[@]}" "${DM_TOOLS[@]}"; do
   for lib in $(ldd "$bin" | grep -oE '/[^ ]+\.so[^ ]*'); do
     mkdir -p "$IRD$(dirname "$lib")"
     cp "$lib" "$IRD$lib"
@@ -1779,8 +1835,25 @@ echo "KTEST expected_sha=$($BB cat /expected-ramsharedd.sha256)"
 $BB insmod /modules/nbd.ko nbds_max=16 && echo "KTEST nbd_module=OK" || echo "KTEST nbd_module=FAIL"
 
 log() { echo "KTEST $*"; }
+start_dm_worker() {
+  /dm-worker --ignored --exact gpu_cache_worker::tests::dm_serve_disposable_guest >>/tmp/worker.log 2>&1 &
+  PEER_PID=$!
+}
+pty_phase() {
+  [ "$SCENARIO" = s22 ] || return 0
+  : >"/tmp/pty/$1" || abort_scenario pty_request
+  attempts=0
+  while [ ! -f "/tmp/pty/$1.ok" ]; do
+    attempts=$((attempts+1))
+    [ "$attempts" -le 60 ] && $BB kill -0 "$PTY_PID" || abort_scenario "pty_$1"
+    $BB sleep 0.1
+  done
+}
 abort_scenario() {
   log "scenario_failed=$SCENARIO reason=$1"
+  if [ "$SCENARIO" = s22 ] && [ -f /tmp/worker.log ]; then
+    $BB tail -n 25 /tmp/worker.log
+  fi
   log "failed_peer_log_begin"
   $BB tail -n 40 /tmp/peer.log 2>/dev/null
   log "failed_peer_log_end"
@@ -1806,8 +1879,59 @@ daemon_swapped_kb() {
   done
   echo "$total"
 }
-swap_used_kb() { $BB awk '/nbd0/{print $4}' /proc/swaps; }
+swap_used_kb() {
+  local dev=/dev/nbd0
+  [ "$SCENARIO" != s21 ] || dev=/dev/vda
+  [ "$SCENARIO" != s22 ] || dev=/dev/dm-0
+  $BB awk -v dev="$dev" '$1==dev {print $4}' /proc/swaps
+}
 nbd_errors() { $BB dmesg | $BB grep -c 'I/O error.*nbd0'; }
+
+# Sample block counters without querying the swap table during swapoff.
+# Keep serial output out of the timed interval, including on a stalled read.
+sample_drain() {
+  local reads merged sectors ms writes wm ws wt pending rest now wait_site
+  local device=nbd0
+  [ "$SCENARIO" != s21 ] && [ "$SCENARIO" != s22 ] || device=$origin_disk
+  read -r reads merged sectors ms writes wm ws wt pending rest <"/sys/block/$device/stat" || return 1
+  read -r now rest </proc/uptime || return 1
+  wait_site=unknown
+  if [ -r "/proc/$2/wchan" ]; then
+    read -r wait_site <"/proc/$2/wchan" || true
+  fi
+  echo "KTEST ${SCENARIO}_progress=$1 up=$now reads=$reads sectors=$sectors read_ms=$ms inflight=$pending wait=$wait_site" >>/tmp/drain.progress
+}
+
+# Use guest uptime: scheduling delays must not extend a 90 s budget
+# into 90 sleep calls. Resolve the deadline before accepting completion.
+timed_drain() {
+  local limit=$1 up rest deadline pid elapsed tick=0
+  shift
+  read -r up rest </proc/uptime || return 125
+  deadline=$((${up%.*} * 100 + 1${up#*.} - 100 + limit * 100))
+  sample_drain start none || return 125
+  "$@" & pid=$!
+  while :; do
+    read -r up rest </proc/uptime || return 125
+    elapsed=$((${up%.*} * 100 + 1${up#*.} - 100))
+    if [ "$elapsed" -ge "$deadline" ]; then
+      sample_drain timeout "$pid"
+      echo TIMEOUT
+      return 124
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      sample_drain end none || return 125
+      wait "$pid"; return $?
+    fi
+    sample_drain "$tick" "$pid" || return 125
+    tick=$((tick + 1))
+    if [ $((deadline - elapsed)) -le 100 ]; then
+      $BB sleep 0.05
+    else
+      $BB sleep 1
+    fi
+  done
+}
 
 # Run a command with a wall-clock bound; report TIMEOUT when it does not
 # return. A stuck swap read is uninterruptible, so the command is left
@@ -1845,10 +1969,24 @@ start_peer() {
 }
 
 connect_and_swap() {
-  /nbd-client -N s0 -unix /run/nbd.sock /dev/nbd0 >/tmp/nbd.log 2>&1
+  set --
+  if [ "$SCENARIO" = s5 ]; then
+    local connections
+    connections=$($BB sed -n 's/.*ktest.connections=\([12]\)$/\1/p' /proc/cmdline)
+    case "$connections" in 1) ;; 2) set -- -C 2 ;; *) abort_scenario invalid_connections ;; esac
+  fi
+  /nbd-client -N s0 "$@" -unix /run/nbd.sock /dev/nbd0 >/tmp/nbd.log 2>&1
   local rc=$?
   log "nbd_connect=$rc"
   [ "$rc" = 0 ] || abort_scenario nbd_connect_failed
+  if [ "$SCENARIO" = s5 ]; then
+    local queues=0
+    for q in /sys/block/nbd0/mq/[0-9]*; do
+      [ ! -d "$q" ] || queues=$((queues + 1))
+    done
+    log "s5_queues=$queues"
+    [ "$queues" = "$connections" ] || abort_scenario queue_count_mismatch
+  fi
   $BB mkswap /dev/nbd0 >/dev/null 2>&1 && log "mkswap=OK" || abort_scenario mkswap_failed
   $BB swapon /dev/nbd0 2>/tmp/swapon.log && log "swapon=OK" || { log "swapon=FAIL"; $BB cat /tmp/swapon.log; abort_scenario swapon_failed; }
 }
@@ -1863,7 +2001,12 @@ arm_pressure() {
   # The process must enter the cgroup before it allocates: moving it after
   # leaves the already-charged pages in the root cgroup, where the limit
   # cannot reach them.
-  $BB sh -c 'echo $$ > /sys/fs/cgroup/hog/cgroup.procs; exec /memhog 400 32 0' >/tmp/hog.log 2>&1 & HOG=$!
+  local mode=single
+  case "$SCENARIO" in s2|s5|s21|s22) mode=fork ;; esac
+  if [ "$SCENARIO" = s21 ] || [ "$SCENARIO" = s22 ]; then
+    echo 190000000 > /sys/fs/cgroup/hog/memory.high || abort_scenario no_high_boundary
+  fi
+  $BB sh -c 'echo $$ > /sys/fs/cgroup/hog/cgroup.procs || exit 1; exec /memhog 400 32 0 "$1"' hog "$mode" >/tmp/hog.log 2>&1 & HOG=$!
   local i=0
   local ready=0
   # Teardown must not race a pressure producer that is still allocating and
@@ -1907,10 +2050,17 @@ report_swapoff() {
   [ "$mode" = hold ] || echo max > /sys/fs/cgroup/hog/memory.max 2>/dev/null || true
   local start end rc
   start=$($BB cut -d' ' -f1 /proc/uptime)
-  rc=$(bounded "$secs" $BB swapoff /dev/nbd0 >/tmp/so.out 2>&1; echo $?)
+  local runner=bounded
+  [ "$SCENARIO" != s5 ] || runner=timed_drain
+  rc=$($runner "$secs" $BB swapoff /dev/nbd0 >/tmp/so.out 2>&1; echo $?)
   end=$($BB cut -d' ' -f1 /proc/uptime)
+  if [ "$SCENARIO" = s5 ]; then $BB cat /tmp/drain.progress; fi
   log "${label}_rc=$rc elapsed_s=$($BB awk "BEGIN{printf \"%.1f\", $end-$start}")"
-  log "${label}_swap_rows=$($BB grep -c nbd0 /proc/swaps)"
+  if [ "$rc" = 124 ]; then
+    log "${label}_swap_rows=unknown"
+  else
+    log "${label}_swap_rows=$($BB grep -c nbd0 /proc/swaps)"
+  fi
   [ -s /tmp/so.out ] && log "${label}_out=$($BB tr '\n' ';' </tmp/so.out)"
   return "$rc"
 }
@@ -1928,6 +2078,10 @@ verify_hog() {
     if [ "$count" -gt "$before" ]; then
       latest=$($BB awk '/^full_verify bytes=/{line=$0} END{print line}' /tmp/hog.log)
       if [ "$latest" = 'full_verify bytes=419430400 mismatches=0' ] && $BB kill -0 "$HOG" 2>/dev/null; then
+        case "$SCENARIO" in s2|s5|s21|s22)
+          $BB grep -qx 'child_verify bytes=419430400 mismatches=0' /tmp/hog.log || return 1
+          log "gate_${SCENARIO}_child=PASS bytes=419430400 mismatches=0"
+        ;; esac
         log "${gate}_verification_sequence=$count"
         log "gate_${gate}=PASS bytes=419430400 mismatches=0"
         return 0
@@ -1936,6 +2090,7 @@ verify_hog() {
       return 1
     fi
     if ! $BB kill -0 "$HOG" 2>/dev/null; then
+      $BB grep -E '^child_signal=[0-9]+$' /tmp/hog.log
       log "gate_${gate}=FAIL"
       return 1
     fi
@@ -1956,9 +2111,12 @@ case "$SCENARIO" in
     ;;
   s2)
     start_peer; connect_and_swap; arm_pressure
-    log "s2_used_before_kill_kb=$(swap_used_kb)"
-    $BB kill -9 "$(daemon_pids)" 2>/dev/null
-    $BB sleep 1
+    occupied=$(swap_used_kb)
+    [ "$occupied" -gt 0 ] || abort_scenario tier_not_occupied
+    log "s2_used_before_kill_kb=$occupied"
+    $BB kill -9 "$PEER_PID" || abort_scenario fault_not_injected
+    wait "$PEER_PID"
+    [ "$?" = 137 ] && [ -z "$(daemon_pids)" ] || abort_scenario peer_death_unproven
     log "s2_daemons_after_kill=$(daemon_pids)"
     s2_read_ok=0
     report_direct_read s2_read 15 && s2_read_ok=1
@@ -1966,14 +2124,12 @@ case "$SCENARIO" in
     # in swap, so swapoff must read them from the dead peer. The touch that
     # kills the hog comes after: a dead hog's swap entries are freed without
     # reads, which would empty the swap before the measurement.
-    s2_swapoff_ok=0
-    report_swapoff s2_swapoff 150 && s2_swapoff_ok=1
-    log "s2_used_after_swapoff_kb=$(swap_used_kb)"
-    if [ "$s2_read_ok" = 1 ] && [ "$s2_swapoff_ok" = 1 ]; then
-      verify_hog peer_death_integrity || true
-    else
-      log "gate_peer_death_integrity=FAIL"
-    fi
+    report_swapoff s2_swapoff 150 || abort_scenario peer_death_swapoff_failed
+    [ "$($BB grep -c nbd0 /proc/swaps)" = 0 ] || abort_scenario swap_still_armed
+    # A failed direct probe must not hide a delayed child fault after swapoff.
+    verify_hog s2_delayed || abort_scenario peer_death_data_lost
+    [ "$s2_read_ok" = 1 ] || abort_scenario peer_death_read_failed
+    log "gate_peer_death_integrity=PASS"
     $BB kill "$HOG" 2>/dev/null
     ;;
   s3)
@@ -2003,6 +2159,9 @@ case "$SCENARIO" in
     ;;
   s5)
     start_peer; connect_and_swap; arm_pressure
+    occupied=$(swap_used_kb)
+    log "s5_occupied_kib=$occupied"
+    [ "$occupied" -gt 0 ] || abort_scenario tier_not_occupied
     OLD_PEER=$PEER_PID
     report_swapoff s5_swapoff_clean 90 || abort_scenario swapoff_failed
     rows=$($BB grep -c nbd0 /proc/swaps)
@@ -2027,6 +2186,156 @@ case "$SCENARIO" in
     report_direct_read s5_read_after_reconnect 15 || abort_scenario reconnect_read_failed
     log "s5_rows=$($BB grep -c nbd0 /proc/swaps)"
     log "gate_reconnect=PASS old_peer=$OLD_PEER new_peer=$PEER_PID"
+    ;;
+  s21|s22)
+    # The only drive is a disposable raw image, never a host device.
+    dm_mode=fixture
+    origin_disk=vda
+    if [ "$SCENARIO" = s22 ] && $BB grep -qw 'ktest.bus=scsi' /proc/cmdline; then
+      origin_disk=sda
+    elif [ -f /modules/virtio_blk.ko ] && [ ! -b /dev/vda ]; then
+      $BB insmod /modules/virtio_blk.ko || abort_scenario disk_driver_failed
+    fi
+    i=0
+    disk=/dev/$origin_disk
+    while [ ! -b "$disk" ] && [ "$i" -lt 10 ]; do $BB sleep 1; i=$((i+1)); done
+    [ -b "$disk" ] || abort_scenario disk_missing
+    log "${SCENARIO}_origin=$origin_disk"
+    [ "$($BB wc -l </proc/swaps)" = 1 ] || abort_scenario unexpected_swap
+    if [ "$SCENARIO" = s22 ]; then
+      $BB insmod /modules/dm-ramshared.ko || abort_scenario target_load
+      sectors=$($BB cat "/sys/block/$origin_disk/size")
+      /dmsetup create rs --noudevsync --table "0 $sectors ramshared $disk" || abort_scenario target_create
+      disk=/dev/dm-0
+      $BB mkdir -p /dev/pts /tmp/pty || abort_scenario pty_dir
+      $BB mount -t devpts devpts /dev/pts || abort_scenario pty_mount
+      (cd /tmp/pty && exec /session-witness) & PTY_PID=$!
+      pty_phase ready
+      bounded 5 /cache-fixture between-reads
+      offer_rc=$?
+      [ "$offer_rc" = 0 ] || abort_scenario "between_reads_$offer_rc"
+      log "gate_s22_between_reads=PASS"
+      dm_mode=$($BB sed -n 's/.*ktest.dm=\([a-z]*\).*/\1/p' /proc/cmdline)
+      log "s22_mode=$dm_mode"
+      if [ "$dm_mode" = fixture ]; then
+        /cache-fixture worker & PEER_PID=$!
+        $BB sleep 1
+        /cache-fixture check || abort_scenario direct_bytes
+        state=$(/dmsetup status rs)
+        log "dm_state=$state"
+        case "$state" in
+          *"online=1 hits=1 fallbacks=3 misses=1 rejected=1 expired=1 invalidated=0 "*) log "gate_s22_dispositions=PASS" ;;
+          *) abort_scenario cache_paths ;;
+        esac
+        $BB kill -STOP "$PEER_PID" || abort_scenario stop_failed
+        $BB sleep 1
+        $BB grep -q '^State:[[:space:]]*T' "/proc/$PEER_PID/status" || abort_scenario stop_unproven
+        bounded 3 /cache-fixture stalled || abort_scenario offline_bytes
+        pty_phase prepared
+        $BB kill -CONT "$PEER_PID" || abort_scenario resume_failed
+        log "gate_s22_stalled=PASS"
+      else
+        start_dm_worker
+        $BB sleep 1
+        /cache-fixture check || abort_scenario initial_bytes
+        state=$(/dmsetup status rs)
+        case "$state" in *"online=1 hits=4 "*) ;; *) abort_scenario initial_hits ;; esac
+        log "gate_s22_initial_rust=PASS hits=4"
+        pty_phase prepared
+      fi
+    fi
+    $BB mkswap "$disk" >/dev/null || abort_scenario disk_format_failed
+    $BB swapon "$disk" || abort_scenario disk_swap_failed
+    [ "$SCENARIO" != s21 ] || start_peer
+    arm_pressure
+    occupied=$(swap_used_kb)
+    [ "$occupied" -gt 0 ] || abort_scenario disk_not_occupied
+    log "${SCENARIO}_occupied_kib=$occupied"
+    pty_phase occupied
+    if [ "$dm_mode" = steady ]; then
+      pty_phase transition
+      $BB sleep 1
+      $BB kill -0 "$PEER_PID" || abort_scenario steady_worker_lost
+      state=$(/dmsetup status rs)
+      case "$state" in *"online=1 hits="*) ;; *) abort_scenario steady_offline ;; esac
+      remaining=$(swap_used_kb)
+      [ "$remaining" -gt 0 ] || abort_scenario steady_unoccupied
+      log "gate_s22_steady=PASS occupied_kib=$remaining"
+      pty_phase active
+    else
+      $BB kill -9 "$PEER_PID" || abort_scenario fault_not_injected
+      wait "$PEER_PID"
+      [ "$?" = 137 ] && [ -z "$(daemon_pids)" ] || abort_scenario peer_death_unproven
+      if [ "$SCENARIO" = s22 ]; then
+        # Reopen only the optional channel. Never write test data directly
+        # to a live swap device. Existing slots must survive a cold worker.
+        state=$(/dmsetup status rs)
+        case "$state" in *"online=0 hits="*) ;; *) abort_scenario cache_not_offline ;; esac
+        pty_phase transition
+        if [ -x /dm-worker ]; then
+          start_dm_worker
+        else
+          /cache-fixture worker & PEER_PID=$!
+        fi
+        $BB sleep 1
+        state=$(/dmsetup status rs)
+        case "$state" in *"online=1 hits="*) ;; *) abort_scenario replacement_not_online ;; esac
+        remaining=$(swap_used_kb)
+        [ "$remaining" -gt 0 ] || abort_scenario replacement_unoccupied
+        log "gate_s22_occupied_reopen=PASS occupied_kib=$remaining"
+        pty_phase active
+      fi
+    fi
+    before=$($BB awk '{print $3}' "/sys/block/$origin_disk/stat")
+    echo max > /sys/fs/cgroup/hog/memory.high || abort_scenario high_release_failed
+    echo max > /sys/fs/cgroup/hog/memory.max || abort_scenario max_release_failed
+    timed_drain 90 $BB swapoff "$disk"
+    disk_rc=$?
+    # Keep the witness running across the serial report, but distinguish
+    # the swapoff interval from console serialization and verification.
+    [ "$disk_rc" != 0 ] || pty_phase drained
+    $BB cat /tmp/drain.progress
+    [ "$disk_rc" = 0 ] || abort_scenario disk_drain_failed
+    after=$($BB awk '{print $3}' "/sys/block/$origin_disk/stat")
+    [ "$after" -gt "$before" ] || abort_scenario disk_reads_missing
+    [ "$($BB wc -l </proc/swaps)" = 1 ] || abort_scenario disk_still_active
+    log "gate_${SCENARIO}_independent=PASS read_sectors=$((after-before))"
+    pty_phase reported
+    if [ "$SCENARIO" = s22 ]; then
+      # Direct probes are safe again after proving swap absence.
+      if [ -x /dm-worker ]; then
+        # Sleep beyond the isolated worker's 30-second frame deadline.
+        $BB sleep 32 || abort_scenario idle_wait_failed
+        log "s22_idle_seconds=32"
+      fi
+      state=$(/dmsetup status rs)
+      case "$state" in *"online=1 hits="*) ;; *) abort_scenario replacement_lost ;; esac
+      log "dm_before_probe=$state"
+      hits=${state#*hits=}
+      hits=${hits%% *}
+      /cache-fixture check || abort_scenario replacement_bytes
+      state=$(/dmsetup status rs)
+      log "dm_replacement_state=$state previous_hits=$hits"
+      if [ -x /dm-worker ]; then
+        case "$state" in *"online=1 hits=$((hits+4)) "*) ;; *) abort_scenario rust_cache_hit_count ;; esac
+        log "gate_s22_rust_ipc=PASS hits=4"
+      else
+        case "$state" in *"online=1 hits=$((hits+1)) "*) ;; *) abort_scenario replacement_no_hit ;; esac
+      fi
+      $BB kill -TERM "$PEER_PID" || abort_scenario replacement_stop
+      wait "$PEER_PID"
+      [ "$?" = 143 ] || abort_scenario replacement_exit
+      [ "$dm_mode" = steady ] || log "gate_s22_replaced=PASS"
+      /dmsetup remove rs --noudevsync || abort_scenario target_remove
+      $BB rmmod dm_ramshared || abort_scenario module_unload
+      [ ! -e /sys/block/dm-0 ] && [ ! -d /sys/module/dm_ramshared ] || abort_scenario target_still_present
+      log "gate_s22_removed=PASS"
+    fi
+    verify_hog "${SCENARIO}_drain_integrity" || abort_scenario disk_data_integrity_failed
+    if [ "$SCENARIO" = s22 ]; then
+      pty_phase verified
+      wait "$PTY_PID" || abort_scenario pty_exit
+    fi
     ;;
   s16|s17|s18)
     $BB insmod /modules/virtio_blk.ko 2>/dev/null || abort_scenario emergency_disk_driver_failed
@@ -2449,6 +2758,76 @@ case " $SCENARIOS " in *" s16 "*|*" s17 "*|*" s18 "*)
   ;;
 esac
 
+# Report partial progress even when the guest deadline expired. Sector
+# counters measure device traffic; cached pages need no device read.
+# Verify each interval independently of the final success line. Serial
+# output can contain carriage returns and unrelated kernel records.
+pty_summary() {
+  awk '
+    BEGIN { split("ready prepared occupied transition active drained reported verified", names) }
+    { sub(/\r$/, "") }
+    /^KTEST pty_until=/ {
+      if ($2 != "pty_until=" names[++n] || n > 8 || NF != 5 ||
+          $3 !~ /^replies=[1-9][0-9]*$/ || $4 !~ /^gap_ms=[0-9]+$/ ||
+          $5 !~ /^late_ms=[0-9]+$/ || done) bad=1
+      replies += substr($3,9)
+      gap = substr($4,8)+0
+      late = substr($5,9)+0
+      if (gap > worst) worst=gap
+      if (late > delay) delay=late
+    }
+    /^KTEST gate_s22_pty=/ {
+      if (++done != 1 || n != 8 || NF != 6 || $2 != "gate_s22_pty=PASS" ||
+          $3 != "replies=" replies || $4 != "worst_gap_ms=" worst ||
+          $5 != "max_late_ms=" (delay+0) || $6 != "phases=8") bad=1
+    }
+    END { exit (bad || done != 1 || n != 8 || worst < 1) }
+  ' "$1"
+}
+
+drain_summary() {
+  LC_ALL=C awk -v scenario="$2" '
+    BEGIN { key_name = scenario "_progress" }
+    $1 == "KTEST" && index($2, key_name "=") == 1 {
+      sub(/\r$/, "")
+      for (key in v) delete v[key]
+      for (i = 2; i <= NF; i++) {
+        if (split($i, kv, "=") != 2 || kv[1] in v) bad = 1
+        v[kv[1]] = kv[2]
+      }
+      if (v["up"] !~ /^[0-9]+[.][0-9]+$/ || v["reads"] !~ /^[0-9]+$/ ||
+          v["sectors"] !~ /^[0-9]+$/ || v["read_ms"] !~ /^[0-9]+$/ ||
+          v["inflight"] !~ /^[0-9]+$/ || v["wait"] == "" ||
+          v["up"] + 0 < last_up || v["reads"] + 0 < last_reads ||
+          v["sectors"] + 0 < last_sectors || v["read_ms"] + 0 < last_ms ||
+          stops || (!starts && v[key_name] != "start")) bad = 1
+      last_up = v["up"] + 0; last_reads = v["reads"] + 0
+      last_sectors = v["sectors"] + 0; last_ms = v["read_ms"] + 0
+      if (v[key_name] == "start") {
+        starts++
+        t = v["up"]; r = v["reads"]; s = v["sectors"]; m = v["read_ms"]
+      } else if (v[key_name] == "end" || v[key_name] == "timeout") {
+        stops++
+        elapsed = v["up"] - t
+        reads = v["reads"] - r
+        sectors = v["sectors"] - s
+        ms = v["read_ms"] - m
+        result = v[key_name]
+      } else {
+        if (v[key_name] !~ /^[0-9]+$/ || v[key_name] + 0 != tick) bad = 1
+        tick++
+      }
+    }
+    END {
+      if (bad || starts != 1 || stops != 1 || elapsed <= 0 || reads < 0 || sectors < 0 || ms < 0) {
+        print "KTEST " scenario "_drain_summary=unavailable"
+        exit 1
+      }
+      printf "KTEST %s_drain_summary=%s elapsed_s=%.2f reads=%d read_kib=%.1f read_ms=%d\n", scenario, result, elapsed, reads, sectors / 2, ms
+      if (result != "end" || elapsed >= 90 || reads == 0 || sectors == 0) exit 1
+    }' "$1"
+}
+
 OUT=${KTEST_OUT_DIR:-/tmp/opencode/nbd-campaign}
 mkdir -p "$OUT"
 campaign_failed=0
@@ -2456,6 +2835,18 @@ for SCENARIO in $SCENARIOS; do
   echo "########## boot: $SCENARIO ##########"
   ACCEL=(); SMP=2; DRIVES=()
   [ -w /dev/kvm ] && ACCEL=(-enable-kvm -cpu host)
+  if [ "$SCENARIO" = s21 ] || [ "$SCENARIO" = s22 ]; then
+    # The target may have the complete 400 MiB in flight before swap-cache
+    # copies are reclaimed. Preserve the historical disk-only control.
+    capacity=320M
+    [ "$SCENARIO" != s22 ] || capacity=512M
+    truncate -s "$capacity" "$WORK/independent.img"
+    DRIVES=(-drive file="$WORK/independent.img",format=raw,if=virtio)
+    if [[ "$SCENARIO" = s22 && "${KTEST_DM_BUS:-virtio}" = scsi ]]; then
+      DRIVES=(-device virtio-scsi-pci,id=ctrl -drive file="$WORK/independent.img",format=raw,if=none,id=origin -device scsi-hd,bus=ctrl.0,drive=origin)
+    fi
+  fi
+  if [ "$SCENARIO" = s5 ] && [ "$S5_ACCEL" = tcg ]; then ACCEL=(); fi
   if [ "$SCENARIO" = s16 ] || [ "$SCENARIO" = s17 ] || [ "$SCENARIO" = s18 ]; then
     DRIVES=(-drive file="$WORK/s16-emergency.img",format=raw,if=virtio,cache=none)
   fi
@@ -2482,16 +2873,26 @@ for SCENARIO in $SCENARIOS; do
   if [ "$SCENARIO" = "s7" ] || [ "$SCENARIO" = "s9" ] || [ "$SCENARIO" = "s10" ] || [ "$SCENARIO" = "s11" ] || [ "$SCENARIO" = "s12" ]; then BOOT_TIMEOUT=900; fi
   [ "$SCENARIO" != s12 ] || BOOT_TIMEOUT=240
   BACKING_ARG=""
+  if [ "$SCENARIO" = s22 ]; then BACKING_ARG=" ktest.bus=${KTEST_DM_BUS:-virtio} ktest.dm=${KTEST_DM_MODE:-fixture}"; fi
   if [ "$SCENARIO" = "s9" ]; then BACKING_ARG=" ktest.backing=${KTEST_S9_BACKING:-/dev/nbd0}"; fi
   qemu_rc=0
+  serial="$OUT/serial-$SCENARIO.log"
+  if [ "$SCENARIO" = s5 ]; then
+    BACKING_ARG=" ktest.connections=$S5_CONNECTIONS"
+  fi
+  if [ "$SCENARIO" = s2 ] || [ "$SCENARIO" = s5 ] || [ "$SCENARIO" = s21 ] || [ "$SCENARIO" = s22 ]; then
+    # A serial port can issue one host write per character on a shared mount.
+    serial="$WORK/serial-$SCENARIO.log"
+  fi
   timeout --kill-after=5s "$BOOT_TIMEOUT" qemu-system-x86_64 "${ACCEL[@]}" -m "$GUEST_MEMORY" -smp "$SMP" -nographic -no-reboot \
     -kernel "$BZ" -initrd "$WORK/initramfs.gz" "${DRIVES[@]}" \
     -append "console=ttyS0 panic=1 rdinit=/init loglevel=7 cgroup_enable=memory cgroup_no_v1=all ktest.scenario=$SCENARIO$BACKING_ARG" \
-    > "$OUT/serial-$SCENARIO.log" 2>&1 || qemu_rc=$?
+    </dev/null > "$serial" 2>&1 || qemu_rc=$?
+  if [ "$serial" != "$OUT/serial-$SCENARIO.log" ]; then cp "$serial" "$OUT/serial-$SCENARIO.log"; fi
   echo "KTEST qemu_exit=$qemu_rc"
   grep -E "^KTEST|=====KTEST" "$OUT/serial-$SCENARIO.log" || echo "KTEST no output captured"
   case "$SCENARIO" in
-    s1|s2|s3|s4|s5|s12|s13|s14|s15|s16|s17|s18|s19|s20)
+    s1|s2|s3|s4|s5|s12|s13|s14|s15|s16|s17|s18|s19|s20|s21|s22)
       if [ "$qemu_rc" -ne 0 ] || ! grep -Eq "^KTEST scenario_done=$SCENARIO[[:space:]]*$" "$OUT/serial-$SCENARIO.log" ||
          grep -q '^KTEST scenario_failed=' "$OUT/serial-$SCENARIO.log" ||
          grep -q '^KTEST gate_.*=FAIL' "$OUT/serial-$SCENARIO.log"; then
@@ -2504,8 +2905,53 @@ for SCENARIO in $SCENARIOS; do
       if [ "$SCENARIO" = s3 ] && ! grep -Eq '^KTEST gate_peer_stall_integrity=PASS([[:space:]]|$)' "$OUT/serial-$SCENARIO.log"; then
         campaign_failed=1
       fi
-      if [ "$SCENARIO" = s5 ] && ! grep -Eq '^KTEST gate_s5_drain_integrity=PASS bytes=419430400 mismatches=0[[:space:]]*$' "$OUT/serial-$SCENARIO.log"; then
-        campaign_failed=1
+      if [ "$SCENARIO" = s5 ] || [ "$SCENARIO" = s21 ] || [ "$SCENARIO" = s22 ]; then
+        if ! drain_summary "$serial" "$SCENARIO" ||
+           ! grep -Eq "^KTEST ${SCENARIO}_occupied_kib=[1-9][0-9]*[[:space:]]*$" "$serial" ||
+           ! grep -Eq "^KTEST gate_${SCENARIO}_child=PASS bytes=419430400 mismatches=0[[:space:]]*$" "$serial" ||
+           ! grep -Eq "^KTEST gate_${SCENARIO}_drain_integrity=PASS bytes=419430400 mismatches=0[[:space:]]*$" "$serial" ||
+           grep -Eq 'I/O error|error on swap-device|MCE: Killing|SIGBUS|Kernel panic|BUG:|Oops:|oom-kill:' "$serial"; then
+          campaign_failed=1
+        fi
+      fi
+      if [ "$SCENARIO" = s21 ] || [ "$SCENARIO" = s22 ]; then
+        grep -Eq "^KTEST gate_${SCENARIO}_independent=PASS read_sectors=[1-9][0-9]*[[:space:]]*$" "$serial" || campaign_failed=1
+      fi
+      if [ "$SCENARIO" = s22 ]; then
+        expected_disk=vda
+        [[ "${KTEST_DM_BUS:-virtio}" != scsi ]] || expected_disk=sda
+        grep -Eq "^KTEST s22_origin=$expected_disk[[:space:]]*$" "$serial" || campaign_failed=1
+        if [[ -n "${KTEST_DM_WORKER:-}" ]]; then
+          grep -Eq '^KTEST s22_idle_seconds=32[[:space:]]*$' "$serial" || campaign_failed=1
+          grep -Eq '^KTEST gate_s22_rust_ipc=PASS hits=4[[:space:]]*$' "$serial" || campaign_failed=1
+        fi
+        mode=${KTEST_DM_MODE:-fixture}
+        grep -Eq "^KTEST s22_mode=$mode[[:space:]]*$" "$serial" || campaign_failed=1
+        if [[ "$mode" == steady ]]; then
+          grep -Eq '^KTEST gate_s22_steady=PASS occupied_kib=[1-9][0-9]*[[:space:]]*$' "$serial" || campaign_failed=1
+          if grep -Eq '^KTEST gate_s22_(occupied_reopen|replaced)=' "$serial"; then campaign_failed=1; fi
+        else
+          grep -Eq '^KTEST gate_s22_occupied_reopen=PASS occupied_kib=[1-9][0-9]*[[:space:]]*$' "$serial" || campaign_failed=1
+          grep -Eq '^KTEST gate_s22_replaced=PASS[[:space:]]*$' "$serial" || campaign_failed=1
+        fi
+        if [[ "$mode" == fixture ]]; then
+          grep -Eq '^KTEST gate_s22_stalled=PASS[[:space:]]*$' "$serial" || campaign_failed=1
+          grep -Eq '^KTEST gate_s22_dispositions=PASS[[:space:]]*$' "$serial" || campaign_failed=1
+          grep -Eq '^KTEST gate_s22_late_reply=PASS[[:space:]]*$' "$serial" || campaign_failed=1
+        else
+          grep -Eq '^KTEST gate_s22_initial_rust=PASS hits=4[[:space:]]*$' "$serial" || campaign_failed=1
+        fi
+        grep -Eq '^KTEST gate_s22_removed=PASS[[:space:]]*$' "$serial" || campaign_failed=1
+        grep -Eq '^KTEST gate_s22_between_reads=PASS[[:space:]]*$' "$serial" || campaign_failed=1
+        pty_summary "$serial" || campaign_failed=1
+      fi
+      if [ "$SCENARIO" = s5 ]; then
+        if [ "$(grep -Ec "^KTEST s5_queues=$S5_CONNECTIONS[[:space:]]*$" "$serial")" -ne 2 ] ||
+           ! grep -q '^KTEST s5_swapoff_clean_rc=0 ' "$serial" ||
+           ! grep -Eq '^KTEST s5_rows_after_clean_swapoff=0[[:space:]]*$' "$serial" ||
+           ! grep -q '^KTEST gate_reconnect=PASS ' "$serial"; then
+          campaign_failed=1
+        fi
       fi
       if [ "$SCENARIO" = s16 ] || [ "$SCENARIO" = s17 ] || [ "$SCENARIO" = s18 ]; then
         if ! grep -Eq "^KTEST ${SCENARIO}_emergency_used_kb=[1-9][0-9]*[[:space:]]*$" "$OUT/serial-$SCENARIO.log" ||

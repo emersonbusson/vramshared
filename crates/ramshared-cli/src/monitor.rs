@@ -45,6 +45,7 @@ use std::collections::BTreeMap;
 
 mod classify;
 mod compact;
+mod continuity;
 mod dashboard;
 mod gpu_activity;
 mod i18n;
@@ -253,10 +254,27 @@ impl fmt::Display for MonitorError {
 }
 
 pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, MonitorError> {
+    Ok(collect_local(
+        benchmark_evidence,
+        Some(read_external_status()?),
+    ))
+}
+
+type ExternalStatus = (Map<String, Value>, Option<u64>);
+
+fn read_external_status() -> Result<ExternalStatus, MonitorError> {
     let status_json =
         cascade::status_json_document().map_err(|error| MonitorError::Io(error.to_string()))?;
     let status_map = serde_json::from_str::<Map<String, Value>>(&status_json)
         .map_err(|error| MonitorError::Json(error.to_string()))?;
+    Ok((status_map, query_unit_startup_ms()))
+}
+
+fn collect_local(benchmark_evidence: &Path, status: Option<ExternalStatus>) -> Observation {
+    let missing = status.is_none();
+    let (mut status_map, startup_ms) = status.unwrap_or_default();
+    let epoch_ms = unix_epoch_ms();
+    let started = Instant::now();
     let osrelease = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let memory_scope = detect_memory_scope(
         &osrelease,
@@ -292,7 +310,10 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
     let gpu = gpu_observation_from_status(&status_map);
     let mut control_plane = parse_memory_pressure(&pressure);
     let mem = parse_meminfo(&meminfo);
-    let errors = measurement_errors(control_plane.memory_psi_available, &mem);
+    let mut errors = measurement_errors(control_plane.memory_psi_available, &mem);
+    if missing {
+        errors.push("cascade_status_unavailable".into());
+    }
     let (swap_in_pages, swap_out_pages, pgfault_total, pgmajfault_total) = parse_vmstat(&vmstat);
     let (zram_io, vram_io, disk_io, swap_read_bytes, swap_write_bytes, tier_io_source) =
         collect_per_tier_io(
@@ -313,7 +334,7 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
     control_plane.pgfault_total = pgfault_total;
     control_plane.pgmajfault_total = pgmajfault_total;
     control_plane.uptime_seconds = parse_uptime_seconds(&uptime);
-    control_plane.boot_tier_latency_ms = query_unit_startup_ms();
+    control_plane.boot_tier_latency_ms = startup_ms;
     control_plane.memory_events = parse_memory_events(&events);
     control_plane.active_scopes =
         count_scope_dirs(Path::new("/sys/fs/cgroup/ramshared-workloads.slice"));
@@ -341,10 +362,11 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
     let zram_cpu =
         observations::collect_zram_cpu_observation(Path::new("/sys/block"), &tier_devices.zram);
 
-    Ok(Observation {
+    observations::publish_live_faults(&mut status_map, epoch_ms);
+    Observation {
         status: status_map.into_iter().collect(),
-        epoch_ms: unix_epoch_ms(),
-        sample_age_ms: 0,
+        epoch_ms,
+        sample_age_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         memory_scope,
         mem,
         cgroup_memory: collect_cgroup_memory(Path::new("/sys/fs/cgroup")),
@@ -361,7 +383,7 @@ pub fn collect_observation(benchmark_evidence: &Path) -> Result<Observation, Mon
         operation_progress: crate::operation_progress::read_live_operation_progress(),
         top_processes,
         errors,
-    })
+    }
 }
 
 fn mark_observation_refresh_failed(observation: &mut Observation, age: Duration) {

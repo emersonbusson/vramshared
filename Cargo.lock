@@ -1060,6 +1060,7 @@ version = "1.0.9"
 dependencies = [
  "libc",
  "ramshared-vram",
+ "rustix",
 ]
 
 [[package]]

@@ -45,10 +45,14 @@ fn demote_drain_state(observation: &Observation) -> Option<(Option<&str>, Option
         return None;
     }
     let reason = demote.get("last_reason").and_then(|v| v.as_str());
-    let cached_bytes = observation
-        .capacity_u64("vram_cached_kib")
-        .map(|kib| kib.saturating_mul(KIB));
-    Some((reason, cached_bytes))
+    // The cache is a read-through copy. Only swap occupancy belongs here.
+    let swap_bytes = observation
+        .value("tiers")
+        .and_then(|tiers| tiers.get("vram"))
+        .filter(|tier| tier["present"].as_bool() == Some(true))
+        .and_then(|tier| tier["used_kib"].as_u64())
+        .and_then(|kib| kib.checked_mul(KIB));
+    Some((reason, swap_bytes))
 }
 
 fn cache_starting_active(observation: &Observation) -> bool {
@@ -170,6 +174,31 @@ pub(super) fn build_operation_banner(
             " {} ",
             dashboard_phrase(language, DashboardPhrase::OperationBannerTitle)
         );
+        if reason == Some("PeerClosed") {
+            let absent = observation
+                .value("tiers")
+                .is_some_and(|tiers| tiers["vram"]["present"].as_bool() == Some(false));
+            return Some(OperationBannerContent {
+                title,
+                primary_line: super::pick(
+                    language,
+                    " NBD connection lost · PeerClosed",
+                    " Conexão NBD perdida · PeerClosed",
+                )
+                .into(),
+                secondary_line: if absent {
+                    super::pick(
+                        language,
+                        " Tier absent from swap · cleanup pending",
+                        " Tier fora do swap · limpeza pendente",
+                    )
+                } else {
+                    dashboard_phrase(language, DashboardPhrase::SwapUncertain)
+                }
+                .into(),
+                border_color: Color::Red,
+            });
+        }
         let headline = dashboard_phrase(language, DashboardPhrase::DemoteInProgress);
         let reason_txt = reason
             .map(|r| reason_label(language, r))
@@ -308,6 +337,42 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn lost_peer_is_not_a_copy_or_completed_release() {
+        let mut obs = sample_observation();
+        obs.status.insert(
+            "demote".into(),
+            json!({"in_progress":true,"last_reason":"PeerClosed"}),
+        );
+        obs.status
+            .insert("capacity".into(), json!({"vram_cached_kib":999}));
+        let summary = active_action_summary(&obs, Language::En).unwrap();
+        assert!(summary.contains("connection lost") && summary.contains("unconfirmed"));
+        assert!(!summary.contains("999"));
+        obs.status
+            .insert("tiers".into(), json!({"vram":{"present":false}}));
+        assert!(
+            active_action_summary(&obs, Language::PtBr)
+                .unwrap()
+                .contains("limpeza pendente")
+        );
+        obs.status.insert(
+            "demote".into(),
+            json!({"in_progress":false,"last_reason":"PeerClosed"}),
+        );
+        assert!(!has_active_operation(&obs));
+        obs.status.insert(
+            "demote".into(),
+            json!({"in_progress":true,"last_reason":"Shutdown"}),
+        );
+        obs.status.insert(
+            "tiers".into(),
+            json!({"vram":{"present":true,"used_kib":128}}),
+        );
+        let summary = active_action_summary(&obs, Language::En).unwrap();
+        assert!(summary.contains("128.0 KiB") && !summary.contains("999"));
     }
 
     #[test]
@@ -501,8 +566,8 @@ mod tests {
             .expect("draw en demote");
         let text_en = buffer_text(&terminal);
         assert!(text_en.contains("ACTIVE OPERATION"));
-        assert!(text_en.contains("Draining VRAM cache to SSD"));
-        assert!(text_en.contains("remaining"));
+        assert!(text_en.contains("Releasing managed swap"));
+        assert!(!text_en.contains("remaining"));
 
         // Verify compressed GPU cache panel & 3-tier VRAM/NBD row on main screen.
         obs.status.insert("cache_state".into(), json!("ACTIVE"));
@@ -556,13 +621,14 @@ mod tests {
             .expect("draw en compressed cache");
         let text_cache = buffer_text(&terminal);
         assert!(text_cache.contains("NBD 140.0 MiB / 4.0 GiB"));
-        assert!(text_cache.contains("GPU CUDA/PTX LZ4"));
+        assert!(text_cache.contains("GPU LZ4"));
+        assert!(!text_cache.contains("CUDA"));
         assert!(text_cache.contains("40.16:1"));
         assert!(text_cache.contains("78% (176)"));
-        assert!(text_cache.contains("GPU writes  118524"));
+        assert!(text_cache.contains("origin writes  118524"));
 
         // Verify Details screen renders real dynamic target without hardcoded 4 GiB / 33 MiB,
-        // and Help/Glossary clarifies zram 1:1 pages and GPU CUDA/PTX LZ4.
+        // and Help/Glossary clarifies zram 1:1 pages and GPU LZ4.
         obs.status.insert(
             "capacity".into(),
             json!({
@@ -595,7 +661,7 @@ mod tests {
             .expect("draw pt-br glossary");
         let text_help = buffer_text(&terminal);
         assert!(text_help.contains("págs 1:1"), "{text_help}");
-        assert!(text_help.contains("CUDA PTX LZ4"), "{text_help}");
+        assert!(text_help.contains("GPU LZ4"), "{text_help}");
 
         // Verify idle codec-ready state avoids misleading "not measured" phrasing.
         obs.status.insert(
