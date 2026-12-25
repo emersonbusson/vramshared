@@ -454,7 +454,7 @@ pub(crate) fn write_usage(stderr: &mut dyn Write) {
     );
     line(
         stderr,
-        "      --accept-wsl2-nbd       arm NBD-backed swap on WSL2 (opt-in; a peer failure can SIGBUS pages on the tier)",
+        "      --accept-wsl2-nbd       legacy option, cannot enable unqualified WSL NBD swap",
     );
     line(
         stderr,

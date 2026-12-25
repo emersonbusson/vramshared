@@ -247,6 +247,10 @@ fn run_selected_worker_with(
 pub(crate) fn run_isolated_gpu_worker_entry(
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Prevent Linux kernel direct reclaim from recursing back into `/dev/nbd0`
+    // while `ramsharedd` waits synchronously on a cache read reply.
+    let _ = crate::memory_lock::enable_anti_deadlock_io_flusher();
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-900");
     let mut host = ProductionGpuWorkerEntryHost;
     run_isolated_gpu_worker_entry_with(args, &mut host)
 }

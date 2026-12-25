@@ -10,6 +10,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::io::Cursor;
 
+#[derive(Debug)]
 pub(in crate::cascade::cascade_io) struct FakeNetlinkTransport {
     family_id: Result<u16, CascadeError>,
     replies: VecDeque<Result<Vec<u8>, CascadeError>>,
@@ -322,7 +323,7 @@ fn replace_peer_socket_over_unix_pair_validates_size_and_attaches_fd() {
     });
 
     let mut fake = FakeNetlinkTransport::with_replies(44, vec![netlink_error_msg(9, 0)]);
-    let export = replace_peer_socket_with(
+    let export = prepare_peer_socket_with(
         &mut fake,
         9,
         "/dev/nbd0",
@@ -334,6 +335,8 @@ fn replace_peer_socket_over_unix_pair_validates_size_and_attaches_fd() {
             backend_identifier: Some("origin-id"),
         },
     )
+    .unwrap()
+    .submit()
     .unwrap();
     assert_eq!(export.size_bytes, 16 * 1024 * 1024);
     assert_eq!(fake.sent.len(), 1);
@@ -356,7 +359,7 @@ fn replace_peer_socket_over_unix_pair_validates_size_and_attaches_fd() {
             let _ = conn.write_all(&reply);
         });
         let mut fake2 = FakeNetlinkTransport::with_replies(44, vec![netlink_error_msg(10, 0)]);
-        let err = replace_peer_socket_with(
+        let err = prepare_peer_socket_with(
             &mut fake2,
             10,
             "/dev/nbd0",
@@ -394,4 +397,184 @@ fn wire_error_and_kernel_family_probe_paths() {
     if let Ok(mut real) = KernelNbdNetlink::open() {
         let _ = real.resolve_family_id();
     }
+}
+
+struct FailingWriteStream {
+    reader: Cursor<Vec<u8>>,
+    fail_on_write: usize,
+    writes: usize,
+}
+
+impl Read for FailingWriteStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+impl Write for FailingWriteStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        if self.writes >= self.fail_on_write {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated broken pipe",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn netlink_builder_overflows_ignored_frames_and_stream_eof_refusals_fail_closed() {
+    // 1. Attribute and nested-attribute u16 overflows fail closed.
+    let mut builder = NlMsgBuilder::new(GENL_ID_CTRL, NLM_F_REQUEST, 1, CTRL_CMD_GETFAMILY, 1);
+    let oversized = vec![0u8; usize::from(u16::MAX)];
+    assert!(builder.push_attr(1, &oversized).is_err());
+    let mut nested = NlMsgBuilder::new(GENL_ID_CTRL, NLM_F_REQUEST, 1, CTRL_CMD_GETFAMILY, 1);
+    let half = vec![0u8; 40_000];
+    assert!(
+        nested
+            .push_nested(1, |inner| {
+                inner.push_attr(1, &half)?;
+                inner.push_attr(2, &half)
+            })
+            .is_err()
+    );
+
+    // 2. Truncated netlink message headers fail closed (`len < NLMSG_HDRLEN` and `len > bytes.len()`).
+    let mut short_hdr = [0u8; 16];
+    short_hdr[0..4].copy_from_slice(&8u32.to_ne_bytes());
+    assert!(parse_nlmsgs(&short_hdr).is_err());
+    let mut long_hdr = [0u8; 16];
+    long_hdr[0..4].copy_from_slice(&64u32.to_ne_bytes());
+    assert!(parse_nlmsgs(&long_hdr).is_err());
+
+    // 3. `parse_get_family_id` skips NLMSG_ERROR(0), short GENL headers, and unrelated attributes.
+    let mut short_genl = vec![0u8; align4(NLMSG_HDRLEN + 2)];
+    let short_genl_len = (NLMSG_HDRLEN + 2) as u32;
+    short_genl[0..4].copy_from_slice(&short_genl_len.to_ne_bytes());
+    short_genl[4..6].copy_from_slice(&GENL_ID_CTRL.to_ne_bytes());
+    short_genl[8..12].copy_from_slice(&21u32.to_ne_bytes());
+
+    let mut unrelated = NlMsgBuilder::new(GENL_ID_CTRL, 0, 21, CTRL_CMD_GETFAMILY, 1);
+    unrelated.push_attr(99, &7u16.to_ne_bytes()).unwrap();
+    let mut valid_family = NlMsgBuilder::new(GENL_ID_CTRL, 0, 21, CTRL_CMD_GETFAMILY, 1);
+    valid_family
+        .push_attr(CTRL_ATTR_FAMILY_ID, &55u16.to_ne_bytes())
+        .unwrap();
+
+    let mut combined_family = Vec::new();
+    combined_family.extend_from_slice(&netlink_error_msg(21, 0));
+    combined_family.extend_from_slice(&short_genl);
+    combined_family.extend_from_slice(&unrelated.finish().unwrap());
+    combined_family.extend_from_slice(&valid_family.finish().unwrap());
+    assert_eq!(parse_get_family_id(&combined_family, 21).unwrap(), 55);
+
+    // 4. `parse_nbd_status_response` skips wrong seq, NLMSG_ERROR(0), NLMSG_DONE, unrelated attrs/items/fields.
+    let mut done_msg = vec![0u8; NLMSG_HDRLEN];
+    done_msg[0..4].copy_from_slice(&(NLMSG_HDRLEN as u32).to_ne_bytes());
+    done_msg[4..6].copy_from_slice(&NLMSG_DONE.to_ne_bytes());
+    done_msg[8..12].copy_from_slice(&31u32.to_ne_bytes());
+
+    let mut rich_status = NlMsgBuilder::new(55, 0, 31, NBD_CMD_STATUS, NBD_GENL_VERSION);
+    rich_status.push_attr(99, &[1, 2, 3, 4]).unwrap();
+    rich_status
+        .push_nested(NBD_ATTR_DEVICE_LIST, |list| {
+            list.push_attr(88, &[0u8; 4])?;
+            list.push_nested(NBD_DEVICE_ITEM, |item| {
+                item.push_attr(77, &[9u8; 4])?;
+                item.push_attr(NBD_DEVICE_INDEX, &2u32.to_ne_bytes())?;
+                item.push_attr(NBD_DEVICE_CONNECTED, &[1u8])
+            })
+        })
+        .unwrap();
+
+    let mut combined_status = Vec::new();
+    combined_status.extend_from_slice(&netlink_error_msg(999, 0));
+    combined_status.extend_from_slice(&netlink_error_msg(31, 0));
+    combined_status.extend_from_slice(&done_msg);
+    combined_status.extend_from_slice(&rich_status.finish().unwrap());
+    assert_eq!(
+        parse_nbd_status_response(&combined_status, 31, 2).unwrap(),
+        Some(NbdDeviceStatus {
+            index: 2,
+            connected: true
+        })
+    );
+
+    // 5. Negative socket fd, wrong-seq ACK, truncated NLMSG_ERROR, and device index overflow fail closed.
+    assert!(
+        build_nbd_reconfigure_request(
+            33,
+            5,
+            &NbdReconfigureRequest {
+                index: 0,
+                socket_fds: &[-1],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    let mut trunc_ack = vec![0u8; NLMSG_HDRLEN + 2];
+    let trunc_ack_len = trunc_ack.len() as u32;
+    trunc_ack[0..4].copy_from_slice(&trunc_ack_len.to_ne_bytes());
+    trunc_ack[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+    trunc_ack[8..12].copy_from_slice(&12u32.to_ne_bytes());
+    let mut wrong_seq_then_trunc = netlink_error_msg(99, 0);
+    wrong_seq_then_trunc.extend_from_slice(&trunc_ack);
+    assert!(parse_netlink_ack(&wrong_seq_then_trunc, 12).is_err());
+    assert!(nbd_device_index("/dev/nbd99999999999999999999").is_err());
+
+    // 6. Stream EOF, broken-pipe writes, zero export size, missing Unix socket, and bad swap_dev refusal.
+    let ok_flags = NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN;
+    let full_no_zeroes = fake_handshake_bytes(
+        NBD_MAGIC_BANNER,
+        NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES,
+        8192,
+        ok_flags,
+    );
+    let full_with_zeroes =
+        fake_handshake_bytes(NBD_MAGIC_BANNER, NBD_FLAG_FIXED_NEWSTYLE, 8192, ok_flags);
+    // Truncated banner, truncated export reply, truncated 124-byte zero padding, and 0-byte export.
+    for truncated in [
+        full_no_zeroes[..8].to_vec(),
+        full_no_zeroes[..22].to_vec(),
+        full_with_zeroes[..40].to_vec(),
+        fake_handshake_bytes(
+            NBD_MAGIC_BANNER,
+            NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES,
+            0,
+            ok_flags,
+        ),
+    ] {
+        let mut s = ReadWritePair {
+            reader: Cursor::new(truncated),
+            written: Vec::new(),
+        };
+        assert!(handshake_nbd_stream(&mut s, PRODUCTION_EXPORT_NAME).is_err());
+    }
+    for fail_step in [1usize, 2usize] {
+        let mut failing = FailingWriteStream {
+            reader: Cursor::new(full_no_zeroes.clone()),
+            fail_on_write: fail_step,
+            writes: 0,
+        };
+        assert!(handshake_nbd_stream(&mut failing, PRODUCTION_EXPORT_NAME).is_err());
+    }
+
+    let missing_sock =
+        std::env::temp_dir().join(format!("ramshared-missing-nl-{}.sock", std::process::id()));
+    assert!(
+        handshake_unix_nbd_socket(
+            &missing_sock,
+            PRODUCTION_EXPORT_NAME,
+            Duration::from_millis(50)
+        )
+        .is_err()
+    );
+    assert!(arm_dead_conn_timeout("/dev/zram0", 15).is_err());
 }

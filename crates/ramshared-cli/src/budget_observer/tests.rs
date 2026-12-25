@@ -294,11 +294,17 @@ fn off_actor_owns_query_and_response_threads_until_actual_shutdown() {
     let listener = transport::bind(name.as_bytes()).unwrap();
     let lease = fixture.0.join("probe.lock");
     let guard = start_with(state, listener, move || {
-        run_queries_with(state, lease, rustix::process::geteuid().as_raw(), |held| {
-            let mut cmd = command(&report(1, unix_ms().unwrap()), true);
-            cmd.stdin(Stdio::from(held));
-            cmd
-        })
+        run_queries_with(
+            state,
+            lease,
+            rustix::process::geteuid().as_raw(),
+            || true,
+            |held| {
+                let mut cmd = command(&report(1, unix_ms().unwrap()), true);
+                cmd.stdin(Stdio::from(held));
+                cmd
+            },
+        )
     })
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -461,9 +467,13 @@ fn unprivileged_observer_entrypoints_fail_closed_and_stopped_state_refuses_resta
         .join("nested")
         .join("probe.lock");
     let handle = std::thread::spawn(move || {
-        run_queries_with(fail_state, missing_parent_lease, uid, |_held| {
-            Command::new("/bin/true")
-        });
+        run_queries_with(
+            fail_state,
+            missing_parent_lease,
+            uid,
+            || true,
+            |_held| Command::new("/bin/true"),
+        );
     });
     let deadline = Instant::now() + Duration::from_secs(2);
     while fail_state.failure.lock().unwrap().is_none() && Instant::now() < deadline {
@@ -478,9 +488,13 @@ fn unprivileged_observer_entrypoints_fail_closed_and_stopped_state_refuses_resta
     let fixture = Fixture::new();
     let panic_lease = fixture.0.join("panic-probe.lock");
     let panic_handle = std::thread::spawn(move || {
-        run_queries_with(panic_state, panic_lease, uid, |_held| -> Command {
-            panic!("simulated observer panic")
-        });
+        run_queries_with(
+            panic_state,
+            panic_lease,
+            uid,
+            || true,
+            |_held| -> Command { panic!("simulated observer panic") },
+        );
     });
     // If the lease is refused the panic hook is never reached. Stop the
     // retry loop before joining and keep the missing panic observable.
@@ -508,4 +522,131 @@ fn unprivileged_observer_entrypoints_fail_closed_and_stopped_state_refuses_resta
     );
     assert_eq!(accepted.map(|b| b.len()), Some(1));
     assert!(off_budgets_with(1_700_000_000_000, || true, |_| None).is_none());
+}
+
+#[test]
+fn emergency_suppresses_off_probe_before_lease_acquisition() {
+    let state = state();
+    let fixture = Fixture::new();
+    let lease = fixture.0.join("paused.lock");
+    *state.sample.lock().unwrap() = Some((report(1, unix_ms().unwrap()), Instant::now()));
+    assert!(state.packet().report.is_some());
+    let mut calls = 0;
+    run_queries_with(
+        state,
+        lease.clone(),
+        rustix::process::geteuid().as_raw(),
+        || {
+            calls += 1;
+            state.stop.store(true, Ordering::Release);
+            false
+        },
+        |_| unreachable!("paused observer cannot spawn"),
+    );
+    assert_eq!(calls, 1);
+    assert!(state.sample.lock().unwrap().is_none());
+    assert!(!lease.exists());
+}
+
+#[test]
+fn in_process_query_cycle_and_settle_backoff_cover_actor_edges() {
+    let fixture = Fixture::new();
+    let uid = rustix::process::geteuid().as_raw();
+    let held = ramshared_exec::inherited_lease::acquire(&fixture.0.join("cmd.lock"), uid).unwrap();
+    let probe_cmd = make_probe_command(9, held);
+    assert_eq!(probe_cmd.get_program(), "/proc/self/fd/9");
+    let probe_args: Vec<_> = probe_cmd.get_args().collect();
+    assert_eq!(probe_args, ["__gpu_budget_probe"]);
+
+    // Drop of an Observer without spawned worker handles still revokes state cleanly.
+    let idle_state = state();
+    drop(Observer {
+        state: idle_state,
+        query: None,
+        server: None,
+    });
+    assert!(idle_state.stop.load(Ordering::Acquire));
+
+    // Cover in-process positive query cycle and `Instant::now() < next` cadence sleep.
+    let live_state = state();
+    let cycle_lease = fixture.0.join("cycle.lock");
+    let worker = std::thread::spawn(move || {
+        run_queries_with(
+            live_state,
+            cycle_lease,
+            uid,
+            || true,
+            |lease_fd| {
+                let mut cmd = command(&report(1, unix_ms().unwrap()), true);
+                cmd.stdin(Stdio::from(lease_fd));
+                cmd
+            },
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while live_state.packet().report.is_none() && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    assert!(live_state.packet().report.is_some());
+    std::thread::sleep(POLL * 2);
+    live_state.stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+
+    // Cover `settle()` polling wait and `run_queries_with` `!reconcile()` backoff while exit is held.
+    let held_exit = std::sync::Arc::new(AtomicBool::new(true));
+    let held_state: &'static State<Unknown> =
+        Box::leak(Box::new(State::new(Unknown(held_exit.clone()))));
+    let _ = query_once(
+        held_state,
+        Command::new("/bin/sleep").arg("1"),
+        Instant::now(),
+        unix_ms().unwrap(),
+    );
+    let release_bg = held_exit.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(POLL * 3);
+        held_state.stop.store(true, Ordering::Release);
+        std::thread::sleep(POLL * 3);
+        release_bg.store(false, Ordering::Release);
+    });
+    run_queries_with(
+        held_state,
+        fixture.0.join("unreached.lock"),
+        uid,
+        || true,
+        |_| unreachable!("unreconciled owner must not spawn a replacement"),
+    );
+    stopper.join().unwrap();
+
+    // Cover `off_budgets_with` refusal arms: active tier, unavailable report, and mid-read flip.
+    assert!(off_budgets_with(1_700_000_000_000, || false, |_| unreachable!()).is_none());
+    let mut unavailable = report(1, 1_700_000_000_000);
+    unavailable.unavailable_reason = Some("driver offline".into());
+    assert!(
+        off_budgets_with(
+            1_700_000_000_000,
+            || true,
+            |_| Some(Packet {
+                report: Some(unavailable),
+                age_ms: 0,
+            }),
+        )
+        .is_none()
+    );
+    let checks = std::cell::Cell::new(0usize);
+    assert!(
+        off_budgets_with(
+            1_700_000_000_000,
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n == 0
+            },
+            |_| Some(Packet {
+                report: Some(report(1, 1_700_000_000_000)),
+                age_ms: 0,
+            }),
+        )
+        .is_none()
+    );
 }

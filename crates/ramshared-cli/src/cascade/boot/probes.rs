@@ -38,7 +38,9 @@ impl BootHost for SystemBootHost {
         match decision.reason {
             ramshared_tier::nbd_readiness::ReadinessReason::NotEvaluated
             | ramshared_tier::nbd_readiness::ReadinessReason::ProductOff
-            | ramshared_tier::nbd_readiness::ReadinessReason::AllGatesPass => Ok(()),
+            | ramshared_tier::nbd_readiness::ReadinessReason::AllGatesPass => {
+                super::check_boot_transport()
+            }
             ramshared_tier::nbd_readiness::ReadinessReason::Refusal(code) => {
                 Err(BootError::Identity(code))
             }

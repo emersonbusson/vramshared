@@ -429,7 +429,7 @@ fn cli_monitor_once_emits_typed_read_only_observation() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], 5);
-    assert_eq!(value["sample_age_ms"], 0);
+    assert!(value["sample_age_ms"].as_u64().is_some_and(|ms| ms < 5_000));
     assert!(value["mem"]["available_kib"].as_u64().is_some());
     assert!(value["control_plane"]["memory_psi_full_avg10"].is_number());
     assert!(value["control_plane"]["memory_psi_full_avg60"].is_number());

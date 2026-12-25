@@ -111,6 +111,16 @@ pub(crate) mod pt_br {
         "AÇÃO Rode 'ramshared menu' ou 'sudo ramshared install --plan' para configurar.";
     pub(crate) const START_ACTION: &str =
         "AÇÃO Rode 'ramshared menu' ou 'sudo systemctl start ramshared-cascade' para ativar.";
+    pub(crate) const WSL_NBD_STATUS: &str =
+        "AGORA Swap NBD desativado no WSL. Perder a conexão pode tornar páginas ilegíveis.";
+    pub(crate) const WSL_NBD_ACTION: &str =
+        "AÇÃO Confira o swap com 'swapon --show'. Mantenha os dispositivos ativos.";
+    pub(crate) const WSL_CACHE_STOPPED: &str = " Cache VRAM parado (NBD desativado no WSL)";
+    pub(crate) const MEMORY_FAULT_STATUS: &str =
+        "AGORA Processos ainda podem cair com SIGBUS após remover o swap.";
+    pub(crate) const REFUSED_STATUS: &str = "AGORA A verificação de saúde bloqueou a ativação.";
+    pub(crate) const REFUSED_ACTION: &str =
+        "AÇÃO Salve seu trabalho. Revise o log do kernel antes de reativar.";
     pub(crate) const WAIT_ACTION: &str =
         "AÇÃO Aguarde a operação terminar — pressione [q] para sair do monitor.";
     pub(crate) const CACHE_WAITING: &str = " Cache VRAM: aguardando a operação";
@@ -240,7 +250,7 @@ pub struct Text {
 }
 
 pub const EN: Text = Text {
-    host_up: "host up",
+    host_up: "OS uptime",
     overall: "Overall",
     swap: "Swap",
     cache_gpu: "GPU cache",
@@ -284,8 +294,8 @@ pub const EN: Text = Text {
     lease_lost: "lease lost",
     cache_active: "cache ACTIVE",
     capacity: "CAPACITY",
-    logical_capacity: "logical",
-    free_capacity: "free",
+    logical_capacity: "origin size",
+    free_capacity: "budget free",
     ago: "ago",
     action: "ACTION",
     nothing_critical: "Nothing critical now",
@@ -302,7 +312,7 @@ pub const EN: Text = Text {
     pressure_page: "PRESSURE",
     host_windows: "HOST WINDOWS",
     guest_psi: "GUEST WSL2 (PSI)",
-    thresholds: "limits: <1% healthy · >=2% guard · >=5% critical · >=10% emergency",
+    thresholds: "limits: <1% healthy · >=1% attention · >=2% guard · >=5% critical · >=10% emergency",
     supervisor: "supervisor",
     control_plane: "CONTROL PLANE",
     lease_deadline: "lease deadline",
@@ -313,10 +323,10 @@ pub const EN: Text = Text {
     no_spill: "the cache is not a swap tier and has no spill order",
     counters: "COUNTERS",
     glossary_text: &[
-        "zram: compressed RAM swap on CPU (lzo-rle); Tier 1 before NBD/SSD.",
+        "zram: compressed RAM swap on CPU; Tier 1 before NBD/SSD.",
         "1:1 pages: 4 KiB pages already encrypted/compressed that zram stores uncompressed (4 KiB each).",
-        "cache (VRAM): GPU CUDA PTX LZ4 compressed read-through cache over the authoritative SSD origin.",
-        "hit: read served from VRAM; origin read: cache miss served by SSD; GPU writes: batches pushed to VRAM.",
+        "cache (VRAM): GPU LZ4 compressed read-through cache over the authoritative SSD origin.",
+        "hit: read served from VRAM; origin read: cache miss served by SSD; origin writes: successful write batches before cache mirroring.",
         "RawOnly: cache stores raw bytes 1:1; no GPU codec is active.",
         "PSI: percentage of time tasks stall on memory, not % RAM used.",
         "control reserve: memory the control plane keeps free to avoid host freezes.",
@@ -329,7 +339,7 @@ pub const EN: Text = Text {
 };
 
 pub const PT: Text = Text {
-    host_up: "host ativo há",
+    host_up: "SO ativo há",
     overall: "Geral",
     swap: "Swap",
     cache_gpu: "Cache GPU",
@@ -373,8 +383,8 @@ pub const PT: Text = Text {
     lease_lost: "autorização perdida",
     cache_active: "cache ATIVO",
     capacity: "CAPACIDADE",
-    logical_capacity: "lógico",
-    free_capacity: "livre",
+    logical_capacity: "tamanho da origem",
+    free_capacity: "orçamento livre",
     ago: "atrás",
     action: "AÇÃO",
     nothing_critical: "Nada crítico agora",
@@ -391,7 +401,7 @@ pub const PT: Text = Text {
     pressure_page: "PRESSÃO",
     host_windows: "WINDOWS (host)",
     guest_psi: "GUEST WSL2 (PSI)",
-    thresholds: "limites: <1% saudável · ≥2% guarda · ≥5% crítico · ≥10% emergência",
+    thresholds: "limites: <1% saudável · ≥1% atenção · ≥2% guarda · ≥5% crítico · ≥10% emergência",
     supervisor: "supervisor",
     control_plane: "PLANO DE CONTROLE",
     lease_deadline: "prazo do lease",
@@ -402,10 +412,10 @@ pub const PT: Text = Text {
     no_spill: "o cache não é tier de swap e não tem ordem de spill",
     counters: "CONTADORES",
     glossary_text: &[
-        "zram: swap comprimido na RAM pela CPU (lzo-rle); é o Tier 1 antes de NBD/SSD.",
+        "zram: swap comprimido na RAM pela CPU; é o Tier 1 antes de NBD/SSD.",
         "págs 1:1: páginas de 4 KiB já comprimidas/aleatórias que não encolhem e ficam 1:1 (4 KiB cada) no zram.",
-        "cache (VRAM): cache comprimido na GPU (CUDA PTX LZ4) sobre a origem SSD autoritativa.",
-        "acerto: leitura servida da VRAM; na origem: cache miss lido do SSD; escritas GPU: lotes gravados na VRAM.",
+        "cache (VRAM): cache GPU LZ4 sobre a origem SSD autoritativa.",
+        "acerto: leitura servida da VRAM; na origem: cache miss lido do SSD; escritas na origem: lotes gravados antes da cópia para o cache.",
         "RawOnly: o cache guarda bytes crus 1:1; nenhum codec GPU está ativo.",
         "PSI: % do tempo em que tarefas travam por memória, não % de RAM usada.",
         "reserva do controle: memória que o plano de controle mantém livre para evitar travamentos.",
@@ -512,62 +522,27 @@ mod label_tests {
 }
 
 pub fn status_label(language: Language, raw: &str) -> String {
-    let value = match raw {
-        "READY" => match language {
-            Language::En => "READY",
-            Language::PtBr => "PRONTO",
-        },
-        "ACTIVE" => match language {
-            Language::En => "ACTIVE",
-            Language::PtBr => "ATIVO",
-        },
-        "DEGRADED" => match language {
-            Language::En => "DEGRADED",
-            Language::PtBr => "DEGRADADO",
-        },
-        "AT_RISK" | "AT RISK" => match language {
-            Language::En => "AT RISK",
-            Language::PtBr => "EM RISCO",
-        },
-        "HEALTHY" => match language {
-            Language::En => "HEALTHY",
-            Language::PtBr => "SAUDÁVEL",
-        },
-        "OFF" => match language {
-            Language::En => "OFF",
-            Language::PtBr => "DESLIGADO",
-        },
-        "BLOCKED" => match language {
-            Language::En => "BLOCKED",
-            Language::PtBr => "BLOQUEADO",
-        },
-        "UNKNOWN" => match language {
-            Language::En => "UNKNOWN",
-            Language::PtBr => "DESCONHECIDO",
-        },
-        "STALE" => match language {
-            Language::En => "STALE",
-            Language::PtBr => "DESATUALIZADO",
-        },
-        "SAFE_MODE" | "SAFE MODE" => match language {
-            Language::En => "SAFE MODE",
-            Language::PtBr => "MODO SEGURO",
-        },
-        "CRITICAL" => match language {
-            Language::En => "CRITICAL",
-            Language::PtBr => "CRÍTICO",
-        },
-        "EMERGENCY" => match language {
-            Language::En => "EMERGENCY",
-            Language::PtBr => "EMERGÊNCIA",
-        },
-        "GUARDED" => match language {
-            Language::En => "GUARDED",
-            Language::PtBr => "EM GUARDA",
-        },
-        other => other,
+    let (english, portuguese) = match raw {
+        "READY" => ("READY", "PRONTO"),
+        "ACTIVE" => ("ACTIVE", "ATIVO"),
+        "DEGRADED" => ("DEGRADED", "DEGRADADO"),
+        "AT_RISK" | "AT RISK" => ("AT RISK", "EM RISCO"),
+        "HEALTHY" => ("HEALTHY", "SAUDÁVEL"),
+        "OFF" => ("OFF", "DESLIGADO"),
+        "BLOCKED" => ("BLOCKED", "BLOQUEADO"),
+        "UNKNOWN" => ("UNKNOWN", "DESCONHECIDO"),
+        "STALE" => ("STALE", "DESATUALIZADO"),
+        "SAFE_MODE" | "SAFE MODE" => ("SAFE MODE", "MODO SEGURO"),
+        "CRITICAL" => ("CRITICAL", "CRÍTICO"),
+        "EMERGENCY" => ("EMERGENCY", "EMERGÊNCIA"),
+        "GUARDED" => ("GUARDED", "EM GUARDA"),
+        other => return other.to_owned(),
     };
-    value.to_string()
+    match language {
+        Language::En => english,
+        Language::PtBr => portuguese,
+    }
+    .to_owned()
 }
 
 pub fn reason_label(language: Language, raw: &str) -> String {
@@ -647,6 +622,7 @@ pub(super) enum DashboardPhrase {
     SampleAge,
     OperationBannerTitle,
     DemoteInProgress,
+    SwapUncertain,
     CacheStarting,
     StepLabel,
     RemainingLabel,
@@ -720,28 +696,28 @@ pub(super) fn dashboard_phrase(language: Language, phrase: DashboardPhrase) -> &
         (Language::PtBr, DashboardPhrase::HostMemoryVsPsiNote) => {
             "Memória do host não é PSI; o PSI do guest acima é separado."
         }
-        (Language::En, DashboardPhrase::CountersSummary) => {
-            "hits, origin reads, served bytes, codec errors/timeouts."
-        }
+        (Language::En, DashboardPhrase::CountersSummary) => "codec integrity / decode / timeouts",
         (Language::PtBr, DashboardPhrase::CountersSummary) => {
-            "acertos, leituras na origem, bytes servidos, erros/timeouts do codec."
+            "codec integridade / decodificação / tempo esgotado"
         }
         (Language::En, DashboardPhrase::RestartPlanHint) => {
-            "Restart: sudo ramshared down --plan (read-only headroom check)"
+            "Drain plan: sudo ramshared down --plan (read-only headroom check)"
         }
         (Language::PtBr, DashboardPhrase::RestartPlanHint) => {
-            "Reiniciar: sudo ramshared down --plan (checagem read-only de headroom)"
+            "Plano de drenagem: sudo ramshared down --plan (consulta sem alterações)"
         }
-        (Language::En, DashboardPhrase::RealTimeSpeed) => "Real-Time Speed",
-        (Language::PtBr, DashboardPhrase::RealTimeSpeed) => "Velocidade atual",
-        (Language::En, DashboardPhrase::PageFaultsRate) => "Page Faults Rate",
-        (Language::PtBr, DashboardPhrase::PageFaultsRate) => "Taxa de page faults",
+        (Language::En, DashboardPhrase::RealTimeSpeed) => "Swap I/O",
+        (Language::PtBr, DashboardPhrase::RealTimeSpeed) => "E/S de swap",
+        (Language::En, DashboardPhrase::PageFaultsRate) => "OS page faults",
+        (Language::PtBr, DashboardPhrase::PageFaultsRate) => "Faltas de página do SO",
         (Language::En, DashboardPhrase::SampleAge) => "Telemetry Sample Age",
         (Language::PtBr, DashboardPhrase::SampleAge) => "Idade da amostra",
         (Language::En, DashboardPhrase::OperationBannerTitle) => "ACTIVE OPERATION",
         (Language::PtBr, DashboardPhrase::OperationBannerTitle) => "OPERAÇÃO EM ANDAMENTO",
-        (Language::En, DashboardPhrase::DemoteInProgress) => "Draining VRAM cache to SSD",
-        (Language::PtBr, DashboardPhrase::DemoteInProgress) => "Drenando cache VRAM para SSD",
+        (Language::En, DashboardPhrase::DemoteInProgress) => "Releasing managed swap",
+        (Language::PtBr, DashboardPhrase::DemoteInProgress) => "Retirando swap gerenciado",
+        (Language::En, DashboardPhrase::SwapUncertain) => " Swap release unconfirmed · I/O risk",
+        (Language::PtBr, DashboardPhrase::SwapUncertain) => " Saída do swap incerta · risco de E/S",
         (Language::En, DashboardPhrase::CacheStarting) => "Initializing GPU cache worker",
         (Language::PtBr, DashboardPhrase::CacheStarting) => "Inicializando worker do cache GPU",
         (Language::En, DashboardPhrase::StepLabel) => "step",
@@ -752,10 +728,10 @@ pub(super) fn dashboard_phrase(language: Language, phrase: DashboardPhrase) -> &
         (Language::PtBr, DashboardPhrase::ReadLabel) => "Leitura",
         (Language::En, DashboardPhrase::WriteLabel) => "Write",
         (Language::PtBr, DashboardPhrase::WriteLabel) => "Escrita",
-        (Language::En, DashboardPhrase::BatchWrites) => "GPU writes",
-        (Language::PtBr, DashboardPhrase::BatchWrites) => "escritas GPU",
-        (Language::En, DashboardPhrase::GpuCodecName) => "GPU CUDA/PTX LZ4",
-        (Language::PtBr, DashboardPhrase::GpuCodecName) => "GPU CUDA/PTX LZ4",
+        (Language::En, DashboardPhrase::BatchWrites) => "origin writes",
+        (Language::PtBr, DashboardPhrase::BatchWrites) => "escritas na origem",
+        (Language::En, DashboardPhrase::GpuCodecName) => "GPU LZ4",
+        (Language::PtBr, DashboardPhrase::GpuCodecName) => "GPU LZ4",
         (Language::En, DashboardPhrase::SlabLabel) => "slab",
         (Language::PtBr, DashboardPhrase::SlabLabel) => "slab",
         (Language::En, DashboardPhrase::SavedLabel) => "saved",
@@ -863,6 +839,17 @@ pub(super) fn operation_phase_label(language: Language, phase: &str) -> &str {
         (Language::En, "stress_verify") => "verifying readback & GPU cache hits",
         (Language::PtBr, "stress_verify") => "validando leitura bit-exata e cache GPU",
         (_, other) => other,
+    }
+}
+
+pub(crate) fn worker_budget_status_text(language: Language, kind: u8) -> &'static str {
+    match (language, kind) {
+        (Language::En, 0) => " Worker VRAM cache: inactive (daemon off)",
+        (Language::PtBr, 0) => " Cache VRAM do worker: inativo (daemon parado)",
+        (Language::En, 1) => " Worker VRAM cache: SSD failover (cache unavailable)",
+        (Language::PtBr, 1) => " Cache VRAM do worker: failover SSD (cache indisponível)",
+        (Language::En, _) => " Worker VRAM budget: not measured",
+        (Language::PtBr, _) => " Orçamento de VRAM do worker: não medido",
     }
 }
 

@@ -51,19 +51,14 @@ pub const DISABLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// per NBD request; without this, telemetry would issue one IPC round-trip per
 /// request and compete with data frames on the shared ordered stream.
 pub const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
-/// Quiet time after a write-mirror frame before a cache read is issued again.
-///
-/// SPEC contract requirement puts mutations and reads on one ordered socket with no control
-/// lane. Write mirrors are split into 64 KiB nonblocking frames that the
-/// worker must drain sequentially; a read queued behind a burst waits for the
-/// whole backlog and can miss NFR-1's 50 ms bound, which fail-closes the
-/// cache. Promotes from the read path itself are exempt so a cold read stream
-/// can populate the cache without suppressing its own future hits.
-pub const READ_DRAIN_GRACE: Duration = Duration::from_millis(50);
-/// After consecutive write mirrors, leave a bounded interval in which writes
-/// invalidate stale entries instead of occupying the worker with new data.
-/// This gives cache reads a quiet window even under a continuous write load.
-pub const WRITE_MIRROR_PAUSE: Duration = Duration::from_millis(250);
+/// Quiet time after a write-mirror burst before reads resume.
+pub const READ_DRAIN_GRACE: Duration = Duration::from_millis(25);
+/// Write-mirror pause leaving a `50 ms` quiet window for reads/heartbeats.
+pub const WRITE_MIRROR_PAUSE: Duration = Duration::from_millis(75);
+/// Bounded byte budget per write-mirror burst (`1 MiB`, drained in `~4-12 ms`).
+pub const MAX_WRITE_MIRROR_BURST_BYTES: usize = 1024 * 1024;
+/// Bounded frame cap per write-mirror burst (`16` frames).
+pub const MAX_WRITE_MIRROR_BURST_FRAMES: u32 = 16;
 /// Quiet time after any mutation frame before a heartbeat is issued.
 ///
 /// Heartbeats are telemetry and may wait out a longer drain than a data read:
@@ -326,6 +321,8 @@ pub struct IpcCacheClient {
     /// while the worker drains a write burst.
     last_update_at: Option<Instant>,
     mirror_pause_until: Option<Instant>,
+    write_mirror_burst_bytes: usize,
+    write_mirror_burst_frames: u32,
     /// Last mutation stamp of any kind (update or promote), used to defer
     /// heartbeats while the worker drains.
     last_mutation_at: Option<Instant>,
@@ -377,6 +374,8 @@ impl IpcCacheClient {
             seq: 0,
             last_update_at: None,
             mirror_pause_until: None,
+            write_mirror_burst_bytes: 0,
+            write_mirror_burst_frames: 0,
             last_mutation_at: None,
             last_heartbeat_at: None,
             pending_frame: PendingFrameQueue::new(),
@@ -496,6 +495,8 @@ impl IpcCacheClient {
     pub(super) fn clear_unacked_mutation_window(&mut self) {
         self.unacked_promote_bytes = 0;
         self.unacked_promote_frames = 0;
+        self.write_mirror_burst_bytes = 0;
+        self.write_mirror_burst_frames = 0;
         self.last_mutation_at = None;
     }
 
@@ -524,6 +525,8 @@ impl IpcCacheClient {
         }
         if self.heartbeat_is_urgent() {
             self.mirror_pause_until = now.checked_add(WRITE_MIRROR_PAUSE);
+            self.write_mirror_burst_bytes = 0;
+            self.write_mirror_burst_frames = 0;
             return true;
         }
         if self.mirror_pause_until.is_some_and(|until| now < until) {
@@ -532,9 +535,17 @@ impl IpcCacheClient {
         self.mirror_pause_until = None;
         if self.last_update_at.is_some_and(|at| {
             now.checked_duration_since(at)
-                .is_some_and(|age| age < self.pacing.read_drain_grace)
+                .is_some_and(|age| age >= self.pacing.read_drain_grace)
         }) {
+            self.write_mirror_burst_bytes = 0;
+            self.write_mirror_burst_frames = 0;
+        }
+        if self.write_mirror_burst_bytes >= MAX_WRITE_MIRROR_BURST_BYTES
+            || self.write_mirror_burst_frames >= MAX_WRITE_MIRROR_BURST_FRAMES
+        {
             self.mirror_pause_until = now.checked_add(WRITE_MIRROR_PAUSE);
+            self.write_mirror_burst_bytes = 0;
+            self.write_mirror_burst_frames = 0;
             return self.mirror_pause_until.is_some();
         }
         false
@@ -647,6 +658,9 @@ impl IpcCacheClient {
         self.last_mutation_at = Some(now);
         if header.msg_type == MSG_UPDATE {
             self.last_update_at = Some(now);
+            self.write_mirror_burst_bytes =
+                self.write_mirror_burst_bytes.saturating_add(payload.len());
+            self.write_mirror_burst_frames = self.write_mirror_burst_frames.saturating_add(1);
         } else if header.msg_type == MSG_PROMOTE {
             self.unacked_promote_bytes = self.unacked_promote_bytes.saturating_add(frame.len());
             self.unacked_promote_frames = self.unacked_promote_frames.saturating_add(1);

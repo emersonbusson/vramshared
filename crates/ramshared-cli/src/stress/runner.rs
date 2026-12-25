@@ -33,8 +33,7 @@ use super::host::{
     read_buddyinfo_reading, read_gpu_cache_run_telemetry, read_mem_info, read_psi_full,
     read_swap_tier_capacities, read_swap_tiers, read_sysctl_min_free_kib,
     read_system_cache_status_sample, read_tier_disk_io, read_tier_disk_total_bytes,
-    reclaim_cgroup_dir_bytes, reclaim_leaf_with_retry, stress_psi_sample,
-    trigger_proactive_compaction,
+    reclaim_stress_leaf, stress_psi_sample, trigger_proactive_compaction,
 };
 use super::measure::{
     KIB_PER_MIB, ReportBuildInputs, TierDiskIoBytes, build_stress_report,
@@ -54,7 +53,7 @@ use super::{
 };
 
 pub fn run(opts: &StressOptions) -> Result<(), String> {
-    let env = SystemStressEnvironment::new(opts);
+    let env = SystemStressEnvironment::new(opts)?;
     run_with_environment(opts, &env).map(|_| ())
 }
 
@@ -161,28 +160,13 @@ impl StressEnvironment for SystemStressEnvironment {
             return;
         }
         for _ in 0..10 {
-            if self.read_psi_full().is_some_and(|p| p >= 2.2) {
-                thread::sleep(Duration::from_millis(150));
-            } else {
-                break;
-            }
-        }
-        let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        let _ = reclaim_leaf_with_retry(
-            self.isolated_cgroup_dir.as_deref(),
-            &cg,
-            std::path::Path::new("/sys/fs/cgroup"),
-            slice.len(),
-        );
-        if let Some(orig) = self.orig_cgroup_dir.as_deref() {
-            for _ in 0..6 {
-                let low_avail = self
-                    .read_mem_info()
-                    .is_some_and(|m| m.avail_kib < 5_400 * 1024);
-                let psi_ok = self.read_psi_full().is_none_or(|p| p < 2.2);
-                if !low_avail || !psi_ok || !reclaim_cgroup_dir_bytes(orig, 64 * 1024 * 1024) {
-                    break;
+            match self.read_psi_full() {
+                Some(psi) if psi < 2.2 => {
+                    reclaim_stress_leaf(self.isolated_cgroup_dir.as_deref(), slice.len());
+                    return;
                 }
+                Some(_) => thread::sleep(Duration::from_millis(150)),
+                None => return,
             }
         }
     }
@@ -232,7 +216,12 @@ fn spawn_term_watchdog(
                 if let Ok(mut guard) = chunks_watchdog.lock()
                     && !guard.is_empty()
                 {
+                    let released = guard.len();
                     guard.clear();
+                    drop(guard);
+                    eprintln!(
+                        "[stress] watchdog: heartbeat expired, released {released} chunks before verification"
+                    );
                 }
                 term_watchdog.store(true, Ordering::Relaxed);
                 break;
@@ -265,7 +254,7 @@ fn run_phase2_3_hold_cycler<E: StressEnvironment>(
                 state.max_safe_pct, planned_hold_secs
             );
             println!(
-                " (Sustained pageouts + bit-exact readback across ZRAM, GPU CUDA PTX LZ4 cache & SSD origin)"
+                " (Sustained pageouts + bit-exact readback across ZRAM, GPU LZ4 cache & SSD origin)"
             );
             println!("{}", "═".repeat(105));
         }

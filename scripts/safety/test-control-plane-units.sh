@@ -91,7 +91,17 @@ for text in \
   'TimeoutStopSec=infinity'; do
   require_text "$cascade" "$text"
 done
-# contract requirement: `boot` exits 0 after arming. Under Type=simple that exit is a stop,
+# A policy refusal cannot be repaired by repeating boot every five seconds.
+cascade_limits=$(awk '/^\[Unit\]/{inside=1;next}/^\[/{inside=0}inside' "$cascade")
+cascade_service=$(awk '/^\[Service\]/{inside=1;next}/^\[/{inside=0}inside' "$cascade")
+for key in 'StartLimitIntervalSec=300' 'StartLimitBurst=5'; do
+  grep -Fqx -- "$key" <<<"$cascade_limits" || { echo "missing cascade unit limit $key" >&2; exit 1; }
+done
+for key in 'Restart=on-failure' 'RestartPreventExitStatus=78'; do
+  grep -Fqx -- "$key" <<<"$cascade_service" || { echo "missing cascade service key $key" >&2; exit 1; }
+done
+echo 'PASS cascade_bounds_transient_starts_and_never_retries_transport_refusal'
+# Contract: `boot` exits 0 after arming. Under Type=simple that exit is a stop,
 # which runs ExecStop and disarms the cascade it just armed.
 if grep -Eq '^Type=simple$' "$cascade"; then
   printf 'cascade unit must not be Type=simple: boot is a one-shot armer\n' >&2; exit 1
@@ -198,6 +208,10 @@ for file in "$cron_template"; do
     printf 'heavy unit lacks boot-bound resume lease gate: %s\n' "$file" >&2; exit 1;
   }
 done
+if grep -Eq '^Before=.*(docker|containerd|cron)\.service' "$host_gate_unit"; then
+  echo 'optional tier preparation must not delay independent workloads' >&2
+  exit 1
+fi
 require_text "$host_gate_unit" 'Slice=ramshared-control.slice'
 require_text "$host_gate_unit" 'Wants=ramshared-cascade-health.service'
 require_text "$host_gate_unit" 'After=local-fs.target ramshared-cascade-health.service'
@@ -205,7 +219,7 @@ require_text "$host_gate_unit" 'After=local-fs.target ramshared-cascade-health.s
 # any best-effort preparation. The gate still runs after a failed preparation.
 start_prefix="ExecStart=/bin/sh -ec '"
 host_gate_start=$(grep -F "$start_prefix" "$host_gate_unit")
-require_text "$host_gate_unit" "${start_prefix}/opt/ramshared/current/scripts/safety/hardware-health.sh; /opt/ramshared/current/bin/ramshared ensure-origin || :; /opt/ramshared/current/bin/ramshared ensure-guardian || :; exec /opt/ramshared/current/scripts/safety/ramshared-host-gate.sh'"
+require_text "$host_gate_unit" "${start_prefix}/bin/rm -f -- /run/ramshared/host-resume-lease.json; /opt/ramshared/current/scripts/safety/hardware-health.sh; /opt/ramshared/current/bin/ramshared check-boot-transport; /opt/ramshared/current/bin/ramshared ensure-origin || :; /opt/ramshared/current/bin/ramshared ensure-guardian || :; exec /opt/ramshared/current/scripts/safety/ramshared-host-gate.sh'"
 if grep -Eq '^(ExecStartPre|ExecCondition)=' "$host_gate_unit"; then
   printf 'host-gate preparation must run in the main process after classification\n' >&2
   exit 1
@@ -300,6 +314,7 @@ SH
 cat >"$fixture_release/bin/ramshared" <<'SH'
 #!/bin/sh
 printf '%s\n' "$1"
+if [ "$1" = check-boot-transport ]; then exit "${HOST_GATE_TEST_TRANSPORT_EXIT:-0}"; fi
 exit 1
 SH
 cat >"$fixture_release/scripts/safety/ramshared-host-gate.sh" <<'SH'
@@ -311,12 +326,26 @@ chmod +x "$fixture_release/scripts/safety/"*.sh "$fixture_release/bin/ramshared"
 start_body=${host_gate_start#"$start_prefix"}
 start_body=${start_body%\'}
 start_body=${start_body//\/opt\/ramshared\/current/$fixture_release}
+fixture_lease="$guardian_fixture/test-lease"
+start_body=${start_body//\/run\/ramshared\/host-resume-lease.json/$fixture_lease}
+[[ $start_body != *"/run/ramshared/"* ]]
+touch "$fixture_lease"
+status=0
+observed=$(HOST_GATE_TEST_CLASSIFIER_EXIT=0 HOST_GATE_TEST_TRANSPORT_EXIT=78 /bin/sh -ec "$start_body") || status=$?
+[[ $status == 78 && $observed == $'classify\ncheck-boot-transport' && ! -e $fixture_lease ]]
+printf '%s\n' 'PASS transport_refusal_precedes_host_effects_and_drops_prior_lease'
+touch "$fixture_lease"
 status=0
 observed=$(HOST_GATE_TEST_CLASSIFIER_EXIT=78 /bin/sh -ec "$start_body") || status=$?
-[[ $status == 78 && $observed == classify ]]
+[[ $status == 78 && $observed == classify && ! -e $fixture_lease ]]
+touch "$fixture_lease"
+status=0
+observed=$(HOST_GATE_TEST_CLASSIFIER_EXIT=2 /bin/sh -ec "$start_body") || status=$?
+[[ $status == 2 && $observed == classify && ! -e $fixture_lease ]]
+printf '%s\n' 'PASS stale_lease_revoked_before_classifier_failure'
 status=0
 observed=$(HOST_GATE_TEST_CLASSIFIER_EXIT=0 /bin/sh -ec "$start_body") || status=$?
-[[ $status == 2 && $observed == $'classify\nensure-origin\nensure-guardian\ngate' ]]
+[[ $status == 2 && $observed == $'classify\ncheck-boot-transport\nensure-origin\nensure-guardian\ngate' ]]
 printf '%s\n' 'PASS host_gate_main_process_preserves_hardware_and_transient_exit_status'
 mkdir -p "$guardian_fixture/windows/safe-mode" "$guardian_fixture/windows/guardian-state" \
   "$guardian_fixture/run/ramshared"

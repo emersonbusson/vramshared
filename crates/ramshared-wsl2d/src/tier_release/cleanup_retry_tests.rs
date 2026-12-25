@@ -171,3 +171,41 @@ fn retained_cleanup_refuses_unknown_identity_and_permanent_failures() {
         assert!(io.backing_path().exists());
     }
 }
+
+#[test]
+fn late_target_completion_resumes_owned_cleanup_without_repeating_the_drain() {
+    let mut io = ReleaseFixture::new();
+    io.frame(LIMITED, true, None);
+    io.frame(LIMITED, true, Some(0));
+    io.outcomes.extend([
+        HelperOutcome::Success,
+        HelperOutcome::Success,
+        HelperOutcome::Success,
+        HelperOutcome::Uncertain,
+    ]);
+    assert!(!io.release());
+    let slot = Mutex::new(CustodyState::Idle);
+    let mut flight = begin_release_in(&slot, "/dev/nbd0").unwrap();
+    flight.lease.custody.absorber = io.retained.take();
+    flight.lease.custody.cleanup_waits_for_memory = io.cleanup_waits_for_memory;
+    record_release_outcome(&mut flight, ReleaseOutcome::Pending);
+    assert!(flight.lease.custody.cleanup_waits_for_memory);
+    io.swaps(true, Some(0));
+    io.swaps(true, Some(0));
+    assert_eq!(
+        resume(&mut flight, &mut io, Duration::from_secs(2)),
+        ReleaseOutcome::Pending
+    );
+    assert_eq!(io.commands.len(), 4);
+    io.swaps(false, Some(0));
+    io.swaps(false, Some(0));
+    io.frame(ROOMY, false, Some(0));
+    io.swaps(false, None);
+    io.swaps(false, None);
+    assert_eq!(
+        resume(&mut flight, &mut io, Duration::from_secs(2)),
+        ReleaseOutcome::Released
+    );
+    assert_eq!(io.commands.len(), 5);
+    assert!(!io.backing_path().exists());
+}

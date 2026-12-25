@@ -74,7 +74,7 @@ pub(super) fn draw(
 ) {
     match screen {
         Screen::Main => draw_main(frame, observation, history, metadata, language),
-        Screen::Pressure => draw_pressure(frame, observation, history, language),
+        Screen::Pressure => draw_pressure(frame, observation, history, metadata, language),
         Screen::Details => draw_details(frame, observation, history, language),
         Screen::Help => draw_help(frame, language),
     }
@@ -89,7 +89,24 @@ fn draw_main(
 ) {
     let text = text(language);
     let show_banner = has_active_operation(observation);
-    let gpu_sample = super::gpu_activity::engine_sample(observation);
+
+    let fresh_host_wddm = metadata
+        .host_wddm_gpu
+        .as_ref()
+        .filter(|sample| sample.is_fresh_at(std::time::Instant::now()))
+        .filter(|sample| {
+            observation
+                .gpu
+                .as_ref()
+                .is_none_or(|gpu| sample.matches_adapter(&gpu.adapter))
+        });
+    // One source for the bar, engine plots and PIDs. Fall back to the daemon between probes.
+    let host_engine = fresh_host_wddm.filter(|s| !s.engine_kind.is_empty());
+    let gpu_sample = if host_engine.is_some() {
+        None
+    } else {
+        super::gpu_activity::engine_sample(observation)
+    };
     let mut gpu_process_rows = super::gpu_activity::stabilized_process_rows(
         observation,
         gpu_sample.as_ref(),
@@ -98,6 +115,13 @@ fn draw_main(
     );
     let baseline_height = if show_banner { 28 } else { 24 };
     let available_process_rows = usize::from(frame.area().height.saturating_sub(baseline_height));
+    if let Some(sample) = host_engine {
+        gpu_process_rows.extend(gpu_status::host_wddm_process_rows(
+            sample,
+            language,
+            available_process_rows.min(4),
+        ));
+    }
     gpu_process_rows.truncate(available_process_rows);
     let reserved_process_rows = available_process_rows.min(4);
     let gpu_height =
@@ -139,31 +163,48 @@ fn draw_main(
     let lifecycle = classify_lifecycle(observation, metadata);
     let calm = lifecycle.calm_panels();
     draw_memory(frame, top[0], observation, language, calm);
+    let mut cache_area = rows[2 + offset];
+    if let Some(sample) = fresh_host_wddm
+        && !sample.charts.is_empty()
+        && cache_area.height >= 12
+        && cache_area.width >= 80
+    {
+        gpu_status::draw_engine_charts(frame, cache_area, sample);
+        cache_area.y += 2;
+        cache_area.height -= 2;
+    }
     if calm {
         draw_calm_gpu(
             frame,
             top[1],
             lifecycle,
             metadata.detected_gpu.as_ref(),
-            metadata.host_wddm_gpu.as_ref(),
+            fresh_host_wddm,
             language,
         );
-        draw_calm_cache(frame, rows[2 + offset], lifecycle, language);
+        draw_calm_cache(frame, cache_area, lifecycle, language);
     } else {
         let gpu_width = usize::from(top[1].width.saturating_sub(2));
-        let fresh_host_wddm = metadata
-            .host_wddm_gpu
-            .as_ref()
-            .filter(|sample| sample.is_fresh_at(std::time::Instant::now()));
         let busy_line = gpu_sample.map_or_else(
             || {
+                if let Some(sample) = host_engine {
+                    if observation.gpu.is_none() {
+                        return String::new();
+                    }
+                    return format!(
+                        " WDDM {} {} {}% · {} s",
+                        sample.engine_kind,
+                        make_bar(u64::from(sample.busy_pct), 12),
+                        sample.busy_pct,
+                        sample.observed_at.elapsed().as_secs()
+                    );
+                }
                 let sample_stale = observation_sample_is_stale(observation);
                 match classify_utilization(
                     observation.value("gpu_utilization"),
                     sample_stale,
                     observation.epoch_ms,
                 ) {
-                    UtilizationStatus::NotMeasured if fresh_host_wddm.is_some() => String::new(),
                     UtilizationStatus::NotMeasured
                         if gpu_status::is_daemon_cleanly_stopped(observation) =>
                     {
@@ -189,7 +230,7 @@ fn draw_main(
             busy_line,
             gpu_process_rows,
         );
-        draw_cache(frame, rows[2 + offset], observation, history, language);
+        draw_cache(frame, cache_area, observation, history, language);
     }
     draw_action(frame, rows[3 + offset], observation, language, lifecycle);
     frame.render_widget(
@@ -394,17 +435,35 @@ fn draw_gpu(
             text.usable,
             fmt_bytes(gpu.budget_bytes, language)
         )));
+        let host = host_wddm_gpu
+            .zip(gpu.total_bytes)
+            .filter(|(s, total)| *total > 0 && s.dedicated_used_bytes <= *total);
+        let (source, used, total, free) = if let Some((sample, total)) = host {
+            (
+                "WDDM",
+                sample.dedicated_used_bytes,
+                total,
+                total - sample.dedicated_used_bytes,
+            )
+        } else {
+            (
+                pick(language, "Budget", "Orçamento"),
+                gpu.used_bytes,
+                gpu.budget_bytes,
+                gpu.free_bytes,
+            )
+        };
         lines.push(Line::from(format!(
-            " {} {} {} / {}",
+            " {source} {} {} {} / {}",
             text.used,
-            make_tier_bar(gpu.used_bytes, gpu.budget_bytes, 14),
-            fmt_bytes(gpu.used_bytes, language),
-            fmt_bytes(gpu.budget_bytes, language)
+            make_tier_bar(used, total, 14),
+            fmt_bytes(used, language),
+            fmt_bytes(total, language)
         )));
         lines.push(Line::from(format!(
-            " {} {}",
+            " {source} {} {}",
             text.free,
-            fmt_bytes(gpu.free_bytes, language)
+            fmt_bytes(free, language)
         )));
         lines.push(Line::from(format!(
             " {} {}",
@@ -412,8 +471,11 @@ fn draw_gpu(
             fmt_bytes(gpu.vram_reserve_enforced_mib.saturating_mul(MIB), language)
         )));
     } else {
+        let stopped = gpu_status::is_daemon_cleanly_stopped(observation);
         if let Some(detected) = detected_gpu {
-            lines.extend(gpu_status::detected_gpu_lines(detected, language));
+            lines.extend(gpu_status::detected_gpu_lines_for_state(
+                detected, stopped, language,
+            ));
         }
         if let Some(sample) = host_wddm_gpu {
             lines.extend(gpu_status::host_wddm_gpu_lines(
@@ -423,21 +485,10 @@ fn draw_gpu(
                 inner_width,
             ));
         }
-        lines.push(Line::from(
-            if gpu_status::is_daemon_cleanly_stopped(observation) {
-                pick(
-                    language,
-                    " Worker VRAM cache: inactive (daemon off)",
-                    " Cache VRAM do worker: inativo (daemon parado)",
-                )
-            } else {
-                pick(
-                    language,
-                    " Worker VRAM budget: not measured",
-                    " Orçamento de VRAM do worker: não medido",
-                )
-            },
-        ));
+        lines.push(Line::from(gpu_status::worker_budget_status_line(
+            observation,
+            language,
+        )));
     }
     if !busy_line.is_empty() {
         lines.push(Line::from(busy_line));
@@ -523,8 +574,7 @@ fn action_now_line(observation: &Observation, language: Language) -> String {
         );
     }
     let hit = cache
-        .hit_rate()
-        .map(|pct| format!("{pct}%"))
+        .hit_label()
         .unwrap_or_else(|| text.not_measured.to_string());
     let fallback = cache
         .fallback
@@ -552,15 +602,32 @@ fn draw_action(
     language: Language,
     lifecycle: LifecyclePresentation,
 ) {
-    if let Some((calm_now, calm_action)) = footer_lines(lifecycle, language) {
-        let now = if calm_now.is_empty() {
+    if let Some((status, action)) =
+        footer_lines(lifecycle, language, observation.string("hardware_health"))
+    {
+        let now = if status.is_empty() {
             action_now_line(observation, language)
         } else {
-            calm_now.to_string()
+            status.to_string()
+        };
+        let now = if observation
+            .string("hardware_health")
+            .starts_with("refused_")
+        {
+            let age = observation
+                .value("hardware_sample_age_ms")
+                .and_then(|n| n.as_u64());
+            let count = observation.value("mce_kill_count").and_then(|n| n.as_u64());
+            let label = pick(language, "Last scan", "Última verificação");
+            match (age, count) {
+                (Some(ms), Some(n)) => format!("{now}  {label} {}s · MCE {n}", ms / 1000),
+                _ => format!("{now}  {label} ?"),
+            }
+        } else {
+            now
         };
         frame.render_widget(
-            Paragraph::new(vec![Line::from(now), Line::from(calm_action)])
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(vec![Line::from(now), Line::from(action)]).wrap(Wrap { trim: true }),
             area,
         );
         return;

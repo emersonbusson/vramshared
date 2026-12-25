@@ -126,15 +126,22 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             self.invalidate_device_pages(offset, end);
             return false;
         }
+        if self.slab_page_scratch.len() < MAX_BATCH_PAGES {
+            self.slab_page_scratch
+                .resize(MAX_BATCH_PAGES, [0u8; PAGE_BYTES]);
+        }
         for (batch, bytes) in data.chunks(MAX_BATCH_PAGES * PAGE_BYTES).enumerate() {
-            let pages: Vec<[u8; PAGE_BYTES]> = bytes.as_chunks::<PAGE_BYTES>().0.to_vec();
-            let mut tickets = vec![None; pages.len()];
+            let chunk_pages = bytes.as_chunks::<PAGE_BYTES>().0;
+            let count = chunk_pages.len();
+            self.slab_page_scratch[..count].copy_from_slice(chunk_pages);
+            let mut tickets = [None; MAX_BATCH_PAGES];
             let (result, frames) = {
                 let Some(bridge) = self.slab_bridge.as_mut() else {
                     return false;
                 };
                 bridge.begin_eviction_observation();
-                let result = bridge.compress_batch(&pages, &mut tickets);
+                let result =
+                    bridge.compress_batch(&self.slab_page_scratch[..count], &mut tickets[..count]);
                 (result, bridge.finish_eviction_observation())
             };
             // Examine only pages belonging to frames evicted in this batch.
@@ -145,13 +152,13 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 return false;
             };
             if result.is_err()
-                || tickets.iter().any(|ticket| {
+                || tickets[..count].iter().any(|ticket| {
                     ticket
                         .as_ref()
                         .is_none_or(|ticket| bridge.pool().lookup(ticket).is_err())
                 })
             {
-                for ticket in tickets.iter().flatten() {
+                for ticket in tickets[..count].iter().flatten() {
                     bridge.invalidate_ticket(ticket);
                 }
                 if matches!(result, Err(CodecError::DeadlineExceeded)) {
@@ -162,8 +169,8 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 return false;
             }
             let base = offset / PAGE_BYTES as u64 + (batch * MAX_BATCH_PAGES) as u64;
-            for (index, ticket) in tickets.into_iter().enumerate() {
-                if let Some(ticket) = ticket {
+            for (index, ticket) in tickets[..count].iter().enumerate() {
+                if let Some(ticket) = *ticket {
                     let page = base + index as u64;
                     if let Some(previous) = self.slab_pages.insert(page, ticket) {
                         self.slab_frame_pages.remove(&(previous.frame_idx, page));
@@ -205,6 +212,10 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 return false;
             }
         }
+        if self.slab_page_scratch.len() < MAX_BATCH_PAGES {
+            self.slab_page_scratch
+                .resize(MAX_BATCH_PAGES, [0u8; PAGE_BYTES]);
+        }
         let mut written = 0usize;
         let mut batch_start = 0usize;
         while batch_start < total_pages {
@@ -217,15 +228,17 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
                 };
                 batch_tickets.push(ticket);
             }
-            let mut pages = vec![[0u8; PAGE_BYTES]; count];
             let mut status = [PageDecodeStatus::InvalidTicket; MAX_BATCH_PAGES];
             let recover_res = {
                 let Some(bridge) = self.slab_bridge.as_mut() else {
                     return false;
                 };
-                bridge.recover_batch(&batch_tickets, &mut pages, &mut status[..count], |_| {
-                    Err("origin fallback required".into())
-                })
+                bridge.recover_batch(
+                    &batch_tickets,
+                    &mut self.slab_page_scratch[..count],
+                    &mut status[..count],
+                    |_| Err("origin fallback required".into()),
+                )
             };
             if let Err(error) = recover_res {
                 if let Some(bridge) = self.slab_bridge.as_ref() {
@@ -246,7 +259,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             if status[..count].iter().any(|s| *s != PageDecodeStatus::Ok) {
                 return false;
             }
-            for page in &pages {
+            for page in &self.slab_page_scratch[..count] {
                 dst[written..written + PAGE_BYTES].copy_from_slice(page);
                 written += PAGE_BYTES;
             }

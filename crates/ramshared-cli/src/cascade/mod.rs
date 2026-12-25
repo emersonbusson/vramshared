@@ -176,7 +176,7 @@ pub(in crate::cascade) fn mem_available_bytes() -> u64 {
 /// Sealed selected-distro identity (AUD-40). One identity determines every
 /// runtime health/status/origin location; the host-sealed config is the only
 /// authority.
-mod sealed_identity;
+pub(crate) mod sealed_identity;
 
 mod lifecycle;
 pub(in crate::cascade) use crate::release_coherence::observe_release_coherence;
@@ -246,8 +246,8 @@ pub(crate) use up_config::parse_up_args_verdict_for_test;
 #[allow(unused_imports)]
 pub(in crate::cascade) use up_config::{
     Transport, UpArgs, UpEnv, check_transport, check_transport_for, default_zram_mb,
-    ensure_single_ring_ublk, is_wsl2, nbd_admission_notice, nbd_refusal, parse_up_args_from,
-    refuse_half_cascade, resolve_transport, ublk_refusal,
+    ensure_single_ring_ublk, is_wsl2, parse_up_args_from, refuse_half_cascade, resolve_transport,
+    ublk_refusal,
 };
 
 mod sealed_origin;

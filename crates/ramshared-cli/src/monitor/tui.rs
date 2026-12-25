@@ -165,7 +165,18 @@ impl TuiRuntime for LiveTuiRuntime {
         allow_reexec: bool,
         runtime_notice: Option<&str>,
     ) -> DashboardMetadata {
-        DashboardMetadata::current(identity_cache, process_origin, allow_reexec, runtime_notice)
+        let metadata = DashboardMetadata::current(
+            identity_cache,
+            process_origin,
+            allow_reexec,
+            runtime_notice,
+        );
+        if self.host_wddm.is_none() {
+            self.host_wddm = dashboard::host_wddm_gpu::HostWddmGpuPoller::start_if_applicable(
+                metadata.detected_gpu.as_ref(),
+            );
+        }
+        metadata
     }
 
     fn host_wddm_gpu(&self) -> Option<dashboard::host_wddm_gpu::HostWddmGpuSample> {

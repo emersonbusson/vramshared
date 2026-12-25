@@ -280,8 +280,8 @@ fn cgroup_reclaim_and_live_gpu_compression_format_helpers() {
     use crate::stress::budget::effective_slab_target_kib;
     use crate::stress::format::format_live_gpu_cache_compression_from;
     use crate::stress::host::{
-        enter_isolated_stress_cgroup, leave_isolated_stress_cgroup, reclaim_cgroup_bytes,
-        reclaim_cgroup_dir_bytes, reclaim_leaf_with_retry,
+        enter_isolated_stress_cgroup, leave_isolated_stress_cgroup, reclaim_stress_leaf,
+        require_stress_memory_limit,
     };
 
     let tmp = std::env::temp_dir().join(format!("ramshared-stress-helper-{}", std::process::id()));
@@ -290,18 +290,16 @@ fn cgroup_reclaim_and_live_gpu_compression_format_helpers() {
     fs::create_dir_all(tmp.join("ramshared.slice")).unwrap();
     fs::write(tmp.join("user.slice/memory.reclaim"), "").unwrap();
 
-    assert!(!reclaim_cgroup_bytes("0::/user.slice\n", &tmp, 0));
-    assert!(!reclaim_cgroup_dir_bytes(&tmp.join("user.slice"), 0));
-    assert!(reclaim_cgroup_bytes(
-        "0::/user.slice\n",
-        &tmp,
-        40 * 1024 * 1024
-    ));
-    assert_eq!(
-        fs::read_to_string(tmp.join("user.slice/memory.reclaim")).unwrap(),
-        format!("{}\n", 8 * 1024 * 1024)
-    );
-
+    fs::write(tmp.join("memory.reclaim"), "root").unwrap();
+    assert!(!reclaim_stress_leaf(None, 4096));
+    assert!(require_stress_memory_limit(None, Some(64)).is_err());
+    assert!(require_stress_memory_limit(None, None).is_ok());
+    for invalid in ["", "0::/missing", "0::/../user.slice", "0:://user.slice"] {
+        assert_eq!(
+            enter_isolated_stress_cgroup(invalid, &tmp, 4242),
+            (None, None)
+        );
+    }
     let (leaf, orig) = enter_isolated_stress_cgroup("0::/user.slice\n", &tmp, 4242);
     assert_eq!(
         leaf,
@@ -312,34 +310,45 @@ fn cgroup_reclaim_and_live_gpu_compression_format_helpers() {
         fs::read_to_string(tmp.join("ramshared.slice/ramshared-stress-4242/cgroup.procs")).unwrap(),
         "4242\n"
     );
-    fs::write(
-        tmp.join("ramshared.slice/ramshared-stress-4242/memory.reclaim"),
-        "",
-    )
-    .unwrap();
-    fs::write(
-        tmp.join("ramshared.slice/ramshared-stress-4242/memory.current"),
-        "8388608\n",
-    )
-    .unwrap();
-    assert!(reclaim_leaf_with_retry(
-        leaf.as_deref(),
-        "0::/user.slice\n",
-        &tmp,
-        16 * 1024 * 1024
-    ));
-    assert!(reclaim_leaf_with_retry(
-        None,
-        "0::/user.slice\n",
-        &tmp,
-        4096
-    ));
+    let dir = leaf.as_deref().unwrap();
+    assert_eq!(
+        enter_isolated_stress_cgroup("0::/user.slice", &tmp, 4242),
+        (None, None)
+    );
+    assert!(require_stress_memory_limit(Some(dir), Some(64)).is_ok());
+    assert!(!reclaim_stress_leaf(Some(dir), 0));
+    assert!(reclaim_stress_leaf(Some(dir), 40 * 1024 * 1024));
+    assert_eq!(
+        fs::read_to_string(dir.join("memory.reclaim")).unwrap(),
+        "8388608\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.join("memory.reclaim")).unwrap(),
+        "root"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.join("user.slice/memory.reclaim")).unwrap(),
+        ""
+    );
+    leave_isolated_stress_cgroup(None, orig.as_deref(), 4242);
+    assert!(!tmp.join("user.slice/cgroup.procs").exists());
+    // Ordinary files emulate cgroupfs controls. Cleanup must not recursively delete them.
     leave_isolated_stress_cgroup(leaf.as_deref(), orig.as_deref(), 4242);
     assert_eq!(
         fs::read_to_string(tmp.join("user.slice/cgroup.procs")).unwrap(),
         "4242\n"
     );
-    assert!(!tmp.join("ramshared.slice/ramshared-stress-4242").exists());
+    assert!(dir.join("memory.reclaim").exists());
+    for name in [
+        "memory.reclaim",
+        "memory.high",
+        "memory.max",
+        "cgroup.procs",
+    ] {
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    leave_isolated_stress_cgroup(leaf.as_deref(), orig.as_deref(), 4242);
+    assert!(!dir.exists());
 
     let slab_doc = serde_json::json!({
         "gpu_cache": {
@@ -361,14 +370,6 @@ fn cgroup_reclaim_and_live_gpu_compression_format_helpers() {
     assert_eq!(
         effective_slab_target_kib(&serde_json::json!({}), 33_792),
         33_792
-    );
-
-    // Fallback to root cgroup path when subgroup is absent.
-    fs::write(tmp.join("memory.reclaim"), "").unwrap();
-    assert!(reclaim_cgroup_bytes("0::/missing.slice\n", &tmp, 4096));
-    assert_eq!(
-        fs::read_to_string(tmp.join("memory.reclaim")).unwrap(),
-        "4096\n"
     );
 
     let missing = tmp.join("missing.json");

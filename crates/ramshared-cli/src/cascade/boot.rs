@@ -152,9 +152,10 @@ pub enum BootError {
     /// Token is not root-owned, or is group/world-writable (security checklist).
     ApprovalUntrusted(&'static str),
     /// The durable WSL2 acknowledgment is malformed, untrusted, or names a
-    /// different release. Absence is not an error: it leaves the explicit
-    /// `--accept-wsl2-nbd` gate in force on WSL2.
+    /// different release. Neither absence nor consent enables WSL NBD.
     Wsl2Acceptance(&'static str),
+    /// Systemd must not repeatedly retry this configuration.
+    TransportUnavailable(&'static str),
     /// The token carries no posture, an unknown one, or one whose
     /// prerequisites the resolved configuration does not meet.
     Posture(PostureError),
@@ -189,6 +190,7 @@ impl std::fmt::Display for BootError {
             ),
             Self::ApprovalUntrusted(reason) => write!(f, "approval token untrusted: {reason}"),
             Self::Wsl2Acceptance(reason) => write!(f, "WSL2 NBD acceptance untrusted: {reason}"),
+            Self::TransportUnavailable(reason) => f.write_str(reason),
             Self::Posture(error) => write!(f, "{error}"),
             Self::Identity(code) => write!(f, "identity gate refused: {}", code.as_str()),
             Self::HostPrerequisite(reason) => write!(f, "host prerequisite: {reason}"),
@@ -642,6 +644,26 @@ use probes::{
     observe_legacy_ublk, observe_lifecycle, observe_relay_gate, observe_release_gate,
     sealed_digest, sealed_release_identity, sha256_path, statvfs_free_bytes,
 };
+
+/// A unit can reject an unavailable transport before Windows preparation.
+pub(crate) fn check_boot_transport() -> Result<(), BootError> {
+    boot_transport_gate(ramshared_block::platform::probe_platform().platform)
+}
+
+fn boot_transport_gate(
+    platform: Option<ramshared_block::platform::PlatformKind>,
+) -> Result<(), BootError> {
+    use ramshared_block::platform::{PlatformKind, wsl_nbd_refusal};
+    match platform {
+        Some(PlatformKind::NativeLinux) => Ok(()),
+        Some(PlatformKind::Wsl1 | PlatformKind::Wsl2) => {
+            Err(BootError::TransportUnavailable(wsl_nbd_refusal(false)))
+        }
+        None => Err(BootError::TransportUnavailable(
+            "NBD boot requires measured platform identity",
+        )),
+    }
+}
 
 /// Gate 0: `boot` has no deploy API. Checked on the caller's argv
 /// before any gate reads the filesystem.

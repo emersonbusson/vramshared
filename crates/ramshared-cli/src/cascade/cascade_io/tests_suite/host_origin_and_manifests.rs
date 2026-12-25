@@ -350,8 +350,12 @@ pub(in crate::cascade::cascade_io) fn up_with_config_refuses_missing_safety_net_
         .expect_err("the safety-net preflight must refuse before runtime setup");
 
     if is_wsl2() {
+        // A current boot incident takes precedence over the generic refusal.
+        let refusal = ramshared_block::platform::check_wsl_swap_evidence()
+            .err()
+            .unwrap_or_else(|| ramshared_block::platform::wsl_nbd_refusal(false));
         assert!(
-            error.to_string().contains("NBD") && error.to_string().contains("--accept-wsl2-nbd"),
+            error.to_string().contains(refusal),
             "WSL2 transport admission must refuse before safety-net probing: {error}"
         );
     } else {

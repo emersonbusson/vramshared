@@ -66,7 +66,20 @@ pub(super) fn draw_header(
         classify_lifecycle(observation, metadata),
         language,
     );
+    let hardware = observation.string("hardware_health");
+    let refused = hardware.starts_with("refused_");
     let (overall_label, cause) = match lifecycle_verdict {
+        _ if refused => (
+            pick(language, "BLOCKED", "BLOQUEADO").into(),
+            Some(format!(
+                "{} ({hardware})",
+                pick(
+                    language,
+                    "tier activation refused",
+                    "ativação do tier recusada"
+                )
+            )),
+        ),
         Some((word, why, _)) => (word.to_string(), Some(why.to_string())),
         None if standalone_zram => (
             pick(language, "STANDBY", "EM ESPERA").to_string(),
@@ -98,10 +111,9 @@ pub(super) fn draw_header(
     let cache_label = match cache.state.as_str() {
         "ACTIVE" => {
             let hit = cache
-                .hit_rate()
-                .map(|pct| format!("{pct}%"))
+                .hit_label()
                 .unwrap_or_else(|| text.not_measured.to_string());
-            format!("{} · {}", text.active, hit)
+            format!("{} · {} {hit}", text.active, text.hits)
         }
         "OFF" => {
             let reason = cache
@@ -135,6 +147,22 @@ pub(super) fn draw_header(
         MemoryScope::Wsl | MemoryScope::Wsl2 => pick(language, "Guest pressure", "Pressão guest"),
     };
     let right_header = format!("{} {uptime}", text.host_up);
+    let counter = |name| observation.value(name).and_then(|value| value.as_u64());
+    let (faults, incident) = match (
+        counter("live_fault_window_ms"),
+        counter("live_mce_kill_count"),
+        counter("live_swap_error_count"),
+    ) {
+        (Some(ms), Some(kills), Some(errors)) => (
+            format!(
+                "   {} {}s · MCE {kills} · swap I/O {errors}",
+                pick(language, "Observed", "Observado"),
+                ms / 1000
+            ),
+            kills > 0 || errors > 0,
+        ),
+        _ => (String::new(), false),
+    };
     let inner_width = usize::from(area.width.saturating_sub(2));
     let header_gap = inner_width
         .saturating_sub(title.chars().count() + right_header.chars().count())
@@ -151,11 +179,12 @@ pub(super) fn draw_header(
             }
         )),
         Line::from(format!(
-            "{}: {origin}   {}: {pressure} [p]",
+            "{}: {origin}   {}: {pressure} [p]{faults}",
             text.origin, pressure_name
         )),
     ];
     let color = match overall.as_str() {
+        _ if refused || incident => Color::Red,
         _ if lifecycle_verdict.is_some() => lifecycle_verdict.map_or(Color::Red, |(_, _, c)| c),
         _ if standalone_zram => Color::Yellow,
         "HEALTHY" if !stale_sample => Color::Green,

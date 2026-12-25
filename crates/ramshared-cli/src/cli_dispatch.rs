@@ -309,7 +309,7 @@ impl CliActionRunner for SystemCliActions {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> ExitCode {
-        // New surface: every refusal is a PRD-mapped customer exit, not an
+        // New surface: every refusal is a mapped customer exit, not an
         // errno. `setup::run` owns the strict parse and the observation wiring.
         ExitCode::from(setup::run(args, stdout, stderr))
     }
@@ -320,7 +320,7 @@ impl CliActionRunner for SystemCliActions {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> ExitCode {
-        // New surface: every refusal is a PRD-mapped customer exit, not an
+        // New surface: every refusal is a mapped customer exit, not an
         // errno. `service::run` owns the strict parse, boot-surface custody and
         // the enablement effect wiring.
         ExitCode::from(service::run(args, stdout, stderr))
@@ -444,6 +444,10 @@ pub(crate) fn run_from_args<R: CliActionRunner>(
         Ok(CliCommand::Doctor { json }) => actions.doctor(json, stdout, stderr),
         Ok(CliCommand::Up { args }) => actions.up(&args, stdout, stderr),
         Ok(CliCommand::MigrateLegacyCascade) => actions.migrate_legacy_cascade(stdout, stderr),
+        Ok(CliCommand::CheckBootTransport) => match cascade::boot::check_boot_transport() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => finish_boot_result(&Err(error), stdout, stderr),
+        },
         Ok(CliCommand::EnsureOrigin) => actions.ensure_origin(stdout, stderr),
         Ok(CliCommand::EnsureGuardian) => actions.ensure_guardian(stdout, stderr),
         Ok(CliCommand::Boot) => actions.boot(stdout, stderr),
@@ -506,7 +510,7 @@ pub(crate) fn finish_up_with<E: fmt::Display>(
         return wrap_fn(args, stderr);
     }
     let result = up_fn(args);
-    // RF-3 / DT-3: a successful `up` must leave the product processes on
+    // A successful `up` must leave the product processes on
     // the release it just activated. The move is planned from one
     // observation and only restarts units that were already active; a
     // unit that is down is never started here. The selector move itself is
@@ -536,10 +540,14 @@ pub(crate) fn finish_boot_result(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    // NFR-6: the refusal reason is visible on the invoking surface
+    // The refusal reason is visible on the invoking surface
     // (journal via `StandardOutput=journal`) and stable enough for
     // `status` to surface later.
     let _ = writeln!(stdout, "{}", boot_announcement(result));
+    if let Err(cascade::BootError::TransportUnavailable(reason)) = result {
+        let _ = writeln!(stderr, "{reason}");
+        return ExitCode::from(78);
+    }
     to_exit(result.as_ref().map(|_| ()), stderr)
 }
 
@@ -689,7 +697,7 @@ pub(crate) fn parse_refusal_exit(error: impl fmt::Display, stderr: &mut dyn Writ
 }
 
 /// Render the joint-move report on the invoking surface and return how many
-/// units the move could not put on the selected release. DT-7 vocabulary is
+/// units the move could not put on the selected release. The outcome vocabulary is
 /// fixed: `restarted | already_current | left_inactive | unobserved | failed`.
 pub(crate) fn write_joint_move_report(
     report: &release_coherence::JointMoveReport,

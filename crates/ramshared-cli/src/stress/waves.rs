@@ -397,17 +397,28 @@ pub(super) fn finalize_wave_and_drain<E: StressEnvironment>(
     drain_sec: u64,
 ) -> (WaveSummary, Duration) {
     let t_drop = Instant::now();
-    let (chunks_verified, bytes_verified, mismatches) = if let Ok(mut guard) = ctx.chunks.lock() {
-        verify_and_drop_chunks_sha256(&mut guard, &state.chunk_digests)
-    } else {
-        (0, 0, 0)
+    let (chunks_verified, bytes_verified, mismatches, unpaired) = match ctx.chunks.lock() {
+        Ok(mut guard) => {
+            let unpaired = guard.len().abs_diff(state.chunk_digests.len()) as u64;
+            let (verified, bytes, failures) =
+                verify_and_drop_chunks_sha256(&mut guard, &state.chunk_digests);
+            (verified, bytes, failures, unpaired)
+        }
+        Err(_) => {
+            state.safety_halt = true;
+            state.fatal_halt = true;
+            eprintln!("[stress] safety_halt: readback buffer lock poisoned");
+            let missing = state.chunk_digests.len() as u64;
+            (0, 0, missing, missing)
+        }
     };
     state.sha256_chunks_verified = state.sha256_chunks_verified.saturating_add(chunks_verified);
     state.sha256_bytes_verified = state.sha256_bytes_verified.saturating_add(bytes_verified);
     state.sha256_mismatches = state.sha256_mismatches.saturating_add(mismatches);
     if mismatches > 0 {
         eprintln!(
-            "[stress] safety_halt: sha256_mismatch (wave={wave_number} bad={mismatches}/{chunks_verified})"
+            "[stress] safety_halt: sha256_mismatch (wave={wave_number} bad={} verified={chunks_verified} unpaired={unpaired})",
+            mismatches.saturating_sub(unpaired)
         );
         state.safety_halt = true;
         state.fatal_halt = true;
@@ -431,6 +442,7 @@ pub(super) fn finalize_wave_and_drain<E: StressEnvironment>(
         sha256_chunks_verified: chunks_verified,
         sha256_bytes_verified: bytes_verified,
         sha256_mismatches: mismatches,
+        unpaired_chunks: Some(unpaired),
         elapsed_sec: (wave_start.elapsed().as_secs_f64() * 100.0).round() / 100.0,
     };
     (summary, drop_duration)
@@ -699,6 +711,28 @@ mod tests {
         let (bad_summary, _) =
             finalize_wave_and_drain(&ctx, &env, &mut state, 2, Instant::now(), 16, 0);
         assert_eq!(bad_summary.sha256_mismatches, 1);
+        assert_eq!(bad_summary.unpaired_chunks, Some(0));
+        assert!(state.safety_halt);
+        assert!(state.fatal_halt);
+
+        // A watchdog release before readback cannot be reported as a verified bit flip.
+        state.safety_halt = false;
+        state.fatal_halt = false;
+        state.chunk_digests.push(digest);
+        let (missing, _) =
+            finalize_wave_and_drain(&ctx, &env, &mut state, 3, Instant::now(), 16, 0);
+        assert_eq!(missing.sha256_chunks_verified, 0);
+        assert_eq!(missing.sha256_mismatches, 1);
+        assert_eq!(missing.unpaired_chunks, Some(1));
+        let mut record = serde_json::to_value(&missing).unwrap();
+        assert_eq!(record["unpaired_chunks"], 1);
+        record.as_object_mut().unwrap().remove("unpaired_chunks");
+        assert_eq!(
+            serde_json::from_value::<WaveSummary>(record)
+                .unwrap()
+                .unpaired_chunks,
+            None
+        );
         assert!(state.safety_halt);
         assert!(state.fatal_halt);
     }

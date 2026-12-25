@@ -189,10 +189,10 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
             .is_none()
     );
 
-    let render_for = |lang: Language, width: u16, hist: &DashHistory| {
+    let render_for = |obs: &Observation, lang: Language, width: u16, hist: &DashHistory| {
         let mut terminal = Terminal::new(TestBackend::new(width, 38)).expect("terminal");
         terminal
-            .draw(|frame| draw(frame, &observation, hist, &metadata(), lang, Screen::Main))
+            .draw(|frame| draw(frame, obs, hist, &metadata(), lang, Screen::Main))
             .expect("draw");
         let buffer = terminal.backend().buffer();
         buffer
@@ -203,7 +203,7 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
             .join("\n")
     };
 
-    let en = render_for(Language::En, 130, &history);
+    let en = render_for(&observation, Language::En, 130, &history);
     assert!(
         en.contains("ZRAM & CASCADE ENGINE (NO GPU VRAM CACHE)"),
         "{en}"
@@ -223,14 +223,14 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
     // flat `▁▁▁▁▁▁`, without fabricated `0.0µs/op`, and without orphan wraps.
     let mut idle_history = history.clone();
     idle_history.last_zram_cpu_rate = Some(sub_ms_rate);
-    let idle_120 = render_for(Language::En, 120, &idle_history);
+    let idle_120 = render_for(&observation, Language::En, 120, &idle_history);
     assert!(idle_120.contains("│ ZRAM CPU  idle (0.0% host)"), "{idle_120}");
     assert!(!idle_120.contains("0.0µs/op"), "{idle_120}");
     assert!(!idle_120.contains("▁▁▁▁▁▁"), "{idle_120}");
     assert!(!idle_120.contains("│saved)"), "{idle_120}");
     assert!(!idle_120.contains("│MiB/s"), "{idle_120}");
 
-    let pt = render_for(Language::PtBr, 130, &history);
+    let pt = render_for(&observation, Language::PtBr, 130, &history);
     assert!(
         pt.contains("ZRAM E MOTOR DA CASCATA (SEM CACHE VRAM)"),
         "{pt}"
@@ -242,27 +242,7 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
 
     // Refusal: when GPU VRAM cache IS active, ORIGIN CACHE (VRAM) stays intact.
     let active_obs = active_cache_observation();
-    let mut terminal = Terminal::new(TestBackend::new(130, 38)).expect("terminal");
-    terminal
-        .draw(|frame| {
-            draw(
-                frame,
-                &active_obs,
-                &history,
-                &metadata(),
-                Language::En,
-                Screen::Main,
-            )
-        })
-        .expect("draw");
-    let active_rendered = terminal
-        .backend()
-        .buffer()
-        .content()
-        .chunks(130)
-        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let active_rendered = render_for(&active_obs, Language::En, 130, &history);
     assert!(
         active_rendered.contains("ORIGIN CACHE (VRAM)"),
         "{active_rendered}"
@@ -271,6 +251,47 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
         !active_rendered.contains("ZRAM & CASCADE ENGINE"),
         "{active_rendered}"
     );
+
+    // Regression (Screenshot_209): when daemon stops cleanly into standalone ZRAM after
+    // prior active cache samples exist in `DashHistory`, return immediately to ZRAM & CASCADE ENGINE
+    // instead of keeping a stale `ORIGIN CACHE (VRAM)` panel full of `not measured`.
+    let mut prior_active_history = history.clone();
+    prior_active_history.cache_hit_rate.push_back(88);
+    prior_active_history.cache_origin_reads.push_back(48);
+    let mut stopped_zram_obs = observation.clone();
+    stopped_zram_obs
+        .status
+        .insert("daemon".into(), json!({"alive": false, "pid": null}));
+    stopped_zram_obs
+        .status
+        .insert("origin_state".into(), json!("OFF"));
+    stopped_zram_obs.status.insert(
+        "tiers".into(),
+        json!({
+            "zram": {"present": true, "prio": 100, "size_kib": 10_485_756u64, "used_kib": 6_400_000u64},
+            "vram": {"present": false, "prio": null, "size_kib": null, "used_kib": null},
+            "disk": {"present": true, "prio": -2, "size_kib": 8_388_608u64, "used_kib": 270_000u64}
+        }),
+    );
+    stopped_zram_obs
+        .status
+        .insert("activation".into(), json!({"active": false}));
+    let render_stopped = |obs: &Observation| {
+        render_for(obs, Language::En, 130, &prior_active_history)
+    };
+    let stopped_rendered = render_stopped(&stopped_zram_obs);
+    assert!(
+        stopped_rendered.contains("ZRAM & CASCADE ENGINE (NO GPU VRAM CACHE)"),
+        "{stopped_rendered}"
+    );
+    assert!(
+        !stopped_rendered.contains("ORIGIN CACHE (VRAM)"),
+        "{stopped_rendered}"
+    );
+    stopped_zram_obs
+        .status
+        .insert("activation".into(), json!({"active": true}));
+    assert!(render_stopped(&stopped_zram_obs).contains("ORIGIN CACHE (VRAM)"));
 }
 
 #[test]
@@ -363,4 +384,36 @@ fn dashboard_shows_only_measured_pooled_cache_status() {
         labels.not_measured
     );
     assert!(origin_only.contains(&expected), "{origin_only}");
+}
+
+#[test]
+fn ready_codec_uses_the_reported_backend_or_stays_generic() {
+    let mut obs = wddm_observation();
+    obs.status.get_mut("gpu_cache").unwrap()["sampled_at_unix_ms"] = json!(obs.epoch_ms);
+    obs.status.insert("cache_state".into(), json!("ACTIVE"));
+    obs.status.get_mut("gpu_cache").unwrap()["codec"] = json!({
+        "capability": "available", "state": "ready", "refusal_reason": null
+    });
+    for (backend, expected) in [
+        ("d3d12", "GPU D3D12 LZ4"),
+        ("cuda", "GPU CUDA/PTX LZ4"),
+        ("vulkan", "GPU Vulkan LZ4"),
+        ("other", "GPU LZ4"),
+    ] {
+        obs.gpu.as_mut().unwrap().adapter.backend = backend.into();
+        for language in [Language::En, Language::PtBr] {
+            let line = codec_line(&cache_snapshot(&obs), language);
+            assert!(line.contains(expected), "{line}");
+            assert_eq!(line.contains("CUDA"), backend == "cuda");
+        }
+    }
+    obs.gpu = None;
+    assert!(codec_line(&cache_snapshot(&obs), Language::En).contains("GPU LZ4"));
+    let rows = crate::monitor::gpu_activity::stabilized_process_rows(
+        &obs,
+        None,
+        &DashHistory::default(),
+        Language::En,
+    );
+    assert!(rows.iter().any(|row| row.contains("RamShared GPU worker")));
 }

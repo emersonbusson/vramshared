@@ -25,6 +25,7 @@ pub(super) fn draw_pressure(
     frame: &mut Frame<'_>,
     observation: &Observation,
     history: &DashHistory,
+    metadata: &super::DashboardMetadata,
     language: Language,
 ) {
     let text = text(language);
@@ -86,6 +87,11 @@ pub(super) fn draw_pressure(
         )),
         Line::from(""),
     ];
+    let live_vm = metadata
+        .host_wddm_gpu
+        .as_ref()
+        .filter(|s| s.is_fresh_at(std::time::Instant::now()))
+        .and_then(|s| s.vmmem_bytes);
     let host_lines = if let Some(host) = host_memory_snapshot(observation) {
         let age = host.age_ms(observation.epoch_ms);
         let stale = age.is_none_or(|age| age > 15_000);
@@ -96,14 +102,16 @@ pub(super) fn draw_pressure(
         };
         vec![
             Line::from(format!(
-                " {}: {} / {} · commit {} · vmmemWSL {}{}",
+                " {}: {} / {} · {} {} · vmmemWSL {}{}",
                 text.host_windows,
                 fmt_bytes(host.available_bytes, language),
                 fmt_bytes(host.total_bytes, language),
+                super::pick(language, "commit free", "commit livre"),
                 host.commit_headroom_bytes()
                     .map(|bytes| fmt_bytes(bytes, language))
                     .unwrap_or_else(|| text.not_measured.to_string()),
                 host.vmmem_wsl_working_set_bytes
+                    .or(live_vm)
                     .map(|bytes| fmt_bytes(bytes, language))
                     .unwrap_or_else(|| text.not_measured.to_string()),
                 state
@@ -158,6 +166,23 @@ pub(super) fn draw_details(
 ) {
     let text = text(language);
     let cache = cache_snapshot(observation);
+    let worker_bytes = |value| {
+        cache
+            .codec
+            .as_ref()
+            .map(|_| fmt_bytes(value, language))
+            .unwrap_or_else(|| text.not_measured.to_string())
+    };
+    let counters = cache
+        .codec
+        .as_ref()
+        .map(|s| {
+            format!(
+                "{} / {} / {}",
+                s.codec_integrity_errors, s.codec_decode_errors, s.codec_timeouts
+            )
+        })
+        .unwrap_or_else(|| text.not_measured.to_string());
     let target = cache
         .target_bytes
         .map(|bytes| fmt_bytes(bytes, language))
@@ -167,8 +192,7 @@ pub(super) fn draw_details(
         .map(|bytes| fmt_bytes(bytes, language))
         .unwrap_or_else(|| text.not_measured.to_string());
     let fill = cache
-        .fill_pct()
-        .map(|pct| format!("{pct}%"))
+        .fill_label()
         .unwrap_or_else(|| text.not_measured.to_string());
     let lines = vec![
         Line::from(text.cache_origin),
@@ -182,10 +206,10 @@ pub(super) fn draw_details(
         Line::from(format!(
             " {}: {} · {}: {} · workspace: {}",
             text.physical,
-            fmt_bytes(cache.physical_used(), language),
+            worker_bytes(cache.physical_used()),
             text.logical,
-            fmt_bytes(cache.held_bytes.unwrap_or(0), language),
-            fmt_bytes(cache.workspace_bytes, language)
+            held,
+            worker_bytes(cache.workspace_bytes)
         )),
         Line::from(format!(
             " {}: {}   {}: {}",
@@ -207,7 +231,7 @@ pub(super) fn draw_details(
             " {}: {} · {}: {}",
             text.physical,
             target,
-            text.logical_capacity,
+            super::pick(language, "estimated logical cache", "cache lógico estimado"),
             cache
                 .logical_target()
                 .map(|bytes| fmt_bytes(bytes, language))
@@ -215,25 +239,36 @@ pub(super) fn draw_details(
         )),
         Line::from(format!(
             " {}: {} · {}: {} · {}",
-            text.target,
-            target,
+            text.logical_capacity,
+            cache
+                .logical_capacity_bytes
+                .map(|bytes| fmt_bytes(bytes, language))
+                .unwrap_or_else(|| text.not_measured.to_string()),
             dashboard_phrase(language, DashboardPhrase::CompressedBytesLabel),
-            fmt_bytes(cache.compressed_payload_bytes, language),
+            worker_bytes(cache.compressed_payload_bytes),
             text.no_spill,
         )),
         Line::from(format!(
-            " {}: {}",
+            " {}: {} = {counters}",
             text.counters,
             dashboard_phrase(language, DashboardPhrase::CountersSummary)
         )),
+        Line::from(format!(
+            " {}: {}",
+            text.served,
+            cache
+                .served_bytes
+                .map(|bytes| fmt_bytes(bytes, language))
+                .unwrap_or_else(|| text.not_measured.to_string())
+        )),
         Line::from(dashboard_phrase(language, DashboardPhrase::RestartPlanHint)),
         Line::from(format!(
-            " {}: {}: {} │ {}: {} MB/s",
+            " {}: {}: {} │ {}: {} MiB/s",
             dashboard_phrase(language, DashboardPhrase::RealTimeSpeed),
             dashboard_phrase(language, DashboardPhrase::ReadLabel),
-            fmt_rate(observation.control_plane.swap_read_mbs),
+            language.number(fmt_rate(observation.control_plane.swap_read_mbs)),
             dashboard_phrase(language, DashboardPhrase::WriteLabel),
-            fmt_rate(observation.control_plane.swap_write_mbs)
+            language.number(fmt_rate(observation.control_plane.swap_write_mbs))
         )),
         Line::from(format!(
             " {}: {}",

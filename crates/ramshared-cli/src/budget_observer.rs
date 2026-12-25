@@ -135,6 +135,7 @@ fn run_queries_with<C: ProcessControl>(
     state: &'static State<C>,
     lease: PathBuf,
     uid: u32,
+    mut permitted: impl FnMut() -> bool,
     mut make: impl FnMut(File) -> Command,
 ) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -151,6 +152,10 @@ fn run_queries_with<C: ProcessControl>(
             }
             let start = Instant::now();
             next = start + PERIOD;
+            if !permitted() {
+                state.clear();
+                continue;
+            }
             let result = (|| {
                 let stamp = unix_ms()?;
                 let held = ramshared_exec::inherited_lease::acquire(&lease, uid)
@@ -166,7 +171,12 @@ fn run_queries_with<C: ProcessControl>(
                         *sample = Some((report, start));
                     }
                 }
-                Err(error) => state.failed(&error),
+                Err(error) => {
+                    state.failed(&error);
+                    // A timeout can consume the whole period. Do not
+                    // immediately spawn another helper on a busy machine.
+                    next = Instant::now() + PERIOD;
+                }
             }
         }
     }));
@@ -175,17 +185,24 @@ fn run_queries_with<C: ProcessControl>(
     }
     state.settle();
 }
+fn make_probe_command(image_fd: std::os::fd::RawFd, held: File) -> Command {
+    let mut command = Command::new(format!("/proc/self/fd/{image_fd}"));
+    command.arg("__gpu_budget_probe").stdin(Stdio::from(held));
+    command
+}
 pub(crate) fn start() -> Result<Observer, String> {
     static STATE: OnceLock<State> = OnceLock::new();
     let image = transport::probe_image()?;
     let listener = transport::bind(SOCKET_NAME)?;
     let state = STATE.get_or_init(|| State::new(NativeProcessControl));
     start_with(state, listener, move || {
-        run_queries_with(state, PathBuf::from(LEASE_PATH), 0, |held| {
-            let mut command = Command::new(format!("/proc/self/fd/{}", image.as_raw_fd()));
-            command.arg("__gpu_budget_probe").stdin(Stdio::from(held));
-            command
-        })
+        run_queries_with(
+            state,
+            PathBuf::from(LEASE_PATH),
+            0,
+            crate::supervisor::off_probe_permitted,
+            |held| make_probe_command(image.as_raw_fd(), held),
+        )
     })
 }
 fn start_with(

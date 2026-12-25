@@ -628,21 +628,6 @@ fn dashboard_header_uses_installed_release_version_and_gpu_panel_shows_detected_
     meta.version_line = format_dashboard_version_line("1.0.8", Some("v1.0.9-rc.3"), sha, "clean");
     meta.detected_gpu = Some(uma.clone());
 
-    let draw_screen = |o: &Observation, m: &DashboardMetadata, lang: Language| {
-        let mut terminal = Terminal::new(TestBackend::new(148, 36)).unwrap();
-        terminal
-            .draw(|frame| draw(frame, o, &DashHistory::default(), m, lang, Screen::Main))
-            .unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .chunks(148)
-            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
     // Uncertain daemon liveness preserves fail-closed "Worker VRAM budget: not measured" + leading padding.
     let rendered_en = draw_screen(&obs, &meta, Language::En);
     assert!(rendered_en.contains("RamShared CLI v1.0.9-rc.3 · 148ddc46 (clean)"));
@@ -661,6 +646,8 @@ fn dashboard_header_uses_installed_release_version_and_gpu_panel_shows_detected_
         .status
         .insert("daemon".into(), json!({"alive": false, "pid": null}));
     meta.host_wddm_gpu = Some(HostWddmGpuSample {
+        luid_token: "luid_0x00000000_0x000110a0_phys_0".into(),
+        vmmem_bytes: None,
         dedicated_used_bytes: 758_284_288,
         shared_used_bytes: 292_294_656,
         busy_pct: 14,
@@ -671,6 +658,8 @@ fn dashboard_header_uses_installed_release_version_and_gpu_panel_shows_detected_
             subsys_id: 0x8809_1043,
             revision: 0xC9,
         }),
+        processes: Vec::new(),
+        charts: Default::default(),
         observed_at: Instant::now(),
     });
     let live_wddm_en = draw_screen(&stopped, &meta, Language::En);
@@ -702,11 +691,15 @@ fn dashboard_header_uses_installed_release_version_and_gpu_panel_shows_detected_
 
     // Expired host WDDM sample (> 15 s) is NEVER rendered as live; cleanly stopped daemon shows inactive.
     meta.host_wddm_gpu = Some(HostWddmGpuSample {
+        luid_token: "luid_0x00000000_0x000110a0_phys_0".into(),
+        vmmem_bytes: None,
         dedicated_used_bytes: 758_284_288,
         shared_used_bytes: 0,
         busy_pct: 88,
         engine_kind: "3D".to_string(),
         hardware_ids: None,
+        processes: Vec::new(),
+        charts: Default::default(),
         observed_at: Instant::now() - HOST_WDDM_MAX_AGE - Duration::from_secs(2),
     });
     let expired_en = draw_screen(&stopped, &meta, Language::En);
@@ -745,11 +738,15 @@ fn dashboard_header_uses_installed_release_version_and_gpu_panel_shows_detected_
     standby.status.insert("tiers".into(), json!({}));
     meta.detected_gpu = Some(uma);
     meta.host_wddm_gpu = Some(HostWddmGpuSample {
+        luid_token: "luid_0x00000000_0x000110a0_phys_0".into(),
+        vmmem_bytes: None,
         dedicated_used_bytes: 512 * MIB,
         shared_used_bytes: 0,
         busy_pct: 5,
         engine_kind: "3D".to_string(),
         hardware_ids: None,
+        processes: Vec::new(),
+        charts: Default::default(),
         observed_at: Instant::now(),
     });
     let calm_en = draw_screen(&standby, &meta, Language::En);
@@ -844,6 +841,8 @@ fn live_d3d12_worker_renders_vega_adapter_board_carveout_floor_and_d3d12_worker_
         admitted_bytes: 480 * MIB,
     });
     meta.host_wddm_gpu = Some(HostWddmGpuSample {
+        luid_token: "luid_0x00000000_0x000110a0_phys_0".into(),
+        vmmem_bytes: None,
         dedicated_used_bytes: used,
         shared_used_bytes: 0,
         busy_pct: 12,
@@ -854,21 +853,12 @@ fn live_d3d12_worker_renders_vega_adapter_board_carveout_floor_and_d3d12_worker_
             subsys_id: 0x8809_1043,
             revision: 0xc9,
         }),
+        processes: Vec::new(),
+        charts: Default::default(),
         observed_at: Instant::now(),
     });
 
-    let mut terminal = Terminal::new(TestBackend::new(148, 36)).unwrap();
-    terminal
-        .draw(|frame| draw(frame, &obs, &DashHistory::default(), &meta, Language::En, Screen::Main))
-        .unwrap();
-    let rendered = terminal
-        .backend()
-        .buffer()
-        .content()
-        .chunks(148)
-        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let rendered = draw_screen(&obs, &meta, Language::En);
 
     assert!(
         rendered.contains("Adapter: AMD Radeon Vega 7 (Ryzen 5 5600G)"),
@@ -887,4 +877,99 @@ fn live_d3d12_worker_renders_vega_adapter_board_carveout_floor_and_d3d12_worker_
         rendered.contains("RamShared D3D12 worker"),
         "{rendered}"
     );
+}
+
+fn draw_screen(o: &Observation, m: &DashboardMetadata, lang: Language) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(148, 36)).unwrap();
+    terminal
+        .draw(|frame| draw(frame, o, &DashHistory::default(), m, lang, Screen::Main))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(148)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn gpu_card_shows_standby_verified_failover_and_live_wddm_processes_without_hiding_uncertain_state() {
+    use crate::monitor::dashboard::gpu_status::DetectedGpuSummary;
+    use crate::monitor::dashboard::host_wddm_gpu::{HostWddmGpuProcess, HostWddmGpuSample};
+    use crate::readiness::d3d12_probe::ObservedAdapterKind;
+    use std::time::Instant;
+
+    const MIB: u64 = 1024 * 1024;
+    let mut meta = metadata();
+    meta.detected_gpu = Some(DetectedGpuSummary {
+        name: "AMD Radeon Vega 7 (Ryzen 5 5600G)".into(),
+        raw_name: "AMD Radeon(TM) Graphics".into(),
+        kind: ObservedAdapterKind::IntegratedUma,
+        dedicated_bytes: 2_130_460_672,
+        admitted_bytes: 0,
+    });
+    meta.host_wddm_gpu = Some(HostWddmGpuSample {
+        luid_token: "luid_0x00000000_0x000110a0_phys_0".into(),
+        vmmem_bytes: None,
+        dedicated_used_bytes: 720 * MIB,
+        shared_used_bytes: 220 * MIB,
+        busy_pct: 14,
+        engine_kind: "3D".into(),
+        hardware_ids: None,
+        processes: vec![
+            HostWddmGpuProcess { pid: 1948, name: Some("dwm".into()), engine_kind: "3D".into(), busy_pct: 11 },
+            HostWddmGpuProcess { pid: 4242, name: None, engine_kind: "Compute".into(), busy_pct: 3 },
+        ],
+        charts: Default::default(),
+        observed_at: Instant::now(),
+    });
+    let mut failover = active_cache_observation();
+    failover.gpu = None;
+    failover.status.insert("daemon".into(), json!({"alive": true, "pid": 3353635}));
+    failover.status.insert("cache_state".into(), json!("UNAVAILABLE"));
+    failover.status.insert("origin_state".into(), json!("READY"));
+    failover.status.remove("host_gpu_activity");
+
+    let fail_en = draw_screen(&failover, &meta, Language::En);
+    assert!(fail_en.contains("Worker VRAM cache: SSD failover (cache unavailable)"), "{fail_en}");
+    assert!(!fail_en.contains("Worker VRAM budget: not measured"), "{fail_en}");
+    assert!(fail_en.contains("GPU proc: dwm (pid 1948) · 3D 11%"), "{fail_en}");
+    assert!(fail_en.contains("GPU proc: pid 4242 · Compute 3%"), "{fail_en}");
+    let fail_pt = draw_screen(&failover, &meta, Language::PtBr);
+    assert!(fail_pt.contains("Cache VRAM do worker: failover SSD (cache indisponível)"), "{fail_pt}");
+
+    // Adverse control (#13, Audit C6): origin != READY stays fail-closed ("not measured").
+    let mut origin_down = failover.clone();
+    origin_down.status.insert("origin_state".into(), json!("OFF"));
+    let down_en = draw_screen(&origin_down, &meta, Language::En);
+    assert!(down_en.contains("Worker VRAM budget: not measured"), "{down_en}");
+    assert!(!down_en.contains("SSD failover"), "{down_en}");
+
+    // Cleanly stopped STANDBY view (lifecycle.rs::draw_calm_gpu) renders "standby" + live WDDM processes.
+    let mut standby = active_cache_observation();
+    standby.gpu = None;
+    standby.status.insert("daemon".into(), json!({"alive": false, "pid": null}));
+    standby.status.insert("cache_state".into(), json!("OFF"));
+    standby.status.insert("origin_state".into(), json!("OFF"));
+    standby.status.insert("overall_state".into(), json!("OFF"));
+    standby.status.insert("protection_state".into(), json!("OFF"));
+    standby.status.insert("guardian_state".into(), json!("OFF"));
+    standby.status.insert("tiers".into(), json!({}));
+    let calm_en = draw_screen(&standby, &meta, Language::En);
+    assert!(calm_en.contains("2.0 GiB carve-out · standby"), "{calm_en}");
+    assert!(!calm_en.contains("0 B admitted"), "{calm_en}");
+    assert!(calm_en.contains("GPU proc: dwm (pid 1948) · 3D 11%"), "{calm_en}");
+    let calm_pt = draw_screen(&standby, &meta, Language::PtBr);
+    assert!(calm_pt.contains("2,0 GiB carve-out · em espera"), "{calm_pt}");
+
+    // Fresh WDDM sample with zero active processes shows calm idle line rather than blank space.
+    meta.host_wddm_gpu.as_mut().unwrap().processes.clear();
+    assert!(!draw_screen(&failover, &meta, Language::En).contains("GPU processes: idle"));
+    meta.host_wddm_gpu.as_mut().unwrap().busy_pct = 0;
+    let idle_en = draw_screen(&failover, &meta, Language::En);
+    assert!(idle_en.contains("GPU processes: idle (0%)"), "{idle_en}");
+    let idle_pt = draw_screen(&failover, &meta, Language::PtBr);
+    assert!(idle_pt.contains("Processos GPU: ociosos (0%)"), "{idle_pt}");
 }

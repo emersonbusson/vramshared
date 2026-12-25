@@ -282,7 +282,7 @@ fn product_origin_mode_does_not_preallocate_logical_capacity() {
     .expect("sealed origin manifest args");
     let wsl2_error = match select_daemon_action_for(args, Some(true)) {
         Err(error) => error,
-        Ok(_) => panic!("the product NBD swap path needs the operator's acknowledgment"),
+        Ok(_) => panic!("WSL NBD must stay closed"),
     };
     assert!(wsl2_error.to_string().contains("NBD"));
     assert!(
@@ -295,7 +295,7 @@ fn product_origin_mode_does_not_preallocate_logical_capacity() {
         "the refusal names the acknowledgment: {wsl2_error}"
     );
 
-    // The explicit acknowledgment admits a measured WSL2 host, and never a platform the probe did not measure.
+    // Old enrollment tokens cannot prove page availability.
     let accepted = || {
         AppArgs::parse_from(&daemon_argv(&[
             "ramsharedd",
@@ -307,7 +307,7 @@ fn product_origin_mode_does_not_preallocate_logical_capacity() {
     };
     assert!(matches!(
         select_daemon_action_for(accepted(), Some(true)),
-        Ok(DaemonAction::Nbd(_))
+        Err(error) if error.to_string().contains("last-link")
     ));
     assert!(
         select_daemon_action_for(accepted(), None).is_err(),
