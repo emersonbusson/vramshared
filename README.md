@@ -71,6 +71,10 @@ see [Documentation/admin-guide/install-and-wizard.rst](Documentation/admin-guide
 
 ## Live Demo (`ramshared top` & `ramshared menu`)
 
+[Open the live dashboard and release history](https://ramshared.vercel.app/#changelog).
+For a stale frame, press `r` in `ramshared top`. See the [operator guide](Documentation/admin-guide/operations.rst) for automatic redraw, passive monitoring and optional foreground build limits.
+
+
 https://github.com/user-attachments/assets/c3cab228-a013-40be-b0f2-78dc820f84ee
 
 *Full `3m 48s` 1080p real-terminal capture (`v1.0.8-rc.2`, clean tree `0a30a61e`, 11.7 GiB WSL2 guest + NVIDIA RTX 2060 6 GiB VRAM):

@@ -258,3 +258,64 @@ Legacy Migration
 To migrate an active earlier cascade to the current sealed lifecycle binding::
 
     $ ramshared migrate-cascade --from-legacy
+
+Recovering a terminal after an update
+=====================================
+
+Keep ``ramshared top`` open during an attended update. The dashboard
+repaints after a resize, when it resumes, and every five seconds while
+frames are being drawn. Press ``r`` to request a full redraw immediately.
+If input stops responding, check system memory pressure from another
+terminal. A redraw requires a running process and a responsive terminal.
+
+An unprivileged reader can check the small root-owned summary at
+``/run/ramshared-root-status-view.json``. Keep ``/run/ramshared`` private.
+An unknown or stale reading does not confirm that a service is healthy.
+
+Optional build limits
+=====================
+
+The examples in ``scripts/safety/optional/`` are opt-in. The normal
+installer does not enable them. On a system with a user systemd manager,
+cgroup v2 and swap accounting, run the following from the source root::
+
+    $ python3 -I scripts/safety/optional/ramshared_build.py -- make -j1
+
+The launcher holds ``$HOME/.cache/wsl-build.lock`` until the command exits.
+Use one account and one foreground build at a time across projects. Check
+for existing builds outside the queue first. Admission requires at least
+25% available RAM, at least 1 GiB free swap and memory PSI full avg10
+below 2%. A refusal before launch returns 75. Wait for pressure to ease.
+The group uses one CPU, a 16% soft memory limit, a 24% hard limit and
+1 GiB of swap. A job that exceeds its budget may be terminated.
+
+For a direct local Docker run, review and install ``ramsharedbuild.slice``
+as a system unit with the same limits and start it first. Use the local
+systemd cgroup driver and pass ``docker run --rm ...`` directly to the
+launcher. Separate jobs, background commands, Compose and BuildKit do not
+inherit this guarantee. The launcher does not change existing containers.
+
+Optional passive logging
+========================
+
+Use the optional logger only on a passive system without a Windows
+guardian. Review the unit paths and preserve the previous service
+configuration before installing any examples. The drop-in
+``ramshared-local-log.conf`` replaces the health service command. It
+samples every three seconds and keeps logs in ``/var/log/ramshared``.
+Restrict the directory to root. Treat the raw log as private.
+
+The matching service and timer expect the drop-in to be named
+``50-local-log.conf`` under the system health unit, and the Python
+helper ``ramshared_collector.py`` at
+``/usr/local/libexec/ramshared-collector-check``. The check can restart
+only the matching active passive logger after systemd loses its recorded
+start PID. It checks for a recent unknown summary, the installed image,
+the running command and the absence of an install transaction. Disable
+the timer and restore the original health unit before enabling a guardian
+or active tier. Reload systemd and confirm the service configuration.
+
+To check the examples without touching a service::
+
+    $ cd scripts/safety/optional
+    $ python3 -B -m unittest discover -s tests
