@@ -342,7 +342,7 @@ fn low_reserve_warning_preserves_the_reading_without_prescribing_a_fixed_size() 
             let advice = recommendations_for(&report).join(" ");
             let output = format!("{} {advice}", render_json(&report));
             for unsupported in ["524288", "512 MiB", "99-ramshared-performance.conf"] {
-                assert!(!output.contains(unsupported), "{output}");
+                assert!(!output.contains(unsupported), "unexpected {unsupported}");
             }
             assert_eq!(advice.contains("vm.page-cluster=0"), cluster == Some(3));
         }
