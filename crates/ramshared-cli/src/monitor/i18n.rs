@@ -14,6 +14,17 @@ use serde::{Deserialize, Serialize};
 
 /// Portuguese display strings for the interactive menu and lifecycle panel.
 pub(crate) mod pt_br {
+    pub(crate) const CACHE_LOGICAL: &str = "Dados no cache da VRAM";
+    pub(crate) const CACHE_SLABS: &str = "Blocos de VRAM";
+    pub(crate) const CACHE_WORKSPACE: &str = "Memória de trabalho do codec";
+    pub(crate) const CACHE_ENCODED: &str = "Dados codificados";
+    pub(crate) const CACHE_RAW: &str = "Dados brutos";
+    pub(crate) const CACHE_BYPASS: &str = "Dados sem passar pelo codec";
+    pub(crate) const CACHE_METADATA: &str = "Metadados";
+    pub(crate) const CODEC_ERRORS: &str = "Erros do codec";
+    pub(crate) const CODEC_INTEGRITY: &str = "integridade";
+    pub(crate) const CODEC_DECODE: &str = "decodificação";
+    pub(crate) const CODEC_TIMEOUT: &str = "tempo esgotado";
     pub(crate) const TOP_TITLE: &str = "Painel ao Vivo (top)";
     pub(crate) const TOP_SUMMARY: &str = "RAM, ZRAM, cache GPU VRAM e SSD em tempo real";
     pub(crate) const TOP_DETAIL: &str = "Abre o painel interativo de telemetria no idioma ativo. Acompanhe em tempo real a compressão ZRAM (Tier 1), o cache GPU VRAM (Tier 2), o transbordo SSD (Tier 3) e PSI. Teclas: [p] pressão, [d] detalhes, [?] glossário, [l] idioma, [q] voltar.";
@@ -233,6 +244,8 @@ pub struct Text {
     pub pressure_page: &'static str,
     pub host_windows: &'static str,
     pub guest_psi: &'static str,
+    pub memory_limits: &'static str,
+    pub cgroup_kills: &'static str,
     pub thresholds: &'static str,
     pub supervisor: &'static str,
     /// The control-plane authority's own state, beside the cache's state.
@@ -312,6 +325,8 @@ pub const EN: Text = Text {
     pressure_page: "PRESSURE",
     host_windows: "HOST WINDOWS",
     guest_psi: "GUEST WSL2 (PSI)",
+    memory_limits: "RAM and swap are totals. A container can reach its own limit first.",
+    cgroup_kills: "OOM kills (cgroup total)",
     thresholds: "limits: <1% healthy · >=1% attention · >=2% guard · >=5% critical · >=10% emergency",
     supervisor: "supervisor",
     control_plane: "CONTROL PLANE",
@@ -332,9 +347,9 @@ pub const EN: Text = Text {
         "control reserve: memory the control plane keeps free to avoid host freezes.",
     ],
     pressure_help: &[
-        "full: all non-idle tasks stalled; the supervisor trigger.",
-        "some: at least one task stalled; context only, never a trigger.",
-        "thresholds are policy, not a 0-100% limit.",
+        "Full measures time when all active tasks wait for memory.",
+        "Some measures time when at least one task waits for memory.",
+        "Closing admission blocks new managed jobs. Running jobs continue.",
     ],
 };
 
@@ -401,6 +416,8 @@ pub const PT: Text = Text {
     pressure_page: "PRESSÃO",
     host_windows: "WINDOWS (host)",
     guest_psi: "GUEST WSL2 (PSI)",
+    memory_limits: "RAM e swap são totais. Um contêiner pode atingir seu limite antes.",
+    cgroup_kills: "Encerramentos por OOM (total dos cgroups)",
     thresholds: "limites: <1% saudável · ≥1% atenção · ≥2% guarda · ≥5% crítico · ≥10% emergência",
     supervisor: "supervisor",
     control_plane: "PLANO DE CONTROLE",
@@ -421,9 +438,9 @@ pub const PT: Text = Text {
         "reserva do controle: memória que o plano de controle mantém livre para evitar travamentos.",
     ],
     pressure_help: &[
-        "full: todas as tarefas não-idle travadas; é o gatilho do supervisor.",
-        "some: pelo menos uma tarefa travada; só contexto, nunca gatilho.",
-        "os limites são política, não um teto de 0–100%.",
+        "Full mede o tempo em que todas as tarefas ativas esperam por memória.",
+        "Some mede o tempo em que pelo menos uma tarefa espera por memória.",
+        "Fechar a admissão bloqueia novas tarefas gerenciadas. As atuais continuam.",
     ],
 };
 
@@ -674,8 +691,7 @@ pub(super) fn dashboard_phrase(language: Language, phrase: DashboardPhrase) -> &
         }
         (Language::En, DashboardPhrase::EffectiveRatio) => "effective ratio",
         (Language::PtBr, DashboardPhrase::EffectiveRatio) => "razão efetiva",
-        (Language::En, DashboardPhrase::Workspace) => "workspace",
-        (Language::PtBr, DashboardPhrase::Workspace) => "workspace",
+        (_, DashboardPhrase::Workspace) => "workspace",
         (Language::En, DashboardPhrase::RecentSamplesPct) => "recent samples, 0–100%",
         (Language::PtBr, DashboardPhrase::RecentSamplesPct) => "amostras recentes, 0–100%",
         (Language::En, DashboardPhrase::HostTelemetryAbsent) => {
@@ -730,10 +746,8 @@ pub(super) fn dashboard_phrase(language: Language, phrase: DashboardPhrase) -> &
         (Language::PtBr, DashboardPhrase::WriteLabel) => "Escrita",
         (Language::En, DashboardPhrase::BatchWrites) => "origin writes",
         (Language::PtBr, DashboardPhrase::BatchWrites) => "escritas na origem",
-        (Language::En, DashboardPhrase::GpuCodecName) => "GPU LZ4",
-        (Language::PtBr, DashboardPhrase::GpuCodecName) => "GPU LZ4",
-        (Language::En, DashboardPhrase::SlabLabel) => "slab",
-        (Language::PtBr, DashboardPhrase::SlabLabel) => "slab",
+        (_, DashboardPhrase::GpuCodecName) => "GPU LZ4",
+        (_, DashboardPhrase::SlabLabel) => "slab",
         (Language::En, DashboardPhrase::SavedLabel) => "saved",
         (Language::PtBr, DashboardPhrase::SavedLabel) => "economizados",
         (Language::En, DashboardPhrase::PagesOneToOne) => "pages 1:1",
@@ -742,8 +756,7 @@ pub(super) fn dashboard_phrase(language: Language, phrase: DashboardPhrase) -> &
         (Language::PtBr, DashboardPhrase::CodecAwaitingTier2) => {
             "pronto · aguardando uso do Tier 2"
         }
-        (Language::En, DashboardPhrase::Tier2SwapLabel) => "NBD",
-        (Language::PtBr, DashboardPhrase::Tier2SwapLabel) => "NBD",
+        (_, DashboardPhrase::Tier2SwapLabel) => "NBD",
         (Language::En, DashboardPhrase::CompressedBytesLabel) => "compressed payload",
         (Language::PtBr, DashboardPhrase::CompressedBytesLabel) => "payload comprimido",
     }

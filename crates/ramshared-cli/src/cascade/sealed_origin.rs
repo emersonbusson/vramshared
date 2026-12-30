@@ -485,7 +485,7 @@ fn read_guardian_proof(path: &Path, file: &fs::File) -> std::io::Result<(String,
         || after.len() != before.len()
         || after.modified()? != before.modified()?
     {
-        return Err(Error::from(ErrorKind::InvalidData));
+        return Err(Error::from(ErrorKind::WouldBlock));
     }
     #[cfg(unix)]
     {
@@ -498,26 +498,49 @@ fn read_guardian_proof(path: &Path, file: &fs::File) -> std::io::Result<(String,
     Ok((text, before.modified()?))
 }
 
-fn read_current_guardian_proof(
+fn is_transient_guardian_read_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::PermissionDenied
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EBUSY | libc::ESTALE)) {
+        return true;
+    }
+    false
+}
+
+pub(super) fn read_current_guardian_proof(
     mut read: impl FnMut() -> std::io::Result<(String, SystemTime)>,
 ) -> std::io::Result<(String, SystemTime)> {
-    use std::io::ErrorKind;
+    const RETRY_DELAYS_MS: [u64; 3] = [5, 10, 15];
+    const MAX_RETRY_WINDOW: Duration = Duration::from_millis(100);
     let start = std::time::Instant::now();
-    match read() {
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::NotFound
-                    | ErrorKind::Interrupted
-                    | ErrorKind::WouldBlock
-                    | ErrorKind::OutOfMemory
-            ) && start.elapsed() < Duration::from_millis(50) =>
-        {
-            // A single retry covers transient interop and rename failures.
-            std::thread::yield_now();
-            read()
+    let mut attempt = 0usize;
+    loop {
+        match read() {
+            Ok(proof) => return Ok(proof),
+            Err(error)
+                if is_transient_guardian_read_error(&error)
+                    && attempt < RETRY_DELAYS_MS.len()
+                    && start.elapsed() < MAX_RETRY_WINDOW =>
+            {
+                let remaining = MAX_RETRY_WINDOW.saturating_sub(start.elapsed());
+                let delay = Duration::from_millis(RETRY_DELAYS_MS[attempt]).min(remaining);
+                attempt += 1;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(error) => return Err(error),
         }
-        result => result,
     }
 }
 
@@ -688,7 +711,7 @@ mod guardian_read_tests {
     use std::io::{Error, ErrorKind};
 
     #[test]
-    fn guardian_only_retries_transient_reads_once() {
+    fn guardian_retries_bounded_transient_reads_and_skips_permanent() {
         let mut attempts = 0;
         let result = read_current_guardian_proof(|| {
             attempts += 1;
@@ -700,9 +723,10 @@ mod guardian_read_tests {
         });
         assert_eq!(result.unwrap().0, "fresh");
         for (kind, count) in [
-            (ErrorKind::NotFound, 2),
+            (ErrorKind::NotFound, 4),
+            (ErrorKind::PermissionDenied, 4),
             (ErrorKind::InvalidData, 1),
-            (ErrorKind::PermissionDenied, 1),
+            (ErrorKind::Other, 1),
         ] {
             attempts = 0;
             let error = read_current_guardian_proof(|| {

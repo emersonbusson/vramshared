@@ -21,33 +21,37 @@ use std::path::Path;
 /// built before any effect; a unit the operator left off is never started; a
 /// uncertain restart is named and defers the remaining units.
 pub(crate) fn sync_selected_release() -> Option<JointMoveReport> {
+    sync_selected_release_with_progress(
+        Path::new(PRODUCT_ROOT),
+        &TransitionPaths::production(),
+        &SystemProductProcessView::default(),
+        "systemctl",
+    )
+}
+
+pub(super) fn sync_selected_release_with_progress(
+    product_root: &Path,
+    paths: &TransitionPaths,
+    view: &dyn ProductProcessView,
+    systemctl_bin: &str,
+) -> Option<JointMoveReport> {
     let progress = crate::operation_progress::OperationProgressGuard::start(
         crate::operation_progress::OperationKind::ReleaseSync,
         "observe_fleet",
         2,
     );
     let reporter = progress.reporter();
-    sync_selected_release_from(
-        Path::new(PRODUCT_ROOT),
-        &TransitionPaths::production(),
-        |guard, root, selected| {
-            reporter.update(crate::operation_progress::ProgressUpdate {
-                phase: "restart_services",
-                step_index: 2,
-                target: Some("systemd"),
-                completed_bytes: 0,
-                total_bytes: 0,
-                throughput_mib_per_s: None,
-            });
-            apply_systemd_guarded(
-                guard,
-                root,
-                selected,
-                &SystemProductProcessView::default(),
-                "systemctl",
-            )
-        },
-    )
+    sync_selected_release_from(product_root, paths, |guard, root, selected| {
+        reporter.update(crate::operation_progress::ProgressUpdate {
+            phase: "restart_services",
+            step_index: 2,
+            target: Some("systemd"),
+            completed_bytes: 0,
+            total_bytes: 0,
+            throughput_mib_per_s: None,
+        });
+        apply_systemd_guarded(guard, root, selected, view, systemctl_bin)
+    })
 }
 
 pub(super) fn apply_systemd_guarded(

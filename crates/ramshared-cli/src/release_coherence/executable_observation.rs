@@ -29,9 +29,33 @@ impl ObservedExecutable {
         })
     }
 
-    /// Verify exact SHA-256 byte identity against `candidate`.
-    pub(super) fn matches_target_bytes(&self, candidate: &Path) -> bool {
-        sha256_target(candidate).is_some_and(|digest| digest == self.sha256)
+    /// A live, pinned executable already owns a measured digest. Only reuse
+    /// it for another name of that same executing file. A bare (dev, ino)
+    /// cannot authenticate a mutable target across two observations.
+    pub(super) fn matches_target(&self, candidate: &Path) -> bool {
+        let Some(mut file) = crate::release_identity::open_regular_follow(candidate) else {
+            return false;
+        };
+        let Ok(opened) = file.metadata() else {
+            return false;
+        };
+        if !opened.is_file()
+            || opened.len() != self.metadata.len()
+            || !crate::installed_image::same_file_identity(&self.metadata, &opened)
+        {
+            return false;
+        }
+        let matches = if self.process.is_some() {
+            self.still_matches()
+        } else {
+            crate::installed_image::sha256_reader(&mut file)
+                .is_some_and(|digest| digest == self.sha256)
+        };
+        matches
+            && std::fs::metadata(candidate).is_ok_and(|current| {
+                crate::installed_image::same_file_identity(&opened, &current)
+                    && opened.len() == current.len()
+            })
     }
 
     pub(super) fn open_process(pid: u32) -> Option<Self> {
@@ -60,14 +84,24 @@ impl ObservedExecutable {
         {
             return false;
         }
-        std::fs::metadata(&self.path)
+        let Some(current) = std::fs::metadata(&self.path)
             .ok()
             .filter(|metadata| metadata.is_file())
-            .is_some_and(|metadata| {
-                crate::installed_image::same_file_identity(&self.metadata, &metadata)
-            })
-            && sha256_target(&self.path).is_some_and(|digest| digest == self.sha256)
-            && self.process.as_ref().is_none_or(process_alive)
+        else {
+            return false;
+        };
+        if !crate::installed_image::same_file_identity(&self.metadata, &current) {
+            return false;
+        }
+        if let Some(pidfd) = self.process.as_ref() {
+            // An executing Linux image held by a live pidfd is write-denied
+            // by the kernel VFS (`ETXTBSY`), so unchanged `(dev, ino, len, mtime)`
+            // with a live pidfd confirms the same mapped bytes without re-hashing.
+            return current.len() == self.metadata.len()
+                && current.modified().ok() == self.metadata.modified().ok()
+                && process_alive(pidfd);
+        }
+        sha256_target(&self.path).is_some_and(|digest| digest == self.sha256)
     }
 }
 
@@ -148,6 +182,7 @@ mod tests {
         );
         let image = ObservedExecutable::open_process(child.0.id()).expect("pin child image");
         assert!(image.still_matches());
+        assert!(image.matches_target(Path::new("/usr/bin/sleep")));
         child.0.kill().expect("stop owned child");
         child.0.wait().expect("reap owned child");
         assert!(!process_alive(
@@ -155,6 +190,7 @@ mod tests {
         ));
         assert!(!image.still_matches());
         assert!(ObservedExecutable::open_process(0).is_none());
+        assert!(ObservedExecutable::open_process(u32::MAX).is_none());
     }
 
     #[test]
@@ -168,13 +204,28 @@ mod tests {
         std::fs::write(&target, b"version-a-binary").expect("write target v1");
         let obs = ObservedExecutable::open(path.clone()).expect("open");
         assert!(obs.still_matches());
-        assert!(obs.matches_target_bytes(&target));
+        // Matching bytes alone cannot bind a different inode to the process.
+        assert!(!obs.matches_target(&target));
+        assert!(obs.matches_target(&path));
 
         std::fs::write(&target, b"version-b-binary").expect("mutate target");
-        assert!(!obs.matches_target_bytes(&target));
+        assert!(!obs.matches_target(&target));
 
         std::fs::write(&path, b"version-b-binary").expect("mutate in place");
         assert!(!obs.still_matches());
+
+        let link = dir.join("target-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink target");
+        let obs2 = ObservedExecutable::open(target.clone()).expect("open v2");
+        assert!(obs2.matches_target(&target));
+        assert!(obs2.matches_target(&link));
+        std::fs::write(&target, b"version-c-binary").expect("same-length rewrite");
+        assert!(!obs2.matches_target(&link));
+        std::fs::write(&target, b"short").expect("truncate target");
+        assert!(!obs2.matches_target(&target));
+        std::fs::remove_file(&target).expect("remove target");
+        assert!(!obs2.still_matches());
+        assert!(!obs2.matches_target(&link));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

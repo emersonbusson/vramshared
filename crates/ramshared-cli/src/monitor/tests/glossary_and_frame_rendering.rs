@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -32,6 +33,9 @@ fn tier_fill_of_a_zero_capacity_tier_is_not_a_percentage() {
     // a missing baseline.
     assert_eq!(tier_fill_pct(123, 0), None);
     assert_eq!(tier_fill_pct(0, 0), None);
+    assert_eq!(tier_fill_pct(u64::MAX, u64::MAX), Some(100));
+    assert_eq!(tier_fill_pct(u64::MAX, 1), None);
+    assert_eq!(make_tier_bar(u64::MAX, u64::MAX, 5), "[█████]");
     assert_eq!(tier_fill_label(123, None), "n/a");
     assert_eq!(tier_fill_label(0, None), "n/a");
     assert_eq!(tier_peak_label(123, 0), "n/a");
@@ -279,7 +283,7 @@ fn dashboard_renders_notices_and_risk_states() {
         restart_executable: None,
         runtime_notice: Some("runtime notice".into()),
         update_notice: Some("update notice".into()),
-        release_installed: true,
+        release_installed: Some(true),
         detected_gpu: None,
         host_wddm_gpu: None,
     };
@@ -552,7 +556,7 @@ fn tier_presence_status_distinguishes_absence_from_a_measured_off() {
 
 /// A present tier whose figure pair did not arrive publishes the
 /// unmeasured face — never `0` and never `ARMED`-holding-nothing. This is
-/// the EVD-0268 §2.4 face: a missing `used_kib` / `size_kib` key is
+/// the verified test case face: a missing `used_kib` / `size_kib` key is
 /// absence, not a measured zero occupancy.
 #[test]
 fn tier_presence_never_publishes_armed_from_an_absent_figure_key() {

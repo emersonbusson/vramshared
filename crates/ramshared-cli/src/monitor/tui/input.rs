@@ -37,7 +37,6 @@ pub(super) fn requests_exit(
         return false;
     }
     let next = match key.code {
-        KeyCode::Esc if ui.screen == Screen::Main => return true,
         KeyCode::Esc => Screen::Main,
         KeyCode::Char('p') => Screen::Pressure,
         KeyCode::Char('d') => Screen::Details,

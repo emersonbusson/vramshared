@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -47,7 +48,7 @@ use super::i18n::{
 use super::model::{MemoryScope, Observation};
 use super::render::{
     DashHistory, DashboardMetadata, UtilizationStatus, classify_utilization, make_bar,
-    make_tier_bar, tier_fill_pct,
+    make_tier_bar, tier_fill_label, tier_fill_pct,
 };
 
 const KIB: u64 = 1024;
@@ -253,20 +254,21 @@ fn draw_memory(
     let mem = &observation.mem;
     let bar_width = if area.width < 50 { 5 } else { 14 };
     let mut lines = Vec::new();
-    if let Some((total, available)) = mem.ram_pair() {
+    let usage = |label: &str, pair: Option<(u64, u64)>| {
+        let Some((total, available)) = pair else {
+            return Line::from(format!(" {label}: {}", text.unavailable));
+        };
         let used = total.saturating_sub(available);
         let pct = tier_fill_pct(used, total);
         let used_gib = language.number(format!("{:.1}", used as f64 * KIB as f64 / GIB as f64));
         let total_gib = language.number(format!("{:.1}", total as f64 * KIB as f64 / GIB as f64));
-        lines.push(Line::from(format!(
-            " {}   {} {}   {used_gib} / {total_gib} GiB",
-            text.ram,
+        Line::from(format!(
+            " {label:<5} {} {}   {used_gib} / {total_gib} GiB",
             make_tier_bar(used, total, bar_width),
-            pct.map_or_else(|| "n/a".to_string(), |pct| format!("{pct}%")),
-        )));
-    } else {
-        lines.push(Line::from(format!(" {}: {}", text.ram, text.unavailable)));
-    }
+            tier_fill_label(used, pct).trim_start(),
+        ))
+    };
+    lines.push(usage(text.ram, mem.ram_pair()));
     let wsl = matches!(
         observation.memory_scope,
         MemoryScope::Wsl | MemoryScope::Wsl2
@@ -280,8 +282,8 @@ fn draw_memory(
             {
                 pick(
                     language,
-                    " HOST WINDOWS: inactive (host bridge off)",
-                    " WINDOWS (host): inativo (ponte do host parada)",
+                    " HOST WINDOWS: no sample (daemon off)",
+                    " WINDOWS (host): sem leitura (daemon parado)",
                 )
                 .to_string()
             } else {
@@ -289,20 +291,7 @@ fn draw_memory(
             },
         ));
     }
-    if let Some((total, free)) = mem.swap_pair() {
-        let used = total.saturating_sub(free);
-        let pct = tier_fill_pct(used, total);
-        let used_gib = language.number(format!("{:.1}", used as f64 * KIB as f64 / GIB as f64));
-        let total_gib = language.number(format!("{:.1}", total as f64 * KIB as f64 / GIB as f64));
-        lines.push(Line::from(format!(
-            " {}  {} {}   {used_gib} / {total_gib} GiB",
-            text.swap,
-            make_tier_bar(used, total, bar_width),
-            pct.map_or_else(|| "n/a".to_string(), |pct| format!("{pct}%")),
-        )));
-    } else {
-        lines.push(Line::from(format!(" {}: {}", text.swap, text.unavailable)));
-    }
+    lines.push(usage(text.swap, mem.swap_pair()));
     let zram = tier_bytes(observation, "zram");
     let vram = tier_bytes(observation, "vram");
     let disk = tier_bytes(observation, "disk");
@@ -383,9 +372,9 @@ fn draw_memory(
         lines.push(Line::from(format!(" {}", text.not_measured)));
     }
     let scope = match observation.memory_scope {
-        MemoryScope::LinuxHost => pick(language, "Linux host", "host Linux"),
-        MemoryScope::Wsl => pick(language, "WSL guest", "guest WSL"),
-        MemoryScope::Wsl2 => pick(language, "WSL2 guest", "guest WSL2"),
+        MemoryScope::LinuxHost => pick(language, "Linux host total", "total do host Linux"),
+        MemoryScope::Wsl => pick(language, "WSL guest total", "total do guest WSL"),
+        MemoryScope::Wsl2 => pick(language, "WSL2 guest total", "total do guest WSL2"),
     };
     frame.render_widget(
         Paragraph::new(lines).block(
@@ -660,18 +649,18 @@ fn draw_action(
         return;
     }
     let now = action_now_line(observation, language);
-    let disk_pct = tier_bytes(observation, "disk")
-        .and_then(|(used, size)| tier_fill_pct(used, size))
-        .map(|pct| format!("{pct}%"))
-        .unwrap_or_else(|| text.not_measured.to_string());
-    let action = format!(
-        "{}  {}.",
-        text.action,
-        match language {
-            Language::En => format!("watch SSD at {disk_pct} and the control reserve"),
-            Language::PtBr => format!("acompanhar o SSD em {disk_pct} e a reserva do controle"),
+    let hint = match tier_bytes(observation, "disk") {
+        Some((used, size)) if size > 0 && used <= size => {
+            let label = tier_fill_label(used, tier_fill_pct(used, size));
+            let pct = label.trim_start();
+            match language {
+                Language::En => format!("watch SSD at {pct} and the control reserve"),
+                Language::PtBr => format!("acompanhar o SSD em {pct} e a reserva do controle"),
+            }
         }
-    );
+        _ => pick(language, "SSD usage unavailable", "uso do SSD indisponível").to_owned(),
+    };
+    let action = format!("{}  {hint}.", text.action);
     frame.render_widget(
         Paragraph::new(vec![Line::from(now), Line::from(action)]).wrap(Wrap { trim: true }),
         area,
@@ -713,9 +702,15 @@ fn control_plane_line(observation: &Observation, language: Language) -> String {
 
 fn tier_bytes(observation: &Observation, name: &str) -> Option<(u64, u64)> {
     let tier = observation.value("tiers")?.get(name)?;
+    if tier
+        .get("present")
+        .is_some_and(|v| v.as_bool() != Some(true))
+    {
+        return None;
+    }
     Some((
-        tier.get("used_kib")?.as_u64()?.saturating_mul(KIB),
-        tier.get("size_kib")?.as_u64()?.saturating_mul(KIB),
+        tier.get("used_kib")?.as_u64()?.checked_mul(KIB)?,
+        tier.get("size_kib")?.as_u64()?.checked_mul(KIB)?,
     ))
 }
 

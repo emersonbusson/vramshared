@@ -24,16 +24,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::model::{
     CgroupMemoryObservation, ControlPlaneObservation, HyperVBalloonObservation, MemoryEvents,
-    MemoryObservation, ProcessMemoryTotals, ProcessObservation, TierDeviceNames,
+    MemoryObservation, TierDeviceNames,
 };
 use crate::cascade::{SwapEntry, SwapTierRole, swap_tier_role};
 
 #[cfg_attr(not(test), allow(dead_code))]
 mod block_io;
+mod processes;
+pub(super) use processes::scan_processes;
 #[cfg_attr(not(test), allow(dead_code))]
 mod telemetry_docs;
 pub use block_io::ZramCpuObservation;
-pub(super) use block_io::{collect_per_tier_io, collect_zram_cpu_observation};
+pub(super) use block_io::collect_per_tier_io;
 #[cfg(test)]
 pub(super) use block_io::{parse_per_tier_diskstats, parse_swap_diskstats, parse_zram_cpu_stat};
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -54,18 +56,27 @@ pub(super) fn unix_epoch_ms() -> u64 {
 #[derive(Default)]
 struct FaultWindow {
     start: u64,
+    last_poll: u64,
+    last_epoch: u64,
     kills: u64,
     swap_errors: u64,
     allocation_failures: u64,
     order4_failures: u64,
 }
 
+enum Drain {
+    Pending,
+    CaughtUp,
+}
+
 impl FaultWindow {
-    fn drain(&mut self, input: &mut impl std::io::Read) -> Option<()> {
+    fn drain(&mut self, input: &mut impl std::io::Read) -> Option<Drain> {
         let mut record = [0u8; 8192];
         for _ in 0..64 {
             let len = match input.read(&mut record) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Some(Drain::CaughtUp);
+                }
                 Err(_) | Ok(0) => return None,
                 Ok(n) => n,
             };
@@ -91,20 +102,8 @@ impl FaultWindow {
                 }
             }
         }
-        // A backlog, like a ring overrun, breaks the observation window.
-        None
-    }
-
-    fn advance(&mut self, input: &mut impl std::io::Read, now: u64) -> Option<[u64; 5]> {
-        self.drain(input)?;
-        let elapsed = now.checked_sub(self.start)?;
-        Some([
-            elapsed,
-            self.kills,
-            self.swap_errors,
-            self.allocation_failures,
-            self.order4_failures,
-        ])
+        // A single allocation warning can span more than one poll.
+        Some(Drain::Pending)
     }
 }
 
@@ -134,9 +133,12 @@ fn put_faults(status: &mut serde_json::Map<String, serde_json::Value>, values: O
     }
 }
 
-fn live_faults(now: u64) -> Option<[u64; 5]> {
+fn live_faults(epoch_ms: u64) -> Option<[u64; 5]> {
     use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::OpenOptionsExt;
+    use std::time::Instant;
+    static CLOCK: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    let now = u64::try_from(CLOCK.elapsed().as_millis()).ok()?;
     thread_local! {
         static STREAM: std::cell::RefCell<Option<(fs::File, FaultWindow)>> = const { std::cell::RefCell::new(None) };
     }
@@ -156,13 +158,39 @@ fn live_faults(now: u64) -> Option<[u64; 5]> {
                 },
             ));
         }
-        let (file, window) = slot.as_mut()?;
-        let Some(sample) = window.advance(file, now) else {
-            *slot = None;
-            return None;
-        };
-        Some(sample)
+        poll_faults(slot, now, epoch_ms)
     })
+}
+
+fn poll_faults<R: std::io::Read>(
+    slot: &mut Option<(R, FaultWindow)>,
+    now: u64,
+    epoch_ms: u64,
+) -> Option<[u64; 5]> {
+    let (file, window) = slot.as_mut()?;
+    if now < window.last_poll.max(window.start) {
+        *slot = None;
+        return None;
+    }
+    window.last_poll = now;
+    // A wall clock correction invalidates this frame's timestamp. The
+    // kernel cursor and monotonic elapsed time can still be continuous.
+    let stepped_back = epoch_ms < window.last_epoch;
+    window.last_epoch = epoch_ms;
+    match window.drain(file) {
+        Some(Drain::CaughtUp) if !stepped_back => Some([
+            now - window.start,
+            window.kills,
+            window.swap_errors,
+            window.allocation_failures,
+            window.order4_failures,
+        ]),
+        Some(Drain::Pending | Drain::CaughtUp) => None,
+        None => {
+            *slot = None;
+            None
+        }
+    }
 }
 
 pub(super) fn parse_meminfo(text: &str) -> MemoryObservation {
@@ -540,12 +568,29 @@ pub fn parse_uptime_seconds(uptime_str: &str) -> Option<u64> {
         .map(|f| f as u64)
 }
 
+const LEGACY_TIER_UNITS: [&str; 2] = ["ramshared-vram-tier.service", "ramshared-vram.service"];
+const SYSTEMD_UNIT_DIRS: [&str; 4] = [
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
+pub(super) fn any_unit_file_present(dirs: &[&Path], units: &[&str]) -> bool {
+    dirs.iter()
+        .any(|dir| units.iter().any(|unit| dir.join(unit).exists()))
+}
+
 pub(super) fn query_unit_startup_ms() -> Option<u64> {
+    let dirs = SYSTEMD_UNIT_DIRS.map(Path::new);
+    if !any_unit_file_present(&dirs, &LEGACY_TIER_UNITS) {
+        return None;
+    }
     let output = Command::new("systemctl")
         .args([
             "show",
-            "ramshared-vram-tier.service",
-            "ramshared-vram.service",
+            LEGACY_TIER_UNITS[0],
+            LEGACY_TIER_UNITS[1],
             "--property=ActiveEnterTimestampMonotonic,InactiveExitTimestampMonotonic",
         ])
         .output()
@@ -595,122 +640,59 @@ pub(super) fn read_optional_u64_file(path: &Path) -> Option<u64> {
         .and_then(|text| text.trim().parse().ok())
 }
 
+// systemd creates a child slice below each dash-delimited parent.
+const WORKLOADS: &str = "/ramshared.slice/ramshared-workloads.slice";
+
+fn docker_tasks(root: &Path, docker: &Path) -> Option<bool> {
+    if !docker.try_exists().ok()? {
+        fs::read_to_string(root.join("cgroup.controllers")).ok()?;
+        return Some(false);
+    }
+    let events = fs::read_to_string(docker.join("cgroup.events")).ok()?;
+    let mut rows = events
+        .lines()
+        .filter(|s| s.split_whitespace().next() == Some("populated"));
+    let mut row = rows.next()?.split_whitespace();
+    match (row.nth(1)?, row.next(), rows.next()) {
+        ("1", None, None) => Some(true),
+        ("0", None, None) => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn observe_workload_groups(root: &Path, plane: &mut ControlPlaneObservation) {
+    let workloads = root.join(WORKLOADS.trim_start_matches('/'));
+    let docker = workloads.join("ramshared-workloads-docker.slice");
+    plane.active_scopes = count_scope_dirs(&workloads);
+    let events = fs::read_to_string(workloads.join("memory.events")).unwrap_or_default();
+    plane.memory_events = parse_memory_events(&events);
+    plane.docker_memory_current_bytes = read_optional_u64_file(&docker.join("memory.current"));
+    plane.docker_slice_populated = docker_tasks(root, &docker);
+}
+
 pub(super) fn count_scope_dirs(path: &Path) -> u64 {
     fs::read_dir(path)
         .ok()
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".scope"))
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".scope")
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
         .count() as u64
 }
 
+#[cfg(test)]
 pub(super) fn collect_process_snapshot(
     proc_root: &Path,
     limit: usize,
-) -> (Vec<ProcessObservation>, ProcessMemoryTotals) {
-    let mut processes = fs::read_dir(proc_root)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .bytes()
-                .all(|byte| byte.is_ascii_digit())
-        })
-        .filter_map(|entry| process_observation(&entry.path()))
-        .collect::<Vec<_>>();
-    let totals = fold_process_memory_totals(&processes);
-    // Largest measured footprint first; processes whose footprint never
-    // arrived sort last so a missing figure cannot outrank a measured one.
-    processes.sort_by_key(|process| std::cmp::Reverse(process.footprint_kib()));
-    processes.truncate(limit);
-    (processes, totals)
-}
-
-/// Fail-closed totals: each figure is `Some` only when every visible process
-/// contributed that figure. rss and swap fail independently — a missing
-/// VmSwap never withholds the rss total, and a partial sum is never published
-/// as a whole.
-fn fold_process_memory_totals(processes: &[ProcessObservation]) -> ProcessMemoryTotals {
-    let mut totals = ProcessMemoryTotals {
-        visible_processes: processes.len() as u64,
-        rss_kib: Some(0),
-        swap_kib: Some(0),
-    };
-    for process in processes {
-        totals.rss_kib = match (totals.rss_kib, process.rss_kib) {
-            (Some(sum), Some(rss)) => Some(sum.saturating_add(rss)),
-            _ => None,
-        };
-        totals.swap_kib = match (totals.swap_kib, process.swap_kib) {
-            (Some(sum), Some(swap)) => Some(sum.saturating_add(swap)),
-            _ => None,
-        };
-    }
-    totals
-}
-
-fn process_observation(path: &Path) -> Option<ProcessObservation> {
-    let comm = fs::read_to_string(path.join("comm")).ok()?;
-    let comm = sanitize_label(comm.trim(), 64);
-    let cgroup_text = fs::read_to_string(path.join("cgroup")).unwrap_or_default();
-    let cgroup = cgroup_text
-        .lines()
-        .find_map(|line| line.split_once("::").map(|(_, value)| value))
-        .map(|value| sanitize_cgroup(value, 256))
-        .unwrap_or_else(|| "/".into());
-    let unit = cgroup
-        .split('/')
-        .rev()
-        .find(|component| {
-            component.ends_with(".scope")
-                || component.ends_with(".service")
-                || component.ends_with(".slice")
-        })
-        .map(|value| sanitize_label(value, 128))
-        .unwrap_or_else(|| "unknown".into());
-    let status = fs::read_to_string(path.join("status")).unwrap_or_default();
-    // Absence is `None`, never a fabricated `0`: a kernel that never exported
-    // VmRSS did not observe a process holding no memory.
-    let status_kib = |name: &str| {
-        status.lines().find_map(|line| {
-            let (key, rest) = line.split_once(':')?;
-            (key == name)
-                .then(|| rest.split_whitespace().next()?.parse::<u64>().ok())
-                .flatten()
-        })
-    };
-    let stat = fs::read_to_string(path.join("stat")).unwrap_or_default();
-    let cpu_ticks = stat
-        .rsplit_once(") ")
-        .map(|(_, fields)| fields.split_whitespace().collect::<Vec<_>>())
-        .and_then(|fields| {
-            Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
-        });
-    let io = fs::read_to_string(path.join("io")).unwrap_or_default();
-    let io_value = |name: &str| {
-        io.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            (key == name)
-                .then(|| value.trim().parse::<u64>().ok())
-                .flatten()
-        })
-    };
-    Some(ProcessObservation {
-        comm,
-        unit,
-        managed: cgroup.contains("ramshared-workloads"),
-        cgroup,
-        rss_kib: status_kib("VmRSS"),
-        swap_kib: status_kib("VmSwap"),
-        cpu_ticks,
-        read_bytes: io_value("read_bytes"),
-        write_bytes: io_value("write_bytes"),
-    })
+) -> (
+    Vec<super::model::ProcessObservation>,
+    super::model::ProcessMemoryTotals,
+) {
+    let scan = scan_processes(proc_root, limit);
+    (scan.top, scan.totals)
 }
 
 pub(super) fn sanitize_label(value: &str, limit: usize) -> String {
@@ -738,7 +720,8 @@ pub(super) fn sanitize_cgroup(value: &str, limit: usize) -> String {
 mod observation_honesty_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{FaultWindow, parse_meminfo, put_faults};
+    use super::{FaultWindow, parse_meminfo, poll_faults, put_faults};
+    use std::io::{ErrorKind, Read};
 
     #[test]
     fn live_faults_never_inherit_external_counters() {
@@ -763,32 +746,82 @@ mod observation_honesty_tests {
         assert_eq!(status["other"], 1);
     }
 
+    struct Messages<'a>(&'a [&'a [u8]], ErrorKind);
+    impl Read for Messages<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some((record, rest)) = self.0.split_first() else {
+                return Err(self.1.into());
+            };
+            self.0 = rest;
+            buf[..record.len()].copy_from_slice(record);
+            Ok(record.len())
+        }
+    }
+
+    #[test]
+    fn live_faults_resume_a_bounded_trace_without_publishing_partial_counts() {
+        let mut trace = [b"6,2,12,-;frame\n".as_slice(); 129];
+        trace[0] = b"4,1,10,-;go: page allocation failure: order:4, mode:0x40c40\n";
+        trace[64] = b"4,65,13,-;Read-error on swap-device\n";
+        trace[128] = b"3,129,14,-;MCE: Killing a task\n";
+        let mut slot = Some((
+            Messages(&trace, ErrorKind::WouldBlock),
+            FaultWindow::default(),
+        ));
+        assert_eq!(poll_faults(&mut slot, 100, 100), None);
+        let (remaining, _) = slot.as_ref().unwrap();
+        assert_eq!(remaining.0.len(), 65);
+        assert_eq!(poll_faults(&mut slot, 200, 200), None);
+        assert_eq!(poll_faults(&mut slot, 300, 300), Some([300, 1, 1, 1, 1]));
+        assert_eq!(poll_faults(&mut slot, 400, 400), Some([400, 1, 1, 1, 1]));
+    }
+
+    #[test]
+    fn live_faults_hide_a_wall_clock_step_without_erasing_kernel_evidence() {
+        let trace = [b"4,1,10,-;go: page allocation failure: order:4, mode:0x40c40\n".as_slice()];
+        let mut slot = Some((
+            Messages(&trace, ErrorKind::WouldBlock),
+            FaultWindow::default(),
+        ));
+        assert_eq!(poll_faults(&mut slot, 100, 100), Some([100, 0, 0, 1, 1]));
+        assert_eq!(poll_faults(&mut slot, 200, 50), None);
+        assert_eq!(poll_faults(&mut slot, 300, 150), Some([300, 0, 0, 1, 1]));
+    }
+
+    #[test]
+    fn live_faults_discard_partial_traces_on_discontinuity() {
+        let trace = [b"6,1,12,-;frame\n".as_slice(); 64];
+        for (error, next) in [(ErrorKind::BrokenPipe, 200), (ErrorKind::WouldBlock, 99)] {
+            let mut slot = Some((Messages(&trace, error), FaultWindow::default()));
+            assert_eq!(poll_faults(&mut slot, 100, 100), None);
+            assert!(slot.is_some());
+            assert_eq!(poll_faults(&mut slot, next, next), None);
+            assert!(slot.is_none());
+        }
+        let mut slot = Some((
+            Messages(&trace, ErrorKind::WouldBlock),
+            FaultWindow::default(),
+        ));
+        assert_eq!(poll_faults(&mut slot, 100, 100), None);
+        assert_eq!(poll_faults(&mut slot, 200, 200), Some([200, 0, 0, 0, 0]));
+    }
+
     #[test]
     fn live_faults_count_only_observed_kernel_records() {
-        use std::io::{ErrorKind, Read};
-        struct Messages<'a>(&'a [&'a [u8]], ErrorKind);
-        impl Read for Messages<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let Some((record, rest)) = self.0.split_first() else {
-                    return Err(self.1.into());
-                };
-                self.0 = rest;
-                buf[..record.len()].copy_from_slice(record);
-                Ok(record.len())
-            }
-        }
         let mut window = FaultWindow {
             start: 1000,
             ..Default::default()
         };
-        assert_eq!(
-            window.advance(&mut Messages(&[], ErrorKind::WouldBlock), 1250),
-            Some([250, 0, 0, 0, 0])
-        );
-        assert_eq!(
-            window.advance(&mut Messages(&[], ErrorKind::WouldBlock), 999),
-            None
-        );
+        let mut slot = Some((
+            Messages(&[], ErrorKind::WouldBlock),
+            FaultWindow {
+                start: 1000,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(poll_faults(&mut slot, 1250, 1250), Some([250, 0, 0, 0, 0]));
+        assert_eq!(poll_faults(&mut slot, 999, 999), None);
+        assert!(slot.is_none());
         let records: &[&[u8]] = &[
             b"3,1,10,-;MCE: Killing a task\n",
             b"12,2,11,-;MCE: Killing spoof\n",
@@ -801,7 +834,17 @@ mod observation_honesty_tests {
             b"4,9,18,-;trace\n task: page allocation failure: order:4, mode:0x00\n",
         ];
         assert_eq!(
-            window.advance(&mut Messages(records, ErrorKind::WouldBlock), 1500),
+            poll_faults(
+                &mut Some((
+                    Messages(records, ErrorKind::WouldBlock),
+                    FaultWindow {
+                        start: 1000,
+                        ..Default::default()
+                    }
+                )),
+                1500,
+                1500
+            ),
             Some([500, 1, 1, 2, 1])
         );
         assert!(
@@ -812,11 +855,6 @@ mod observation_honesty_tests {
         assert!(
             window
                 .drain(&mut Messages(&[b"invalid"], ErrorKind::WouldBlock))
-                .is_none()
-        );
-        assert!(
-            window
-                .drain(&mut Messages(&[records[0]; 64], ErrorKind::WouldBlock))
                 .is_none()
         );
         assert!(window.drain(&mut std::io::empty()).is_none());
@@ -843,5 +881,29 @@ SwapFree: 0 kB
         );
         assert_eq!(complete.total_kib, Some(2048));
         assert_eq!(complete.available_kib, Some(1024));
+    }
+
+    #[test]
+    fn legacy_unit_presence_check_accepts_present_and_skips_absent_units() {
+        let root = std::env::temp_dir().join(format!(
+            "ramshared-legacy-unit-check-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let dirs = [dir_a.as_path(), dir_b.as_path()];
+        assert!(!super::any_unit_file_present(
+            &dirs,
+            &super::LEGACY_TIER_UNITS
+        ));
+        std::fs::write(dir_b.join(super::LEGACY_TIER_UNITS[1]), b"[Unit]\n").unwrap();
+        assert!(super::any_unit_file_present(
+            &dirs,
+            &super::LEGACY_TIER_UNITS
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

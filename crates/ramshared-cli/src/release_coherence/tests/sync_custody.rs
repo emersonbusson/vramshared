@@ -461,7 +461,10 @@ fn live_disposable_unit_accepts_selected_restart_image() {
     let root = std::env::temp_dir().join(format!("ramshared-live-image-{}", std::process::id()));
     let current = root.join("current");
     std::fs::create_dir_all(current.join("bin")).unwrap();
-    std::fs::hard_link("/usr/bin/sleep", current.join("bin/sleep")).unwrap();
+    // Some distributions ship sleep as a relative symlink into coreutils.
+    // A hard link to that symlink would dangle in the temporary release.
+    let executable = std::fs::canonicalize("/usr/bin/sleep").unwrap();
+    std::fs::hard_link(executable, current.join("bin/sleep")).unwrap();
     std::fs::write(current.join("RELEASE_VERSION"), "v1\n").unwrap();
     super::write_unit(
         &current,

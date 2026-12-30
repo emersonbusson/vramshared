@@ -97,6 +97,28 @@ fn zram_ratio_line_separates_zero_resident_from_unmeasured() {
 }
 
 #[test]
+fn cache_hit_label_preserves_a_single_hit_below_one_percent() {
+    let mut observation = active_cache_observation();
+    observation.status.insert("cache_hits".into(), json!(1));
+    for (fallback, label) in [(99, "1%"), (100, "<1%")] {
+        observation
+            .status
+            .insert("cache_fallback_reads".into(), json!(fallback));
+        assert_eq!(
+            cache_snapshot(&observation).hit_label().as_deref(),
+            Some(label)
+        );
+    }
+    observation.status.insert("cache_hits".into(), json!(0));
+    assert_eq!(
+        cache_snapshot(&observation).hit_label().as_deref(),
+        Some("0%")
+    );
+    observation.status.remove("cache_hits");
+    assert_eq!(cache_snapshot(&observation).hit_label(), None);
+}
+
+#[test]
 fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
     let mut observation = active_cache_observation();
     observation
@@ -166,6 +188,10 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
     assert!((rate.core_cpu_pct - 36.0).abs() < 0.01, "{rate:?}");
     assert!(rate.read_avg_us.is_some());
     assert!(rate.write_avg_us.is_some());
+    use crate::monitor::render::average_io_us;
+    assert_eq!(average_io_us(1, 4), Some(250.0));
+    assert_eq!(average_io_us(0, 4), None);
+    assert_eq!(average_io_us(1, 0), None);
 
     // Sub-millisecond tick refusal: I/Os with 0 ms elapsed ticks must NOT fabricate `0.0µs/op`.
     let sub_ms = crate::monitor::observations::parse_zram_cpu_stat(
@@ -224,7 +250,10 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
     let mut idle_history = history.clone();
     idle_history.last_zram_cpu_rate = Some(sub_ms_rate);
     let idle_120 = render_for(&observation, Language::En, 120, &idle_history);
-    assert!(idle_120.contains("│ ZRAM CPU  idle (0.0% host)"), "{idle_120}");
+    assert!(
+        idle_120.contains("│ ZRAM CPU  idle (0.0% host)"),
+        "{idle_120}"
+    );
     assert!(!idle_120.contains("0.0µs/op"), "{idle_120}");
     assert!(!idle_120.contains("▁▁▁▁▁▁"), "{idle_120}");
     assert!(!idle_120.contains("│saved)"), "{idle_120}");
@@ -276,9 +305,8 @@ fn no_gpu_vram_cache_renders_detailed_zram_engine_panel_bilingually() {
     stopped_zram_obs
         .status
         .insert("activation".into(), json!({"active": false}));
-    let render_stopped = |obs: &Observation| {
-        render_for(obs, Language::En, 130, &prior_active_history)
-    };
+    let render_stopped =
+        |obs: &Observation| render_for(obs, Language::En, 130, &prior_active_history);
     let stopped_rendered = render_stopped(&stopped_zram_obs);
     assert!(
         stopped_rendered.contains("ZRAM & CASCADE ENGINE (NO GPU VRAM CACHE)"),

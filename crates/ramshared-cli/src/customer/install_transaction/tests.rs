@@ -2255,6 +2255,31 @@ fn seamless_activation_and_active_auto_update_lifecycle() {
         st.drain_reason = "safe".into();
         st.events.clear();
     }
+    // A safe drain does not prove that package verification has memory.
+    out.clear();
+    err.clear();
+    assert_eq!(
+        run_with_lifecycle(
+            &["--auto-update".into(), "--json".into()],
+            &env,
+            &mut units,
+            &boot,
+            &mut lifecycle,
+            &mut || None,
+            &mut out,
+            &mut err,
+        ),
+        0
+    );
+    let deferred: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(deferred["state"], "deferred");
+    assert_eq!(deferred["reason"], "package_memory_unverified");
+    assert!(shared.borrow().events.is_empty());
+    assert!(shared.borrow().active_managed_swap);
+    assert_eq!(
+        read_release_version(&env.selector_path()).as_deref(),
+        Some(ver1)
+    );
     out.clear();
     err.clear();
     assert_eq!(
@@ -2626,6 +2651,38 @@ fn attended_install_recognizes_active_upgrade_preserves_config_and_reactivates_t
     assert!(shared.borrow().events.is_empty());
     assert!(shared.borrow().active_managed_swap);
     std::fs::rename(&hidden_entry, &archive_entry).unwrap();
+    for missing in [true, false] {
+        out.clear();
+        err.clear();
+        let mut unavailable = || {
+            if missing {
+                return None;
+            }
+            let mut sample = live_test_memory()?;
+            sample.guest.available_bytes = 1;
+            Some(sample)
+        };
+        assert_eq!(
+            run_with_lifecycle(
+                &upgrade_args,
+                &env,
+                &mut units,
+                &boot,
+                &mut lifecycle,
+                &mut unavailable,
+                &mut out,
+                &mut err,
+            ),
+            6
+        );
+        assert!(String::from_utf8_lossy(&err).contains("PACKAGE_MEMORY_UNVERIFIED"));
+        assert!(shared.borrow().events.is_empty());
+        assert!(shared.borrow().active_managed_swap);
+        assert_eq!(
+            read_release_version(&env.selector_path()).as_deref(),
+            Some(ver1)
+        );
+    }
 
     out.clear();
     err.clear();

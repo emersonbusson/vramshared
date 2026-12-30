@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use super::super::i18n::{Language, reason_label, status_label, text};
 use super::super::model::Observation;
-use super::super::render::{DashHistory, make_tier_bar};
+use super::super::render::{DashHistory, average_io_us, make_tier_bar};
 use super::cache_panel::CacheSnapshot;
 use super::{KIB, fmt_bytes, pick, sparkline, state_lane};
 
@@ -28,7 +28,6 @@ const STATE_LANE_WIDTH: usize = 40;
 const LEFT_COLUMN_PCT: u16 = 62;
 const GUTTER_COLS: u16 = 2;
 const MS_PER_SEC_F64: f64 = 1000.0;
-const US_PER_MS_F64: f64 = 1000.0;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct ZramDetailMetrics {
@@ -266,10 +265,8 @@ fn format_zram_cpu_line(
     };
     let total_secs =
         sample.read_ticks_ms.saturating_add(sample.write_ticks_ms) as f64 / MS_PER_SEC_F64;
-    let r_us = (sample.read_ios > 0 && sample.read_ticks_ms > 0)
-        .then(|| (sample.read_ticks_ms as f64 * US_PER_MS_F64) / sample.read_ios as f64);
-    let w_us = (sample.write_ios > 0 && sample.write_ticks_ms > 0)
-        .then(|| (sample.write_ticks_ms as f64 * US_PER_MS_F64) / sample.write_ios as f64);
+    let r_us = average_io_us(sample.read_ticks_ms, sample.read_ios);
+    let w_us = average_io_us(sample.write_ticks_ms, sample.write_ios);
     format!(
         " ZRAM CPU  {} {}s ({} CPUs) · R {} · W {}",
         pick(language, "cumulative", "acumulado"),

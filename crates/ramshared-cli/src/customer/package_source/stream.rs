@@ -113,19 +113,39 @@ impl<'a> StreamVerifiedBundle<'a> {
     }
 }
 
-fn check_memory(
+pub(in crate::customer) fn check_memory(
     requirement: &MemoryRequirement,
     observe: &mut dyn FnMut() -> Option<MemoryObservation>,
 ) -> Option<()> {
+    check_memory_with_clock(requirement, observe, &mut guest::now_ms)
+}
+
+fn check_memory_with_clock(
+    requirement: &MemoryRequirement,
+    observe: &mut dyn FnMut() -> Option<MemoryObservation>,
+    clock: &mut dyn FnMut() -> Option<u64>,
+) -> Option<()> {
+    let start = clock().filter(|ms| *ms != 0)?;
     let observation = observe()?;
-    let now = u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_millis(),
-    )
-    .ok()?;
-    requirement.admits_at(&observation, now).then_some(())
+    let now = clock().filter(|ms| *ms != 0)?;
+    if now >= start {
+        return requirement.admits_at(&observation, now).then_some(());
+    }
+
+    // A guest clock correction can split one collection across two epochs.
+    // Discard the entire sample. Only an otherwise valid observation taken
+    // during this call warrants one fresh collection after the step.
+    let sampled = observation.guest.sampled_at_unix_ms;
+    if sampled < start || !requirement.admits_at(&observation, sampled) {
+        return None;
+    }
+    let restart = clock().filter(|ms| *ms >= now)?;
+    let replacement = observe()?;
+    let end = clock()?;
+    (replacement.guest.sampled_at_unix_ms >= restart
+        && end >= restart
+        && requirement.admits_at(&replacement, end))
+    .then_some(())
 }
 
 impl DeclaredBundle {
@@ -281,6 +301,60 @@ impl DeclaredBundle {
 
 #[cfg(test)]
 mod shared_memory_tests {
+
+    #[test]
+    fn streaming_recollects_only_a_valid_sample_straddling_a_clock_reversal() {
+        use super::{MemoryObservation, MemoryRequirement, check_memory_with_clock};
+        use ramshared_block::platform::PlatformKind;
+        use ramshared_tier::memory_headroom::{HostScope, MemorySample};
+
+        let requirement = MemoryRequirement {
+            work_bytes: 40,
+            guest_reserve_bytes: 10,
+            host_reserve_bytes: 10,
+            max_age_ms: 5000,
+        };
+        let check = |times: &[u64], readings: &[(u64, u64)]| {
+            let mut clock = times.iter().copied();
+            let mut samples = readings.iter().copied();
+            let mut calls = 0;
+            let result = check_memory_with_clock(
+                &requirement,
+                &mut || {
+                    calls += 1;
+                    let (stamp, available) = samples.next()?;
+                    Some(MemoryObservation {
+                        platform: Some(PlatformKind::NativeLinux),
+                        guest: MemorySample {
+                            total_bytes: 100,
+                            available_bytes: available,
+                            sampled_at_unix_ms: stamp,
+                        },
+                        host: HostScope::Native,
+                        cgroups: Some(MemoryObservation::fixture_cgroups(stamp)),
+                    })
+                },
+                &mut || clock.next(),
+            );
+            (result.is_some(), calls)
+        };
+        let rollback = [3500, 1000, 1001, 1002];
+        assert_eq!(check(&[3500, 3501], &[(3500, 80)]), (true, 1));
+        assert_eq!(check(&rollback, &[(3500, 80), (1001, 80)]), (true, 2));
+        assert_eq!(check(&rollback, &[(3500, 80), (3500, 80)]), (false, 2));
+        assert_eq!(check(&rollback, &[(3500, 80), (1000, 80)]), (false, 2));
+        assert_eq!(check(&rollback, &[(3500, 80), (1001, 49)]), (false, 2));
+        assert_eq!(check(&rollback, &[(3500, 80)]), (false, 2));
+        assert_eq!(check(&rollback, &[(3500, 49), (1001, 80)]), (false, 1));
+        assert_eq!(check(&rollback, &[]), (false, 1));
+        assert_eq!(check(&[1000, 1001], &[(3500, 80)]), (false, 1));
+        assert_eq!(check(&[9000, 9001], &[(3500, 80)]), (false, 1));
+        assert_eq!(
+            check(&[3500, 1000, 1001, 950], &[(3500, 80), (1001, 80)]),
+            (false, 2)
+        );
+    }
+
     #[test]
     fn installer_uses_the_shared_headroom_contract() {
         use ramshared_tier::memory_headroom::{HostScope, MemorySample, shared_headroom};

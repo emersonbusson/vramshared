@@ -14,7 +14,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use super::super::i18n::{
     DashboardPhrase, Language, dashboard_phrase, pressure_class, pressure_label, status_label, text,
 };
-use super::super::model::Observation;
+use super::super::model::{MemoryScope, Observation};
 use super::super::render::DashHistory;
 use super::{
     cache_snapshot, codec_line, control_plane_line, fmt_bytes, fmt_rate, host_memory_snapshot,
@@ -42,8 +42,22 @@ pub(super) fn draw_pressure(
             text.unavailable.to_string()
         }
     };
+    let scope = match observation.memory_scope {
+        MemoryScope::LinuxHost => super::pick(language, "LINUX HOST (PSI)", "HOST LINUX (PSI)"),
+        MemoryScope::Wsl => "GUEST WSL (PSI)",
+        MemoryScope::Wsl2 => text.guest_psi,
+    };
+    let rate = |value: Option<u64>| {
+        value.map_or_else(|| text.not_measured.to_owned(), |n| format!("{n}/s"))
+    };
+    let kills = observation
+        .cgroup_memory
+        .events
+        .as_ref()
+        .and_then(|events| events.oom_kill)
+        .map_or_else(|| text.not_measured.to_owned(), |value| value.to_string());
     let mut lines = vec![
-        Line::from(format!("{} — {}", text.guest_psi, class)),
+        Line::from(format!("{scope} — {class}")),
         Line::from(format!(
             " full  {}   some  {}",
             psi(cp.memory_psi_full_avg10),
@@ -68,23 +82,19 @@ pub(super) fn draw_pressure(
                     .clamp(1, 48)
             )
         )),
-        Line::from(""),
-        Line::from(format!("{} — {}", text.host_windows, text.not_measured)),
-        Line::from(dashboard_phrase(
-            language,
-            DashboardPhrase::HostTelemetryAbsent,
-        )),
-        Line::from(""),
+        Line::from(text.memory_limits),
         Line::from(format!(
-            "{}: {}",
-            text.supervisor,
-            status_label(language, observation.string("overall_state"))
+            "{} {} · {} {}",
+            super::pick(language, "Major faults", "Falhas maiores"),
+            rate(cp.pgmajfault_per_sec),
+            super::pick(
+                language,
+                "Anonymous refaults",
+                "Retornos de páginas anônimas"
+            ),
+            rate(cp.workingset_refault_anon_per_sec),
         )),
-        Line::from(control_plane_line(observation, language)),
-        Line::from(dashboard_phrase(
-            language,
-            DashboardPhrase::DegradedVerdictNote,
-        )),
+        Line::from(format!("{}: {kills}", text.cgroup_kills)),
         Line::from(""),
     ];
     let live_vm = metadata
@@ -92,17 +102,16 @@ pub(super) fn draw_pressure(
         .as_ref()
         .filter(|s| s.is_fresh_at(std::time::Instant::now()))
         .and_then(|s| s.vmmem_bytes);
-    let host_lines = if let Some(host) = host_memory_snapshot(observation) {
-        let age = host.age_ms(observation.epoch_ms);
-        let stale = age.is_none_or(|age| age > 15_000);
-        let state = if stale {
-            format!(" ({})", text.stale)
-        } else {
-            String::new()
-        };
+    let host = host_memory_snapshot(observation);
+    let host_lines = if observation.memory_scope == MemoryScope::LinuxHost {
+        Vec::new()
+    } else if let Some(host) = host
+        .as_ref()
+        .filter(|sample| sample.age_ms(observation).is_some_and(|age| age <= 15_000))
+    {
         vec![
             Line::from(format!(
-                " {}: {} / {} · {} {} · vmmemWSL {}{}",
+                " {}: {} / {} · {} {} · vmmemWSL {}",
                 text.host_windows,
                 fmt_bytes(host.available_bytes, language),
                 fmt_bytes(host.total_bytes, language),
@@ -114,7 +123,6 @@ pub(super) fn draw_pressure(
                     .or(live_vm)
                     .map(|bytes| fmt_bytes(bytes, language))
                     .unwrap_or_else(|| text.not_measured.to_string()),
-                state
             )),
             Line::from(dashboard_phrase(
                 language,
@@ -123,8 +131,16 @@ pub(super) fn draw_pressure(
             Line::from(""),
         ]
     } else {
+        let state = if host.is_some() {
+            text.stale
+        } else {
+            text.not_measured
+        };
+        let vm = live_vm
+            .map(|bytes| format!(" · vmmemWSL {}", fmt_bytes(bytes, language)))
+            .unwrap_or_default();
         vec![
-            Line::from(format!("{} — {}", text.host_windows, text.not_measured)),
+            Line::from(format!("{} — {state}{vm}", text.host_windows)),
             Line::from(dashboard_phrase(
                 language,
                 DashboardPhrase::HostTelemetryAbsent,
@@ -132,7 +148,39 @@ pub(super) fn draw_pressure(
             Line::from(""),
         ]
     };
-    lines.splice(6..9, host_lines);
+    lines.extend(host_lines);
+    let group = super::pick(
+        language,
+        "RamShared Docker group",
+        "Grupo Docker do RamShared",
+    );
+    let tasks = match cp.docker_slice_populated {
+        Some(true) => super::pick(language, "has tasks", "com tarefas"),
+        Some(false) => super::pick(language, "no tasks", "sem tarefas"),
+        None => text.not_measured,
+    };
+    let memory = cp
+        .docker_memory_current_bytes
+        .map(|bytes| format!(" · {}", fmt_bytes(bytes, language)))
+        .unwrap_or_default();
+    let supervisor = observation
+        .value("control_state")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map_or_else(
+            || text.not_measured.to_owned(),
+            |value| status_label(language, value),
+        );
+    lines.extend([
+        Line::from(format!("{group}: {tasks}{memory}")),
+        Line::from(format!("{}: {supervisor}", text.supervisor)),
+        Line::from(control_plane_line(observation, language)),
+        Line::from(dashboard_phrase(
+            language,
+            DashboardPhrase::DegradedVerdictNote,
+        )),
+        Line::from(""),
+    ]);
     lines.extend(text.pressure_help.iter().map(|line| Line::from(*line)));
     frame.render_widget(
         Paragraph::new(lines)

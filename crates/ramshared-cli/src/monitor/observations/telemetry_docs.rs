@@ -167,16 +167,13 @@ fn benchmark_metric_summary(
 }
 
 pub(in crate::monitor) fn read_reservation_totals(path: &Path) -> (u64, u64) {
-    workload::read_reservation_ledger(path).map_or_else(
-        |_| (0, 0),
-        |reservations| {
-            let reserved_bytes = reservations
-                .iter()
-                .map(|reservation| reservation.memory_bytes)
-                .sum();
-            (reservations.len() as u64, reserved_bytes)
-        },
-    )
+    workload::read_reservation_ledger(path).map_or((0, 0), |reservations| {
+        let reserved_bytes = reservations
+            .iter()
+            .map(|reservation| reservation.memory_bytes)
+            .sum();
+        (reservations.len() as u64, reserved_bytes)
+    })
 }
 
 /// Parses the published `gpu_budget` field as a **record**, never as an
@@ -264,7 +261,7 @@ pub(in crate::monitor) fn gpu_observation_from_status(
 }
 
 /// Parses the published cache telemetry as a **record**, never as an absence
-/// marker (DT-8).
+/// marker.
 ///
 /// A sample that merely aged out is still the sample the worker produced and
 /// is returned as itself. Collapsing it here is what told the operator the

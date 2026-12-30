@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -63,6 +64,12 @@ use drain_verification::{
 };
 
 const MAX_TOTAL_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Refuse before stopping observers if the first stream check would fail.
+/// No sample or authority is carried forward to the actual verification.
+pub(super) fn can_start_stream(observe: &mut dyn FnMut() -> Option<MemoryObservation>) -> bool {
+    super::package_source::stream::check_memory(&memory_policy(), observe).is_some()
+}
 
 struct ApplyInputs<'a> {
     approved_ver: &'a str,

@@ -190,9 +190,9 @@ pub(super) fn cache_snapshot(observation: &Observation) -> CacheSnapshot {
         .saturating_add(raw_payload_bytes)
         .saturating_add(raw_bypass_bytes);
     let payload_compression_ratio = if codec_active {
-        let logical = held_bytes.unwrap_or(0) as f64;
-        let stored = payload_stored as f64;
-        (logical > 0.0 && stored > 0.0).then(|| logical / stored)
+        held_bytes
+            .filter(|&logical| logical > 0 && payload_stored > 0)
+            .map(|logical| logical as f64 / payload_stored as f64)
     } else {
         None
     };
@@ -201,9 +201,10 @@ pub(super) fn cache_snapshot(observation: &Observation) -> CacheSnapshot {
         if let Some(ratio) = payload_compression_ratio {
             Some(ratio)
         } else {
-            let logical = held_bytes.unwrap_or(0) as f64;
-            let physical = physical_pool.saturating_add(workspace_bytes) as f64;
-            (logical > 0.0 && physical > 0.0).then(|| logical / physical)
+            let physical = physical_pool.saturating_add(workspace_bytes);
+            held_bytes
+                .filter(|&logical| logical > 0 && physical > 0)
+                .map(|logical| logical as f64 / physical as f64)
         }
     } else {
         None

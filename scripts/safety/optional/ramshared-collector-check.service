@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Author: Emerson Busson
+# Email: emersonbusson@gmail.com
+# GitHub: https://github.com/emersonbusson
+# LinkedIn: https://www.linkedin.com/in/emersonbusson
+# Source: https://github.com/emersonbusson/vramshared
+# File: scripts/safety/optional/ramshared-collector-check.service
+[Unit]
+Description=Check the recorded start of the passive RamShared logger
+ConditionPathExists=/etc/systemd/system/ramshared-cascade-health.service.d/50-local-log.conf
+ConditionPathExists=/run/ramshared-root-status-view.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/ramshared-collector-check
+RuntimeDirectory=ramshared-collector-check
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=20
+UMask=0077
+Nice=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/ramshared
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+CPUQuota=25%
+MemoryMax=48M
+MemorySwapMax=0

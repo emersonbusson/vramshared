@@ -17,7 +17,7 @@
 
 use super::model::{MemoryScope, Observation, ProcessObservation};
 
-/// Smallest process footprint, in KiB, that `classify_unmanaged_memory_usage`
+/// Smallest process footprint, in KiB, that `UnmanagedUsage`
 /// reports as unmanaged memory.
 ///
 /// Below this a process is routine background noise and is not worth a panel
@@ -60,49 +60,55 @@ pub(super) fn observation_sample_is_stale(observation: &Observation) -> bool {
         .any(|error| error == "sample_refresh_failed")
 }
 
-/// Fold the visible process list into the unmanaged-memory panel row.
-///
-/// Returns the row label, the summed footprint in KiB and the process count.
-/// Only unmanaged processes at or above [`UNMANAGED_FOOTPRINT_FLOOR_KIB`] of
-/// resident plus swapped memory are counted; managed ones are already owned by
-/// the product and are not reported as external usage.
-///
-/// Three arms, and a footprint that never arrived is absence, not a distinct
-/// cause:
-/// - `UNMANAGED_MEMORY` — at least one unmanaged process has a measured
-///   footprint at or above the floor. Positive evidence wins even when another
-///   process's footprint is absent.
-/// - `NONE` — every unmanaged process has a measured footprint and none of them
-///   is at or above the floor. A managed process's absent footprint cannot
-///   refute this arm: management, not size, already excludes it.
-/// - `UNCLASSIFIED` — no positive finding and at least one unmanaged process's
-///   footprint is absent, so the refutation cannot be measured either.
+/// Accumulate over the whole scan, including rows omitted from the display.
+#[derive(Default)]
+pub(super) struct UnmanagedUsage {
+    kib: u64,
+    count: u64,
+    unknown: bool,
+}
+
+impl UnmanagedUsage {
+    pub(super) fn observe(&mut self, row: &ProcessObservation, membership_known: bool) {
+        if !membership_known {
+            self.unknown = true;
+            return;
+        }
+        if row.managed {
+            return;
+        }
+        match row.footprint_kib() {
+            Some(value) if value >= UNMANAGED_FOOTPRINT_FLOOR_KIB => {
+                self.kib = self.kib.saturating_add(value);
+                self.count = self.count.saturating_add(1);
+            }
+            Some(_) => {}
+            None => self.unknown = true,
+        }
+    }
+
+    /// Positive evidence survives a partial scan. Only a complete scan
+    /// can refute the presence of a qualifying external process.
+    pub(super) fn finish(self, complete: bool) -> (&'static str, u64, u64) {
+        if self.count != 0 {
+            ("UNMANAGED_MEMORY", self.kib, self.count)
+        } else if self.unknown || !complete {
+            ("UNCLASSIFIED", 0, 0)
+        } else {
+            ("NONE", 0, 0)
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn classify_unmanaged_memory_usage(
     processes: &[ProcessObservation],
 ) -> (&'static str, u64, u64) {
-    let mut count = 0u64;
-    let mut kib = 0u64;
-    let mut any_absent = false;
+    let mut usage = UnmanagedUsage::default();
     for process in processes {
-        if process.managed {
-            continue;
-        }
-        let Some(footprint) = process.footprint_kib() else {
-            any_absent = true;
-            continue;
-        };
-        if footprint >= UNMANAGED_FOOTPRINT_FLOOR_KIB {
-            count = count.saturating_add(1);
-            kib = kib.saturating_add(footprint);
-        }
+        usage.observe(process, true);
     }
-    if count > 0 {
-        ("UNMANAGED_MEMORY", kib, count)
-    } else if any_absent {
-        ("UNCLASSIFIED", 0, 0)
-    } else {
-        ("NONE", 0, 0)
-    }
+    usage.finish(true)
 }
 
 #[cfg(test)]

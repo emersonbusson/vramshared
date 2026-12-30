@@ -75,7 +75,7 @@ fn reserve_floor_face_is_the_identity_on_a_whole_mib_floor() {
 #[test]
 fn monitor_labels_logical_cache_separately_from_ram() {
     const LOGICAL: u64 = 256 * 1024 * 1024;
-    let line = format_cache_telemetry_labels(&sample_cache(LOGICAL, 1_000));
+    let line = format_cache_telemetry_labels(Language::En, &sample_cache(LOGICAL, 1_000));
 
     // The logical figure is labelled as VRAM cache occupancy.
     assert!(
@@ -107,7 +107,7 @@ fn monitor_labels_logical_cache_separately_from_ram() {
 #[test]
 fn cache_telemetry_labels_name_residency_not_compression() {
     const LOGICAL: u64 = 256 * 1024 * 1024;
-    let line = format_cache_telemetry_labels(&sample_cache(LOGICAL, 1_000));
+    let line = format_cache_telemetry_labels(Language::En, &sample_cache(LOGICAL, 1_000));
 
     // Residency vocabulary is on the line and carries the measured bytes.
     assert!(line.contains("encoded cached:"), "{line}");
@@ -146,7 +146,7 @@ fn cache_telemetry_never_renders_a_present_measurement_as_zero() {
     // while the line is reporting bytes it is holding. The fixture's own
     // 64 KiB metadata had the same collapse baked in unnoticed.
     let cache = sample_cache(512 * 1024, 1_000);
-    let line = format_cache_telemetry_labels(&cache);
+    let line = format_cache_telemetry_labels(Language::En, &cache);
     assert!(
         line.contains("VRAM cache logical: 512 KB"),
         "a sub-MiB measurement must keep its size, got: {line}"
@@ -154,13 +154,18 @@ fn cache_telemetry_never_renders_a_present_measurement_as_zero() {
     assert!(line.contains("metadata: 64 KB"), "{line}");
     let mut unknown = cache.clone();
     unknown.metadata_bytes = None;
-    let unknown_line = format_cache_telemetry_labels(&unknown);
+    let unknown_line = format_cache_telemetry_labels(Language::En, &unknown);
     assert!(
         unknown_line.contains("metadata: unavailable"),
         "{unknown_line}"
     );
     unknown.device_metadata_lower_bound_bytes = Some(1024);
-    let partial = format_cache_telemetry_labels(&unknown);
+    let partial = format_cache_telemetry_labels(Language::En, &unknown);
+    let localized = format_cache_telemetry_labels(Language::PtBr, &unknown);
+    assert!(
+        localized.contains("Metadados: pelo menos 1 KB (parcial)"),
+        "{localized}"
+    );
     assert!(
         partial.contains("metadata: at least 1 KB (partial)"),
         "{partial}"
@@ -172,7 +177,7 @@ fn cache_telemetry_never_renders_a_present_measurement_as_zero() {
 
     // A measured zero is the other fact and still reads as zero bytes.
     let empty = sample_cache(0, 1_000);
-    let line = format_cache_telemetry_labels(&empty);
+    let line = format_cache_telemetry_labels(Language::En, &empty);
     assert!(line.contains("VRAM cache logical: 0 B"), "{line}");
 }
 
@@ -199,7 +204,7 @@ fn cache_telemetry_row_spells_stale_apart_from_not_measured() {
     // The row is the display gate, and it refuses age as `stale` — never
     // as the figure and never as `not measured`.
     assert_eq!(
-        cache_telemetry_row(Some(&aged_value), false, now),
+        cache_telemetry_row(Language::En, Some(&aged_value), false, now),
         "VRAM cache codec telemetry: stale",
         "an aged reading is stale, not absent"
     );
@@ -207,13 +212,14 @@ fn cache_telemetry_row_spells_stale_apart_from_not_measured() {
     // A current sample is the figure. A measured zero is still a figure.
     let fresh = sample_cache(4096, now);
     let fresh_value = serde_json::to_value(&fresh).unwrap();
-    let row = cache_telemetry_row(Some(&fresh_value), false, now);
+    let row = cache_telemetry_row(Language::En, Some(&fresh_value), false, now);
     assert!(
         row.starts_with("VRAM cache logical:"),
         "a current sample renders the figure, got: {row}"
     );
     assert!(row.contains("codec-subdeadline"), "{row}");
     let empty_row = cache_telemetry_row(
+        Language::En,
         Some(&serde_json::to_value(sample_cache(0, now)).unwrap()),
         false,
         now,
@@ -223,7 +229,7 @@ fn cache_telemetry_row_spells_stale_apart_from_not_measured() {
     // The observation's own collection failure is the other staleness
     // cause and spells the same word on this row.
     assert_eq!(
-        cache_telemetry_row(Some(&fresh_value), true, now),
+        cache_telemetry_row(Language::En, Some(&fresh_value), true, now),
         "VRAM cache codec telemetry: stale",
         "a failed refresh is stale even when the sample itself is current"
     );
@@ -234,27 +240,32 @@ fn cache_telemetry_row_spells_stale_apart_from_not_measured() {
     unknown.schema_version = 9;
     let unknown_value = serde_json::to_value(&unknown).unwrap();
     assert_eq!(
-        cache_telemetry_row(Some(&unknown_value), false, now),
+        cache_telemetry_row(Language::En, Some(&unknown_value), false, now),
         "VRAM cache codec telemetry: not measured"
     );
     assert_eq!(
-        cache_telemetry_row(Some(&Value::String("nope".into())), false, now),
+        cache_telemetry_row(
+            Language::En,
+            Some(&Value::String("nope".into())),
+            false,
+            now
+        ),
         "VRAM cache codec telemetry: not measured"
     );
     assert_eq!(
-        cache_telemetry_row(None, false, now),
+        cache_telemetry_row(Language::En, None, false, now),
         "VRAM cache codec telemetry: not measured"
     );
     assert_eq!(
-        cache_telemetry_row(Some(&Value::Null), false, now),
+        cache_telemetry_row(Language::En, Some(&Value::Null), false, now),
         "VRAM cache codec telemetry: not measured"
     );
 
     // The two refusals are distinct strings. A collapse back into one
     // ambiguous phrase is the defect this test exists to refuse.
     assert_ne!(
-        cache_telemetry_row(Some(&aged_value), false, now),
-        cache_telemetry_row(None, false, now),
+        cache_telemetry_row(Language::En, Some(&aged_value), false, now),
+        cache_telemetry_row(Language::En, None, false, now),
         "stale and not measured must never share a spelling"
     );
 }
@@ -650,7 +661,7 @@ fn should_exit_tui_accepts_only_press_quit_chords() {
         KeyCode::Char('q'),
         KeyModifiers::NONE
     ))));
-    assert!(should_exit_tui(Some(press(
+    assert!(!should_exit_tui(Some(press(
         KeyCode::Esc,
         KeyModifiers::NONE
     ))));

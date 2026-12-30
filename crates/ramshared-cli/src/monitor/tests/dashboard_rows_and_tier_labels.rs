@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -89,7 +90,7 @@ fn the_banner_distinguishes_an_unreadable_uptime_from_a_real_zero() {
             restart_executable: None,
             runtime_notice: None,
             update_notice: None,
-            release_installed: true,
+            release_installed: Some(true),
             detected_gpu: None,
             host_wddm_gpu: None,
         };
@@ -132,7 +133,7 @@ fn dashboard_labels_wsl2_guest_memory_and_formats_kib_as_mib() {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
-        release_installed: false,
+        release_installed: Some(false),
         detected_gpu: None,
         host_wddm_gpu: None,
     };
@@ -374,7 +375,7 @@ fn dashboard_renders_active_and_unavailable_gpu_planes() {
 
 #[test]
 fn the_tier_row_names_the_writeback_topology_and_the_cache_cause() {
-    // SPEC DT-1/DT-3: the face says what is true about the topology and
+    // The dashboard shows what is true about the topology and
     // why the GPU cache is not serving. A writeback target is not an
     // unmeasured tier, and a cache with a published cause is not an
     // unexplained absence.

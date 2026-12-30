@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -21,7 +22,7 @@ fn empty_dashboard_metadata() -> DashboardMetadata {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
-        release_installed: true,
+        release_installed: Some(true),
         detected_gpu: None,
         host_wddm_gpu: None,
     }
@@ -67,6 +68,7 @@ struct ScriptedRuntime {
     observations: VecDeque<Result<Observation, MonitorError>>,
     metadata: VecDeque<DashboardMetadata>,
     observe_calls: usize,
+    published: std::cell::RefCell<Vec<ControlPlaneObservation>>,
 }
 
 impl ScriptedRuntime {
@@ -76,6 +78,7 @@ impl ScriptedRuntime {
             observations: VecDeque::new(),
             metadata: VecDeque::new(),
             observe_calls: 0,
+            published: Default::default(),
         }
     }
 
@@ -120,6 +123,12 @@ impl TuiRuntime for ScriptedRuntime {
         self.observations
             .pop_front()
             .unwrap_or_else(|| Err(MonitorError::Io("observation script exhausted".into())))
+    }
+
+    fn publish_frame(&self, observation: &mut Observation) {
+        self.published
+            .borrow_mut()
+            .push(observation.control_plane.clone());
     }
 
     fn metadata(
@@ -195,18 +204,26 @@ fn run_tui_loop(
 
 #[test]
 fn language_toggle_switches_the_main_and_pressure_views_to_pt_br() {
-    let mut runtime = ScriptedRuntime::new()
-        .with_observations(vec![observation(true, false), observation(true, false)])
-        .with_events(vec![
-            press_key(KeyCode::Char('l'), KeyModifiers::NONE),
-            press_key(KeyCode::Char('p'), KeyModifiers::NONE),
-        ]);
-    let (result, terminal, _) = run_tui_loop(&mut runtime, IDENTITY_REFRESH_INTERVAL);
-    assert!(matches!(result, Ok(TuiExit::UserRequested)));
-    let rendered = buffer_text(&terminal);
-    assert!(rendered.contains("PRESSÃO"), "{rendered}");
-    assert!(rendered.contains("GUEST WSL2"), "{rendered}");
-    assert!(rendered.contains("[l] English"), "{rendered}");
+    for (scope, expected) in [
+        (MemoryScope::LinuxHost, "HOST LINUX (PSI)"),
+        (MemoryScope::Wsl, "GUEST WSL (PSI)"),
+        (MemoryScope::Wsl2, "GUEST WSL2 (PSI)"),
+    ] {
+        let mut sample = observation(true, false);
+        sample.memory_scope = scope;
+        let mut runtime = ScriptedRuntime::new()
+            .with_observations(vec![sample.clone(), sample])
+            .with_events(vec![
+                press_key(KeyCode::Char('l'), KeyModifiers::NONE),
+                press_key(KeyCode::Char('p'), KeyModifiers::NONE),
+            ]);
+        let (result, terminal, _) = run_tui_loop(&mut runtime, IDENTITY_REFRESH_INTERVAL);
+        assert!(matches!(result, Ok(TuiExit::UserRequested)));
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("PRESSÃO"), "{rendered}");
+        assert!(rendered.contains(expected), "{rendered}");
+        assert!(rendered.contains("[l] English"), "{rendered}");
+    }
 }
 
 /// An absent fault pair is never a measured zero. The pair is one sample:
@@ -383,14 +400,44 @@ fn sample_age_ms_is_derived_from_the_last_successful_sample_not_the_host_clock()
     );
 }
 
-/// The exit keys are exactly `q`, `Esc` and `Ctrl-C` **on press**.
+#[test]
+fn first_frame_services_input_before_collecting_a_second_snapshot() {
+    let mut runtime = ScriptedRuntime::new()
+        .with_observations(vec![observation(true, false), observation(true, false)])
+        .with_events(vec![quit_key()]);
+    let (result, terminal, calls) = run_tui_loop(&mut runtime, IDENTITY_REFRESH_INTERVAL);
+    assert_eq!(result.expect("quit on first frame"), TuiExit::UserRequested);
+    assert!(buffer_text(&terminal).contains("test-version"));
+    assert_eq!(calls, 1);
+    assert_eq!(runtime.observations.len(), 1);
+    let published = runtime.published.borrow();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].zram_peak_used_kib, Some(512));
+    assert_eq!(published[0].disk_peak_used_kib, Some(105));
+    assert_eq!(published[0].rate_windows, 0);
+    assert!(published[0].swap_peak_mbs.is_none());
+    assert!(published[0].pgfault_per_sec.is_none());
+}
+
+#[test]
+fn a_failed_initial_probe_keeps_the_terminal_open_until_recovery() {
+    let mut runtime = ScriptedRuntime::new().with_failed_observations(1);
+    runtime.observations.push_back(Ok(observation(true, false)));
+    let (result, _, calls) = run_tui_loop(&mut runtime, IDENTITY_REFRESH_INTERVAL);
+    assert!(matches!(result, Ok(TuiExit::UserRequested)));
+    assert_eq!(calls, 2);
+    let published = runtime.published.borrow();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].rate_windows, 0);
+}
+
+/// The exit keys are exactly `q` and `Ctrl-C` **on press**.
 /// Nothing else leaves the loop.
 #[test]
-fn the_exit_keys_are_exactly_q_esc_and_ctrl_c_on_press() {
-    // Positive: each of the three keys exits on press.
+fn the_exit_keys_are_exactly_q_and_ctrl_c_on_press() {
+    // Positive: each of the two keys exits on press.
     for event in [
         press_key(KeyCode::Char('q'), KeyModifiers::NONE),
-        press_key(KeyCode::Esc, KeyModifiers::NONE),
         press_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
     ] {
         let mut runtime = ScriptedRuntime::new()
@@ -413,6 +460,7 @@ fn the_exit_keys_are_exactly_q_esc_and_ctrl_c_on_press() {
             observation(true, false),
         ])
         .with_events(vec![
+            press_key(KeyCode::Esc, KeyModifiers::NONE),
             press_key(KeyCode::Char('x'), KeyModifiers::NONE),
             press_key(KeyCode::Char('Q'), KeyModifiers::NONE),
             press_key(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -430,8 +478,8 @@ fn the_exit_keys_are_exactly_q_esc_and_ctrl_c_on_press() {
     );
 }
 
-/// A pending restart is taken only after a frame is drawn (SPEC design contract /
-/// NFR-5), so the operator sees which transition is happening before the
+/// A pending restart is taken only after a frame is drawn,
+/// so the operator sees which transition is happening before the
 /// process is replaced.
 #[test]
 fn a_pending_restart_is_armed_only_after_a_frame_is_drawn() {
@@ -734,6 +782,28 @@ fn terminal_with_old_screen_cells() -> Terminal<TestBackend> {
     )
     .expect("existing alternate-screen contents");
     terminal
+}
+
+#[test]
+fn first_frame_replaces_stale_cells_even_without_a_handoff_or_resize() {
+    let mut terminal = terminal_with_old_screen_cells();
+    let mut runtime = ScriptedRuntime::new()
+        .with_observations(vec![observation(true, false)])
+        .with_events(vec![quit_key()]);
+    let exit = tui_loop(
+        &mut terminal,
+        &tui_options(),
+        ProcessInstallOrigin::Unknown,
+        false,
+        None,
+        &mut InstallationIdentityCache::default(),
+        IDENTITY_REFRESH_INTERVAL,
+        &mut runtime,
+    )
+    .expect("first paint");
+    assert_eq!(exit, TuiExit::UserRequested);
+    assert_eq!(runtime.observe_calls, 1);
+    assert!(!buffer_text(&terminal).contains('☂'));
 }
 
 #[test]

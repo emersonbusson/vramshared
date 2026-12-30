@@ -62,7 +62,8 @@ pub(in crate::monitor) fn make_tier_bar(used: u64, size: u64, len: u64) -> Strin
     if size == 0 {
         return bar_cells(0, false, len);
     }
-    bar_cells(used.saturating_mul(len) / size, used > 0, len)
+    let filled = u128::from(used.min(size)) * u128::from(len) / u128::from(size);
+    bar_cells(filled as u64, used > 0, len)
 }
 
 /// A tier's fill percentage, or `None` when the tier has no capacity.
@@ -75,7 +76,7 @@ pub(in crate::monitor) fn tier_fill_pct(used: u64, size: u64) -> Option<u64> {
     if size == 0 {
         return None;
     }
-    Some(used.saturating_mul(100) / size)
+    u64::try_from(u128::from(used) * 100 / u128::from(size)).ok()
 }
 
 /// How a tier's fill reads beside its bar.

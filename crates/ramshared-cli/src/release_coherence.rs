@@ -65,7 +65,7 @@ pub(crate) use joint_move::{
 pub(crate) use sync::sync_selected_release;
 pub(crate) use systemd::observe_release_coherence;
 #[cfg(test)]
-use systemd::parse_unit_observation;
+use systemd::{parse_batch_unit_observations, parse_unit_observation};
 pub(crate) use systemd_jobs::{unit_is_masked_or_absent, unit_is_quiescent};
 
 pub(crate) fn selected_release_version() -> Result<Option<String>, String> {
@@ -74,7 +74,7 @@ pub(crate) fn selected_release_version() -> Result<Option<String>, String> {
 
 /// Ephemeral hint naming the release a client left when it re-exec'd itself.
 ///
-/// Display-only and **non-authoritative** (SPEC DT-4): the exec target is
+/// Display-only and **non-authoritative**: the exec target is
 /// chosen from the installed identity and identity is read from
 /// `/proc/self/exe` plus the sealed `RELEASE_VERSION`. A forged hint can change
 /// a notice string and can never move a process onto a release.
@@ -272,11 +272,11 @@ pub(crate) enum ProductProcessKind {
     /// A unit the release declared and systemd owns.
     Systemd(String),
     /// A process running product code outside product custody — a user client
-    /// such as `ramshared top`. Observed, never moved (DT-8).
+    /// such as `ramshared top`. Observed, never moved.
     ///
     /// Today's observers only emit [`Self::Systemd`]: the unit payload is the
     /// only set this module declares. `Client` is still part of the model
-    /// because DT-8 is a rule about a *kind of fleet member*, and
+    /// because this rule applies to a *kind of fleet member*, and
     /// [`ReleaseFleet::aggregate`] and [`plan_joint_move`] are written over
     /// that model. Deleting the variant would delete the only place the rule
     /// is expressible and would take
@@ -316,7 +316,7 @@ impl ProductProcess {
     ///
     /// Yes, when the unit's activity was never observed, and yes when a process
     /// exists but could not be classified. Those are the observations the
-    /// aggregate exists to surface (DT-5).
+    /// aggregate exists to surface.
     pub(crate) fn is_in_coherence_question(&self) -> bool {
         match self.active {
             None => true,
@@ -326,7 +326,7 @@ impl ProductProcess {
     }
 }
 
-/// The fleet aggregate. Precedence is SPEC DT-5.
+/// Fleet status applies the priority order defined by the aggregate below.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReleaseCoherence {
     /// Every product unit is running the installed image.
@@ -360,10 +360,10 @@ pub(crate) struct ReleaseFleet {
 }
 
 impl ReleaseFleet {
-    /// DT-5 precedence, over **product members in the coherence question**
+    /// Priority order for **product members in the coherence question**
     /// only ([`ProductProcess::is_in_coherence_question`]).
     ///
-    /// A client is observed and refreshes itself; it never moves (DT-8), so it
+    /// A client is observed and refreshes itself; it never moves, so it
     /// never drives this answer. One source-tree `top` must not be able to
     /// stamp an installed fleet "stale" forever.
     ///
@@ -403,7 +403,7 @@ impl ReleaseFleet {
 }
 
 /// The owned plan for one joint move. Built before any effect and executed as
-/// written (SPEC DT-7).
+/// written.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct JointMovePlan {
     /// Units already active and not on the selected release. Restarted once.
@@ -445,7 +445,7 @@ pub(crate) fn plan_joint_move(fleet: &ReleaseFleet) -> JointMovePlan {
                 None => plan.unobserved.push(unit.clone()),
                 Some(false) => plan.left_inactive.push(unit.clone()),
                 // A completed `Type=oneshot` is active with `MainPID=0`: up,
-                // but nothing is executing. Same DT-5 rule as the aggregate —
+                // but nothing is executing. Same rule as the aggregate —
                 // there is no image that could disagree with the selected
                 // release, so the question is not asked. Named anyway, so the
                 // unit cannot vanish from the report.
@@ -479,7 +479,7 @@ pub(crate) enum ClientUpdateNotice {
     /// A different release is selected. The client will take it by re-exec.
     Pending { from: String, to: String },
     /// This process is the result of taking it. `from` is the non-authoritative
-    /// hint the previous process passed along (SPEC DT-4).
+    /// hint the previous process passed along.
     Completed { from: String, to: String },
 }
 
@@ -550,7 +550,7 @@ pub(crate) fn client_banner(
 /// The non-authoritative "which release did I leave" hint, if one was passed.
 ///
 /// Never an authority. A test proves a forged value cannot choose an exec
-/// target (SPEC DT-4); this only ever feeds [`ClientUpdateNotice::Completed`].
+/// target; this only ever feeds [`ClientUpdateNotice::Completed`].
 pub(crate) fn previous_release_hint() -> Option<String> {
     read_previous_release_hint(&|key| std::env::var_os(key))
 }
@@ -570,14 +570,25 @@ fn read_previous_release_hint(
 /// testable without systemd and so a failed observation is visible as `None`
 /// rather than silently becoming "off".
 pub(crate) trait ProductProcessView {
+    /// Optionally populate unit observations for the whole fleet in one query.
+    fn prefetch_units(&self, _units: &[&str]) {}
     /// `Some(true)` / `Some(false)` when the unit's state could be read.
     fn unit_is_active(&self, unit: &str) -> Option<bool>;
     /// The unit's main process, when it has one.
     fn unit_main_pid(&self, unit: &str) -> Option<u32>;
     /// The executable image that pid is running (`/proc/<pid>/exe`).
     fn process_executable(&self, pid: u32) -> Option<ObservedExecutable>;
+    /// Check the effective manager command against the pinned image.
+    fn unit_uses_image(&self, unit: &str, image: &ObservedExecutable) -> bool;
     /// Reobserve the manager's same unit execution after the image check.
     fn unit_observation_still_current(&self, unit: &str) -> bool;
+    /// Batch-reobserve multiple unit executions after image checks.
+    fn units_observations_still_current(&self, units: &[&str]) -> Vec<bool> {
+        units
+            .iter()
+            .map(|u| self.unit_observation_still_current(u))
+            .collect()
+    }
     /// When that pid started. `None` when the host will not say.
     fn process_start_instant(&self, pid: u32) -> Option<SystemTime>;
     /// When the selected-release selector was last repointed.
@@ -612,29 +623,25 @@ fn classify_member(
     start: Option<SystemTime>,
     selected: Option<SystemTime>,
 ) -> RunningInstallStatus {
-    if running_executable.is_some_and(|image| !image.still_matches()) {
-        return RunningInstallStatus::Unknown;
-    }
-    let status = if let (Some(start), Some(selected)) = (start, selected) {
-        if classify_generation(start, selected) == RunningInstallStatus::NotInstalled {
+    let status = match (start, selected) {
+        (Some(start), Some(selected))
+            if classify_generation(start, selected) == RunningInstallStatus::NotInstalled =>
+        {
             RunningInstallStatus::NotInstalled
-        } else {
-            running_executable
-                .map(|executable| classify_executable(executable, declaration))
-                .filter(|status| {
-                    matches!(
-                        status,
-                        RunningInstallStatus::InstalledActiveRelease
-                            | RunningInstallStatus::InstalledBoth
-                    )
-                })
-                .unwrap_or(RunningInstallStatus::Unknown)
         }
-    } else {
-        match running_executable {
-            Some(executable) => classify_executable(executable, declaration),
-            None => RunningInstallStatus::Unknown,
-        }
+        (Some(_), Some(_)) => running_executable
+            .map(|executable| classify_executable(executable, declaration))
+            .filter(|s| {
+                matches!(
+                    s,
+                    RunningInstallStatus::InstalledActiveRelease
+                        | RunningInstallStatus::InstalledBoth
+                )
+            })
+            .unwrap_or(RunningInstallStatus::Unknown),
+        _ => running_executable.map_or(RunningInstallStatus::Unknown, |executable| {
+            classify_executable(executable, declaration)
+        }),
     };
     if running_executable.is_some_and(|image| !image.still_matches()) {
         RunningInstallStatus::Unknown
@@ -644,54 +651,70 @@ fn classify_member(
 }
 
 /// Build the fleet of a selected release from what this host is running.
-///
-/// The set of units is whatever that release's payload declares
-/// ([`product_process_set`]); nothing here names a unit. Each declared unit is
-/// then classified with the crate's one process-vs-install predicate, using the
-/// program the unit declares as the active-release entry.
 pub(crate) fn observe_fleet(
     release_root: &Path,
     selected_release: Option<String>,
     view: &dyn ProductProcessView,
 ) -> Result<ReleaseFleet, ReleaseCoherenceError> {
     let declarations = product_process_set(release_root)?;
+    let unit_names: Vec<&str> = declarations.iter().map(|d| d.unit.as_str()).collect();
+    view.prefetch_units(&unit_names);
     let selected_instant = view.selected_release_instant();
-    let mut members = Vec::new();
+    let mut staged = Vec::with_capacity(declarations.len());
     for declaration in declarations {
         let active = view.unit_is_active(&declaration.unit);
-        // `Some(0)` is the observed fact that the unit has no main process (a
-        // completed `Type=oneshot`). It is carried through as-is so the
-        // aggregate can tell that from an unobserved pid, and it is never used
-        // to look up `/proc`.
         let main_pid = view
             .unit_main_pid(&declaration.unit)
             .filter(|_| active == Some(true));
         let running = main_pid
-            .filter(|pid| *pid != 0)
-            .and_then(|pid| view.process_executable(pid));
+            .filter(|p| *p != 0)
+            .and_then(|p| view.process_executable(p));
         let start = main_pid
-            .filter(|pid| *pid != 0)
-            .and_then(|pid| view.process_start_instant(pid));
-        let mut status = classify_member(&declaration, running.as_ref(), start, selected_instant);
-        if active == Some(true)
-            && main_pid.is_some_and(|pid| pid != 0)
-            && (!view.unit_observation_still_current(&declaration.unit)
-                || running.as_ref().is_some_and(|image| !image.still_matches()))
-        {
-            status = RunningInstallStatus::Unknown;
-        }
-        let executable = running.map_or_else(
-            || declaration.exec_paths.first().cloned().unwrap_or_default(),
-            |image| image.path,
-        );
-        members.push(ProductProcess {
-            kind: ProductProcessKind::Systemd(declaration.unit),
-            main_pid,
-            executable,
-            status,
-            active,
-        });
+            .filter(|p| *p != 0)
+            .and_then(|p| view.process_start_instant(p));
+        let status = classify_member(&declaration, running.as_ref(), start, selected_instant);
+        staged.push((declaration, active, main_pid, running, status));
     }
+    let recheck: Vec<usize> = staged
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, a, pid, _, s))| {
+            (*a == Some(true) && pid.is_some_and(|p| p != 0) && *s != RunningInstallStatus::Unknown)
+                .then_some(i)
+        })
+        .collect();
+    if !recheck.is_empty() {
+        let names: Vec<&str> = recheck.iter().map(|&i| staged[i].0.unit.as_str()).collect();
+        let currents = view.units_observations_still_current(&names);
+        for (slot, idx) in recheck.into_iter().enumerate() {
+            let (declaration, _, _, running, status) = &staged[idx];
+            if !currents.get(slot).copied().unwrap_or(false)
+                || running.as_ref().is_some_and(|image| {
+                    !image.still_matches()
+                        || (status.is_installed()
+                            && (!view.unit_uses_image(&declaration.unit, image)
+                                || classify_executable(image, declaration) != *status))
+                })
+            {
+                staged[idx].4 = RunningInstallStatus::Unknown;
+            }
+        }
+    }
+    let members = staged
+        .into_iter()
+        .map(
+            |(declaration, active, main_pid, running, status)| ProductProcess {
+                kind: ProductProcessKind::Systemd(declaration.unit),
+                main_pid,
+                executable: running.map_or_else(
+                    || declaration.exec_paths.first().cloned().unwrap_or_default(),
+                    |image| image.path,
+                ),
+                status,
+                active,
+            },
+        )
+        .collect();
     Ok(ReleaseFleet {
         selected_release,
         members,
@@ -702,7 +725,7 @@ pub(crate) fn observe_fleet(
 ///
 /// Reuses [`running_install_status`] — the crate's one definition of the four
 /// outcomes — with the two entries derived from the declaration. No second
-/// comparison of "is this the install?" exists (SPEC DT-2).
+/// comparison of "is this the install?" exists.
 fn classify_executable(
     running_executable: &ObservedExecutable,
     declaration: &UnitDeclaration,
@@ -724,14 +747,14 @@ fn classify_executable(
     );
     match status {
         RunningInstallStatus::InstalledDirect => {
-            if running_executable.matches_target_bytes(&direct_install) {
+            if running_executable.matches_target(&direct_install) {
                 RunningInstallStatus::InstalledDirect
             } else {
                 RunningInstallStatus::UpdatePendingDirect
             }
         }
         RunningInstallStatus::InstalledActiveRelease => {
-            if running_executable.matches_target_bytes(&active_release) {
+            if running_executable.matches_target(&active_release) {
                 RunningInstallStatus::InstalledActiveRelease
             } else {
                 RunningInstallStatus::UpdatePendingActiveRelease
@@ -739,8 +762,8 @@ fn classify_executable(
         }
         RunningInstallStatus::InstalledBoth => {
             match (
-                running_executable.matches_target_bytes(&direct_install),
-                running_executable.matches_target_bytes(&active_release),
+                running_executable.matches_target(&direct_install),
+                running_executable.matches_target(&active_release),
             ) {
                 (true, true) => RunningInstallStatus::InstalledBoth,
                 _ => RunningInstallStatus::UpdatePendingBoth,

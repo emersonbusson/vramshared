@@ -236,7 +236,7 @@ fn cache_compaction_refuses_an_absent_sample_and_a_torn_pair() {
     );
 }
 
-/// SPEC design contract matrix: the single derivation reads the zram sysfs
+/// The shared calculation reads the zram sysfs
 /// `backing_dev` attribute plus the swap table, and every face is a
 /// reading or a named absence.
 #[test]
@@ -419,23 +419,23 @@ fn compact_capacity_cell_never_collapses_a_present_figure_to_zero() {
     // under one MiB read as `0 MiB` — a present measurement printed as if
     // the quantity were empty. The cell is trimmed for the one-line
     // compact form; the renderer's padding is for TUI cells.
-    assert_eq!(compact_capacity_cell(Some(512)), "512 KB");
-    assert_eq!(compact_capacity_cell(Some(1)), "1 KB");
+    assert_eq!(compact_capacity_cell(Language::En, Some(512)), "512 KB");
+    assert_eq!(compact_capacity_cell(Language::En, Some(1)), "1 KB");
     assert_ne!(
-        compact_capacity_cell(Some(512)),
+        compact_capacity_cell(Language::En, Some(512)),
         "0 MiB",
         "a present sub-MiB capacity must never read as zero"
     );
 
     // Whole figures still render at the scale an operator expects, through
     // the same renderer the dashboard uses.
-    assert_eq!(compact_capacity_cell(Some(2048)), "2.0 MB");
+    assert_eq!(compact_capacity_cell(Language::En, Some(2048)), "2.0 MB");
     // A measured zero is a real reading of emptiness and prints as one.
-    assert_eq!(compact_capacity_cell(Some(0)), "0 B");
+    assert_eq!(compact_capacity_cell(Language::En, Some(0)), "0 B");
 
     // Absence is its own claim: a key the capacity document never carried
     // is `unknown`, not a measured zero.
-    assert_eq!(compact_capacity_cell(None), "unknown");
+    assert_eq!(compact_capacity_cell(Language::En, None), "unknown");
 }
 
 /// One frame carries one freshness clock: the compact face ages the cache
@@ -449,6 +449,47 @@ fn compact_capacity_cell_never_collapses_a_present_figure_to_zero() {
 /// the frame was taken, which spends the sample-age mark (fact B) on the
 /// collection-staleness fact (fact A) that belongs on the panel title.
 #[test]
+fn compact_portuguese_distinguishes_measured_zero_missing_and_stale() {
+    let mut frame = observation(true, false);
+    frame.epoch_ms = 10_000;
+    frame.control_plane.memory_psi_available = false;
+    frame
+        .status
+        .insert("capacity".into(), serde_json::json!({"vram_cached_kib": 0}));
+    frame
+        .status
+        .insert("overall_state".into(), Value::String("BLOCKED".into()));
+    frame.status.remove("gpu_cache");
+    let original = frame.status.clone();
+    let report = compact_report(Language::PtBr, &frame);
+    for expected in [
+        "Cache na VRAM: 0 B",
+        "Margem disponível na GPU: sem leitura",
+        "Pressão de memória: indisponível",
+        "Estado: BLOQUEADO",
+        "Cache da VRAM: sem medição do codec",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    assert_eq!(frame.status, original);
+    assert!(compact_report(Language::En, &frame).contains("state: BLOCKED"));
+    frame.status.remove("overall_state");
+    frame.control_plane.memory_psi_available = true;
+    frame.control_plane.memory_psi_full_avg10 = 1.25;
+    frame.status.insert(
+        "gpu_cache".into(),
+        serde_json::to_value(sample_cache(4096, frame.epoch_ms)).unwrap(),
+    );
+    let fresh = compact_report(Language::PtBr, &frame);
+    assert!(fresh.contains("Estado: sem leitura"), "{fresh}");
+    assert!(fresh.contains("Pressão de memória: 1.25%"), "{fresh}");
+    assert!(fresh.contains("Dados no cache da VRAM:"), "{fresh}");
+    frame.epoch_ms += TELEMETRY_MAX_AGE_MS + 1;
+    let aged = compact_report(Language::PtBr, &frame);
+    assert!(aged.ends_with("medição do codec desatualizada"), "{aged}");
+}
+
+#[test]
 fn compact_report_ages_every_row_at_the_frame_stamp() {
     let frame_stamp = 10_000u64;
     let mut observation = observation(true, false);
@@ -458,7 +499,7 @@ fn compact_report_ages_every_row_at_the_frame_stamp() {
         serde_json::to_value(sample_cache(4096, frame_stamp)).unwrap(),
     );
 
-    let report = compact_report(&observation);
+    let report = compact_report(Language::En, &observation);
     // The capacity line is still the face's first line: the extraction is
     // a move of the two print statements, not a rewrite of the compact
     // shape.
@@ -482,7 +523,7 @@ fn compact_report_ages_every_row_at_the_frame_stamp() {
         "gpu_cache".to_string(),
         serde_json::to_value(aged_at_frame).unwrap(),
     );
-    let report = compact_report(&observation);
+    let report = compact_report(Language::En, &observation);
     assert!(
         report.ends_with("VRAM cache codec telemetry: stale"),
         "a sample aged at the frame stamp is stale: {report}"

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -102,7 +103,7 @@ fn meta(release_installed: bool) -> DashboardMetadata {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
-        release_installed,
+        release_installed: Some(release_installed),
         detected_gpu: None,
         host_wddm_gpu: None,
     }
@@ -127,6 +128,23 @@ fn render_frame(
         text.push('\n');
     }
     (text, buf[(0, 0)].fg)
+}
+
+#[test]
+fn pending_identity_never_suggests_installation() {
+    let off = clean_off_observation();
+    let mut pending = meta(false);
+    pending.release_installed = None;
+    assert_eq!(
+        classify_lifecycle(&off, &pending),
+        LifecyclePresentation::Live
+    );
+    let (text, _) = render_frame(&off, &pending, Language::En);
+    assert!(!text.contains("NOT INSTALLED") && !text.contains("install --plan"));
+    assert_eq!(
+        classify_lifecycle(&off, &meta(false)),
+        LifecyclePresentation::NotInstalled
+    );
 }
 
 #[test]

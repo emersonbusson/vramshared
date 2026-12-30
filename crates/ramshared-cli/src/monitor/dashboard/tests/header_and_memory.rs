@@ -8,6 +8,37 @@
 // File: crates/ramshared-cli/src/monitor/dashboard/tests/header_and_memory.rs
 // Included by `dashboard/tests.rs`: header verdicts, memory, pressure, and formatting tests.
 
+#[test]
+fn dashboard_separates_unobserved_empty_and_fractional_swap_usage() {
+    let mut obs = active_cache_observation();
+    let en = |obs: &Observation| draw_screen(obs, &metadata(), Language::En);
+    assert!(en(&obs).contains("watch SSD at 78%"));
+    obs.mem.swap_total_kib = Some(10000);
+    obs.mem.swap_free_kib = Some(9999);
+    let disk = |obs: &mut Observation, value| {
+        obs.status.insert("tiers".into(), json!({"disk": value}));
+    };
+    disk(&mut obs, json!({"used_kib":1,"size_kib":10000}));
+    let frame = en(&obs);
+    assert!(frame.contains("watch SSD at <1%"));
+    assert!(frame.matches("<1%").count() >= 2);
+    disk(&mut obs, json!({"used_kib":0,"size_kib":10000}));
+    assert!(en(&obs).contains("watch SSD at 0%"));
+    for invalid in [
+        json!(null),
+        json!({"used_kib": 1, "size_kib": 0}),
+        json!({"present": false, "used_kib": 12, "size_kib": 20}),
+        json!({"used_kib": 21, "size_kib": 20}),
+        json!({"used_kib": 21, "size_kib": u64::MAX}),
+    ] {
+        disk(&mut obs, invalid);
+        let frame = en(&obs);
+        assert!(frame.contains("SSD usage unavailable"));
+        assert!(!frame.contains("watch SSD at"));
+        assert!(draw_screen(&obs, &metadata(), Language::PtBr).contains("uso do SSD indisponível"));
+    }
+}
+
 /// The pressure panel names the authority's own state and the lease
 /// deadline, so the operator can tell "the peer has not arrived" from
 /// "the lease is live" without reading the JSON.
@@ -185,7 +216,8 @@ fn standalone_zram_with_daemon_off_renders_yellow_standby_and_real_faults_stay_r
     obs.status.insert("origin_state".into(), json!("OFF"));
     obs.status.insert("cache_state".into(), json!("OFF"));
     obs.status.insert("guardian_state".into(), json!("BLOCKED"));
-    obs.status.insert("daemon".into(), json!({"alive": false, "pid": null}));
+    obs.status
+        .insert("daemon".into(), json!({"alive": false, "pid": null}));
     obs.status
         .insert("activation".into(), json!({"active": false}));
     obs.status.insert("ghost".into(), json!(false));
@@ -207,7 +239,16 @@ fn standalone_zram_with_daemon_off_renders_yellow_standby_and_real_faults_stay_r
     let render = |o: &Observation, lang: Language| {
         let mut terminal = Terminal::new(TestBackend::new(136, 36)).expect("terminal");
         terminal
-            .draw(|frame| draw(frame, o, &DashHistory::default(), &metadata(), lang, Screen::Main))
+            .draw(|frame| {
+                draw(
+                    frame,
+                    o,
+                    &DashHistory::default(),
+                    &metadata(),
+                    lang,
+                    Screen::Main,
+                )
+            })
             .expect("draw");
         let buf = terminal.backend().buffer();
         let text = buf
@@ -221,24 +262,40 @@ fn standalone_zram_with_daemon_off_renders_yellow_standby_and_real_faults_stay_r
 
     let (en, color_en) = render(&obs, Language::En);
     assert_eq!(color_en, Color::Yellow);
-    assert!(en.contains("STANDBY — standalone ZRAM (daemon off)"), "{en}");
+    assert!(
+        en.contains("STANDBY — standalone ZRAM (daemon off)"),
+        "{en}"
+    );
     assert!(en.contains("Swap: ZRAM (standalone)"), "{en}");
-    assert!(en.contains("HOST WINDOWS: inactive (host bridge off)"), "{en}");
-    assert!(en.contains("Daemon off — monitoring standalone ZRAM"), "{en}");
+    assert!(en.contains("HOST WINDOWS: no sample (daemon off)"), "{en}");
+    assert!(!en.contains("bridge off"), "{en}");
+    assert!(
+        en.contains("Daemon off — monitoring standalone ZRAM"),
+        "{en}"
+    );
     assert!(!en.contains("NOW OFF — not measured"), "{en}");
 
     let (pt, color_pt) = render(&obs, Language::PtBr);
     assert_eq!(color_pt, Color::Yellow);
-    assert!(pt.contains("EM ESPERA — ZRAM autônomo (daemon parado)"), "{pt}");
+    assert!(
+        pt.contains("EM ESPERA — ZRAM autônomo (daemon parado)"),
+        "{pt}"
+    );
     assert!(pt.contains("Swap: ZRAM (autônomo)"), "{pt}");
-    assert!(pt.contains("WINDOWS (host): inativo (ponte do host parada)"), "{pt}");
+    assert!(
+        pt.contains("WINDOWS (host): sem leitura (daemon parado)"),
+        "{pt}"
+    );
 
     // Refusal 1: ghost swap MUST fail closed to RED BLOCKED with explicit cause.
     let mut ghost = obs.clone();
     ghost.status.insert("ghost".into(), json!(true));
     let (ghost_en, ghost_color) = render(&ghost, Language::En);
     assert_eq!(ghost_color, Color::Red);
-    assert!(ghost_en.contains("BLOCKED — ghost swap detected"), "{ghost_en}");
+    assert!(
+        ghost_en.contains("BLOCKED — ghost swap detected"),
+        "{ghost_en}"
+    );
 
     // Refusal 2: non-permission runtime health error MUST fail closed to RED BLOCKED.
     let mut io_err = obs.clone();
@@ -254,7 +311,10 @@ fn standalone_zram_with_daemon_off_renders_yellow_standby_and_real_faults_stay_r
     bad_order.status.insert("order_ok".into(), json!(false));
     let (order_en, order_color) = render(&bad_order, Language::En);
     assert_eq!(order_color, Color::Red);
-    assert!(order_en.contains("BLOCKED — swap priority order"), "{order_en}");
+    assert!(
+        order_en.contains("BLOCKED — swap priority order"),
+        "{order_en}"
+    );
 }
 
 /// The cache capacity lives under the status document's `capacity` object.
@@ -438,6 +498,16 @@ fn main_host_memory_line_refuses_stale_future_and_invalid_samples() {
     };
     observation
         .status
+        .insert("host_memory".into(), sample(35_200u64, 768u64 * MIB));
+    observation.sample_age_ms = 200;
+    assert!(host_memory_line(&observation, Language::PtBr).contains("768"));
+    observation.sample_age_ms += 1;
+    assert!(host_memory_line(&observation, Language::PtBr).contains("desatualizado"));
+    observation.sample_age_ms = u64::MAX;
+    assert!(host_memory_line(&observation, Language::PtBr).contains("desatualizado"));
+    observation.sample_age_ms = 0;
+    observation
+        .status
         .insert("host_memory".into(), sample(34_999u64, 768u64 * MIB));
     let stale = host_memory_line(&observation, Language::PtBr);
     assert!(stale.contains("desatualizado"));
@@ -590,7 +660,10 @@ fn restart_hint_is_not_a_fake_live_verdict() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(rendered.contains("down --plan"), "{rendered}");
-    assert!(!rendered.contains("SAFE"), "no live SAFE verdict: {rendered}");
+    assert!(
+        !rendered.contains("SAFE"),
+        "no live SAFE verdict: {rendered}"
+    );
     assert!(
         !rendered.contains("BLOCKED"),
         "no live BLOCKED verdict: {rendered}"

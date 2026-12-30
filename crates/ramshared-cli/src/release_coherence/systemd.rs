@@ -44,11 +44,19 @@ impl Default for SystemProductProcessView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EffectiveStart {
+    device: u64,
+    inode: u64,
+    record_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct UnitObservation {
     pub(super) active: Option<bool>,
     pub(super) main_pid: Option<u32>,
     invocation: Option<[u8; 32]>,
+    effective: Option<EffectiveStart>,
 }
 
 impl SystemProductProcessView {
@@ -77,6 +85,9 @@ impl SystemProductProcessView {
             "--property=ActiveState",
             "--property=MainPID",
             "--property=InvocationID",
+            "--property=NeedDaemonReload",
+            "--property=ExecStart",
+            "--full",
             "--no-pager",
             "--",
             unit,
@@ -96,6 +107,39 @@ impl SystemProductProcessView {
         Some(parse_unit_observation(&text))
     }
 
+    fn query_units(&self, units: &[&str]) -> Option<Vec<(String, UnitObservation)>> {
+        if units.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut command = std::process::Command::new(&self.systemctl_bin);
+        command.args([
+            "show",
+            "--property=Id",
+            "--property=ActiveState",
+            "--property=MainPID",
+            "--property=InvocationID",
+            "--property=NeedDaemonReload",
+            "--property=ExecStart",
+            "--full",
+            "--no-pager",
+            "--",
+        ]);
+        command.args(units);
+        let output = bounded_process::run_capture_command_nonfatal(
+            &mut command,
+            "release-coherence fleet unit query",
+            SYSTEMCTL_TIMEOUT,
+            bounded_process::DEFAULT_OUTPUT_LIMIT,
+            |_| {},
+        )
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        parse_batch_unit_observations(units, &text)
+    }
+
     pub(super) fn unit_matches_running(
         &self,
         unit: &str,
@@ -110,12 +154,50 @@ impl SystemProductProcessView {
     }
 }
 
+/// Only a single, unambiguous systemd main command can confirm a process.
+/// Keep the record digest for the second observation, without retaining args.
+fn effective_start(text: &str, pid: u32) -> Option<EffectiveStart> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    let mut reload = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("NeedDaemonReload="));
+    if pid == 0 || reload.next()? != "no" || reload.next().is_some() {
+        return None;
+    }
+    let mut starts = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("ExecStart="));
+    let record = starts.next()?;
+    if starts.next().is_some() || record.matches("{ path=").count() != 1 || !record.ends_with(" }")
+    {
+        return None;
+    }
+    let (program, detail) = record.strip_prefix("{ path=")?.split_once(" ; argv[]=")?;
+    if !program.starts_with('/')
+        || program.contains([';', '\\'])
+        || program.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (_, tail) = detail.rsplit_once(" ; pid=")?;
+    let (observed_pid, _) = tail.split_once(" ; code=")?;
+    if observed_pid.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    let file = std::fs::metadata(program)
+        .ok()
+        .filter(|file| file.is_file())?;
+    Some(EffectiveStart {
+        device: file.dev(),
+        inode: file.ino(),
+        record_digest: Sha256::digest(record.as_bytes()).into(),
+    })
+}
+
 pub(super) fn parse_unit_observation(text: &str) -> UnitObservation {
-    let mut observed = UnitObservation {
-        active: None,
-        main_pid: None,
-        invocation: None,
-    };
+    let mut observed = UnitObservation::default();
     let mut seen_active = false;
     let mut seen_pid = false;
     let mut seen_invocation = false;
@@ -126,11 +208,7 @@ pub(super) fn parse_unit_observation(text: &str) -> UnitObservation {
         match key {
             "ActiveState" => {
                 if seen_active {
-                    return UnitObservation {
-                        active: None,
-                        main_pid: None,
-                        invocation: None,
-                    };
+                    return UnitObservation::default();
                 }
                 seen_active = true;
                 observed.active = match value {
@@ -141,11 +219,7 @@ pub(super) fn parse_unit_observation(text: &str) -> UnitObservation {
             }
             "MainPID" => {
                 if seen_pid {
-                    return UnitObservation {
-                        active: None,
-                        main_pid: None,
-                        invocation: None,
-                    };
+                    return UnitObservation::default();
                 }
                 seen_pid = true;
                 // `0` is kept: it is the observed fact that the unit has no
@@ -157,11 +231,7 @@ pub(super) fn parse_unit_observation(text: &str) -> UnitObservation {
             }
             "InvocationID" => {
                 if seen_invocation {
-                    return UnitObservation {
-                        active: None,
-                        main_pid: None,
-                        invocation: None,
-                    };
+                    return UnitObservation::default();
                 }
                 seen_invocation = true;
                 if value.len() == 32
@@ -178,16 +248,92 @@ pub(super) fn parse_unit_observation(text: &str) -> UnitObservation {
             _ => {}
         }
     }
+    observed.effective = observed.main_pid.and_then(|pid| effective_start(text, pid));
     observed
 }
 
+pub(super) fn parse_batch_unit_observations(
+    units: &[&str],
+    text: &str,
+) -> Option<Vec<(String, UnitObservation)>> {
+    if units.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut stanzas = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                stanzas.push(std::mem::take(&mut current));
+            }
+        } else {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+        }
+    }
+    if !current.is_empty() {
+        stanzas.push(current);
+    }
+    if stanzas.len() != units.len() {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(units.len());
+    for (&expected, stanza) in units.iter().zip(stanzas.iter()) {
+        let mut seen_id: Option<&str> = None;
+        for line in stanza.lines() {
+            if let Some(id) = line.strip_prefix("Id=") {
+                if seen_id.is_some() {
+                    return None;
+                }
+                seen_id = Some(id);
+            }
+        }
+        if seen_id != Some(expected) {
+            return None;
+        }
+        parsed.push((expected.to_string(), parse_unit_observation(stanza)));
+    }
+    Some(parsed)
+}
+
 impl ProductProcessView for SystemProductProcessView {
+    fn prefetch_units(&self, units: &[&str]) {
+        let missing: Vec<&str> = {
+            let cache = self.units.borrow();
+            units
+                .iter()
+                .copied()
+                .filter(|unit| !cache.contains_key(*unit))
+                .collect()
+        };
+        if missing.len() <= 1 {
+            return;
+        }
+        if let Some(entries) = self.query_units(&missing) {
+            let mut cache = self.units.borrow_mut();
+            for (unit, observation) in entries {
+                cache.insert(unit, observation);
+            }
+        }
+    }
+
     fn unit_is_active(&self, unit: &str) -> Option<bool> {
         self.observe_unit(unit)?.active
     }
 
     fn unit_main_pid(&self, unit: &str) -> Option<u32> {
         self.observe_unit(unit)?.main_pid
+    }
+
+    fn unit_uses_image(&self, unit: &str, image: &super::ObservedExecutable) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.observe_unit(unit)
+            .and_then(|observed| observed.effective)
+            .is_some_and(|command| {
+                command.device == image.metadata.dev() && command.inode == image.metadata.ino()
+            })
     }
 
     fn unit_observation_still_current(&self, unit: &str) -> bool {
@@ -198,6 +344,32 @@ impl ProductProcessView for SystemProductProcessView {
             && before.main_pid.is_some_and(|pid| pid != 0)
             && before.invocation.is_some()
             && self.query_unit(unit) == Some(before)
+    }
+
+    fn units_observations_still_current(&self, units: &[&str]) -> Vec<bool> {
+        if units.len() <= 1 {
+            return units
+                .iter()
+                .map(|unit| self.unit_observation_still_current(unit))
+                .collect();
+        }
+        let befores: Vec<Option<UnitObservation>> =
+            units.iter().map(|unit| self.observe_unit(unit)).collect();
+        let Some(fresh) = self.query_units(units) else {
+            return vec![false; units.len()];
+        };
+        befores
+            .into_iter()
+            .zip(fresh)
+            .map(|(before, (_, current))| {
+                before.is_some_and(|prev| {
+                    prev.active == Some(true)
+                        && prev.main_pid.is_some_and(|pid| pid != 0)
+                        && prev.invocation.is_some()
+                        && current == prev
+                })
+            })
+            .collect()
     }
 
     fn process_executable(&self, pid: u32) -> Option<super::ObservedExecutable> {

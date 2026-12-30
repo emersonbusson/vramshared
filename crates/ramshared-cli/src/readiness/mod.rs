@@ -318,18 +318,18 @@ fn evaluate_kernel(
 }
 
 fn evaluate_sysctl(sysctl: &SysctlTuning, warnings: &mut Vec<String>) {
-    if let Some(mfk) = sysctl.min_free_kbytes
-        && mfk < 131_072
+    if let Some(reserve_kib) = sysctl.min_free_kbytes
+        && reserve_kib < 131_072
     {
         warnings.push(format!(
-            "vm.min_free_kbytes is low ({mfk} KiB < 128 MiB); recommended >= 524288 KiB (512 MiB) to prevent Direct Reclaim stalls"
+            "vm.min_free_kbytes is {reserve_kib} KiB, below the 128 MiB reference. Check total RAM and memory pressure before tuning."
         ));
     }
     if let Some(pc) = sysctl.page_cluster
         && pc > 0
     {
         warnings.push(format!(
-            "vm.page-cluster is {pc} (> 0); recommended 0 for ZRAM primary swap to avoid multi-page swap-in readahead decompression overhead"
+            "vm.page-cluster is {pc}. Check which swap device is in use before tuning readahead."
         ));
     }
 }

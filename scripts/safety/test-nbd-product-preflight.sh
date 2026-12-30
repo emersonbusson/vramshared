@@ -10,11 +10,11 @@ set -euo pipefail
 
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 # The fixtures read sealed identity documents too; they use the same predicate
-# the installers use, so a test can never assert through a launderer (DT-12).
+# the installers use, so a test can never assert through a launderer.
 # shellcheck source=scripts/safety/sealed-identity.sh
 source "$REPO_ROOT/scripts/safety/sealed-identity.sh"
 # Fixtures declare their payload from the same table the package builders stage
-# from, so a fixture document cannot drift from the product set (DT-8).
+# from, so a fixture document cannot drift from the product set.
 # shellcheck source=scripts/package/package-payload-manifest.sh
 source "$REPO_ROOT/scripts/package/package-payload-manifest.sh"
 PRODUCT="$REPO_ROOT/scripts/safety/nbd-product-preflight.sh"
@@ -279,7 +279,7 @@ new_fixture() {
     printf '#!/usr/bin/env bash\nexit 0\n' >"$release/scripts/safety/$script"
     chmod 0755 "$release/scripts/safety/$script"
   done
-  # DT-8: tests, pressure and benchmark orchestration are lab tools and are
+  # Tests, pressure and benchmark orchestration are lab tools and are
   # not part of the release payload, so the fixture does not create them.
   # The real predicates, not stubs: install-cascade-boot.sh sources
   # sealed-identity.sh from its own directory, nbd-product-preflight.sh
@@ -796,6 +796,7 @@ test_release_bundle_selection_tie_and_empty
 test_auto_update_check_refuses_untrusted_bundle
 test_auto_update_rust_owners_present
 test_sealed_identity_refuses_embedded_nul
+test_sealed_identity_uses_one_bounded_sample
 test_sealed_identity_matches_rust_utf8_and_trim_boundaries
 test_sealed_identity_fails_closed_without_iconv
 test_install_release_uses_explicit_bundle_root

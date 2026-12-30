@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -33,7 +34,7 @@ use super::observations::{
     BENCHMARK_STATUS_PATH_NOT_FOUND, VMSTAT_PAGE_BYTES, cache_telemetry_record,
 };
 use super::{
-    ControlPlaneObservation, GPU_BUDGET_MAX_AGE_MS, LatencySource, MILLIS_PER_SECOND,
+    ControlPlaneObservation, GPU_BUDGET_MAX_AGE_MS, Language, LatencySource, MILLIS_PER_SECOND,
     MemoryObservation, Observation, TierIoStats, format_cache_telemetry_labels,
 };
 use crate::cascade;
@@ -218,24 +219,29 @@ pub(super) fn format_memory_pressure(
 /// print time. See [`Observation::epoch_ms`] for why one frame carries one
 /// clock.
 pub(super) fn cache_telemetry_row(
+    language: Language,
     field: Option<&Value>,
     sample_stale: bool,
     now_unix_ms: u64,
 ) -> String {
-    const NOT_MEASURED: &str = "VRAM cache codec telemetry: not measured";
-    const STALE: &str = "VRAM cache codec telemetry: stale";
-    let Some(cache) = cache_telemetry_record(field) else {
-        return NOT_MEASURED.to_string();
+    let (absent, stale) = match language {
+        Language::En => (
+            "VRAM cache codec telemetry: not measured",
+            "VRAM cache codec telemetry: stale",
+        ),
+        Language::PtBr => (
+            "Cache da VRAM: sem medição do codec",
+            "Cache da VRAM: medição do codec desatualizada",
+        ),
     };
-    // Nonsense is absence before it is age: a body the reader cannot use is
-    // never rewritten into a stale reading the worker actually produced.
-    if !cache.is_well_formed() {
-        return NOT_MEASURED.to_string();
-    }
+    // Only a valid measurement has an age.
+    let Some(cache) = cache_telemetry_record(field).filter(|entry| entry.is_well_formed()) else {
+        return absent.to_owned();
+    };
     if sample_stale || !cache.is_fresh_at(now_unix_ms, TELEMETRY_MAX_AGE_MS) {
-        return STALE.to_string();
+        return stale.to_owned();
     }
-    format_cache_telemetry_labels(&cache)
+    format_cache_telemetry_labels(language, &cache)
 }
 
 pub(super) fn format_volume_bytes(bytes: u64) -> String {
@@ -484,10 +490,15 @@ pub(super) struct ZramCpuRate {
     pub(super) write_avg_us: Option<f64>,
 }
 
-/// Compute live ZRAM CPU utilization, throughput, and per-op compression /
-/// decompression latency from two monotonic `/sys/block/zram*/stat` samples.
-/// Returns `None` if timestamps did not advance, device changed, or counters
-/// wrapped/reset.
+/// A zero tick count may mean the operation finished below the clock resolution.
+pub(super) fn average_io_us(ticks_ms: u64, operations: u64) -> Option<f64> {
+    let ticks = std::num::NonZeroU64::new(ticks_ms)?;
+    let count = std::num::NonZeroU64::new(operations)?;
+    Some(ticks.get() as f64 * US_PER_MS_F64 / count.get() as f64)
+}
+
+/// Compare two ZRAM samples only while time advances, the device stays
+/// the same and its counters remain monotonic.
 pub(super) fn compute_zram_cpu_rate(
     prev_ms: u64,
     prev: &super::model::ZramCpuObservation,
@@ -514,10 +525,8 @@ pub(super) fn compute_zram_cpu_rate(
         core_cpu_pct,
         read_mib_per_s: (d_read_bytes as f64 / BYTES_PER_MIB_F64) / dt_secs,
         write_mib_per_s: (d_write_bytes as f64 / BYTES_PER_MIB_F64) / dt_secs,
-        read_avg_us: (d_read_ios > 0 && d_read_ms > 0)
-            .then(|| (d_read_ms as f64 * US_PER_MS_F64) / d_read_ios as f64),
-        write_avg_us: (d_write_ios > 0 && d_write_ms > 0)
-            .then(|| (d_write_ms as f64 * US_PER_MS_F64) / d_write_ios as f64),
+        read_avg_us: average_io_us(d_read_ms, d_read_ios),
+        write_avg_us: average_io_us(d_write_ms, d_write_ios),
     })
 }
 
@@ -708,8 +717,8 @@ pub(super) struct DashboardMetadata {
     /// `Update installed · from → to` / `Updated from → to`. Names both
     /// releases so the operator can see which transition happened.
     pub(super) update_notice: Option<String>,
-    /// True when `/opt/ramshared/current` resolves to an installed release.
-    pub(super) release_installed: bool,
+    /// None while the installation reader has no current answer.
+    pub(super) release_installed: Option<bool>,
     /// Read-only hardware GPU adapter summary shown when worker telemetry is absent.
     pub(super) detected_gpu: Option<DetectedGpuSummary>,
     /// Live read-only Windows host WDDM GPU sample polled asynchronously by `ramshared top`.
@@ -732,7 +741,6 @@ impl DashboardMetadata {
         let active_install =
             identity_cache.read(active_release_executable, InstallKind::ActiveRelease);
         let running_metadata = current_running_executable_metadata();
-        let running_sha256 = current_running_executable_sha256();
         let running = running_install_status_from_metadata(
             running_metadata.as_ref(),
             process_origin,
@@ -744,6 +752,12 @@ impl DashboardMetadata {
             current_running_executable_path().as_deref(),
             Path::new(PRODUCT_ROOT),
         );
+        // Only a possible handoff needs a digest of the running image.
+        let running_sha256 = if allow_reexec && reexec_origin != ProcessInstallOrigin::Unknown {
+            current_running_executable_sha256()
+        } else {
+            None
+        };
         let restart_executable = restart_target(
             reexec_origin,
             running_metadata.as_ref(),
@@ -779,7 +793,7 @@ impl DashboardMetadata {
             restart_executable,
             runtime_notice: runtime_notice.map(str::to_string),
             update_notice,
-            release_installed: active_install.is_some(),
+            release_installed: Some(active_install.is_some()),
             detected_gpu: observe_detected_gpu_once(),
             host_wddm_gpu: None,
         }
