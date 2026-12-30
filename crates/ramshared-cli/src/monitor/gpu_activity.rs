@@ -138,11 +138,11 @@ pub(super) fn stabilized_process_rows(
 ) -> Vec<String> {
     let mut rows = Vec::new();
     if observation.string("cache_state") == "ACTIVE" && !observation_sample_is_stale(observation) {
-        let slab = super::observations::cache_telemetry_record(observation.value("gpu_cache"))
+        let slab = current_worker(observation)
             .filter(|rec| rec.physical_cache_slab_bytes > 0)
             .map(|rec| super::dashboard::fmt_bytes(rec.physical_cache_slab_bytes, language));
-        let active_codec = codec_activity_line(observation, language)
-            .is_some_and(|line| !line.contains("idle") && !line.contains("ocioso"));
+        let active_codec = recent_codec_activity(observation)
+            .is_some_and(|(compressed, decompressed)| compressed || decompressed);
         let backend = match observation
             .gpu
             .as_ref()
@@ -150,7 +150,8 @@ pub(super) fn stabilized_process_rows(
         {
             Some("d3d12") => "D3D12",
             Some("vulkan") => "Vulkan",
-            _ => "CUDA",
+            Some("cuda") => "CUDA",
+            _ => "GPU",
         };
         let worker_row = match (language, active_codec, slab) {
             (Language::En, true, Some(slab)) => {
@@ -224,29 +225,40 @@ pub(super) fn stabilized_process_rows(
     rows
 }
 
-pub(super) fn codec_activity_line(observation: &Observation, language: Language) -> Option<String> {
-    const RECENT_MS: u64 = 6_000;
-    if observation_sample_is_stale(observation) || observation.string("cache_state") != "ACTIVE" {
+pub(super) fn current_worker(
+    observation: &Observation,
+) -> Option<ramshared_vram::WorkerCacheTelemetry> {
+    if observation_sample_is_stale(observation)
+        || observation.sample_age_ms > crate::cascade::CONTROL_STATUS_MAX_AGE_MS
+        || observation.string("cache_state") != "ACTIVE"
+    {
         return None;
     }
-    let sample = super::observations::cache_telemetry_record(observation.value("gpu_cache"))?;
+    super::observations::cache_telemetry_record(observation.value("gpu_cache"))
+        .filter(|s| s.trusted_at(observation.epoch_ms, ramshared_vram::TELEMETRY_MAX_AGE_MS))
+}
+
+fn recent_codec_activity(observation: &Observation) -> Option<(bool, bool)> {
+    const RECENT_MS: u64 = 6_000;
+    let sample = current_worker(observation)?;
     let age_ms = observation
         .epoch_ms
         .checked_sub(sample.sampled_at_unix_ms)?;
-    if !sample.is_well_formed() || age_ms > ramshared_vram::TELEMETRY_MAX_AGE_MS {
-        return None;
-    }
     let codec = sample.gpu_codec_activity?;
     let recent = |event_ms: Option<u64>| {
         event_ms
             .and_then(|event_ms| age_ms.checked_add(event_ms))
             .is_some_and(|total| total < RECENT_MS)
     };
-    let status = match (
+    Some((
         recent(codec.compression_age_ms),
         recent(codec.decompression_age_ms),
-        language,
-    ) {
+    ))
+}
+
+pub(super) fn codec_activity_line(observation: &Observation, language: Language) -> Option<String> {
+    let (compressed, decompressed) = recent_codec_activity(observation)?;
+    let status = match (compressed, decompressed, language) {
         (true, true, Language::En) => "compressed · decompressed",
         (true, true, Language::PtBr) => "compactou · descompactou",
         (true, false, Language::En) => "compressed",

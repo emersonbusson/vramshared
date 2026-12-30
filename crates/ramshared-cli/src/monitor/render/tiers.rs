@@ -187,7 +187,7 @@ pub(in crate::monitor) fn writeback_tier_status(
     }
 }
 
-/// The Tier 1 status face, degraded taking precedence (SPEC DT-3).
+/// The Tier 1 status face, degraded taking precedence (SPEC design contract).
 ///
 /// A live zram tier whose backing device is `none` serves from RAM and must
 /// not read `ACTIVE`: the state comes from the one derivation the status
@@ -214,7 +214,7 @@ pub(in crate::monitor) fn zram_tier_status(
 
 /// Where a tier's authoritative copy lives, or that the tier has none.
 ///
-/// Every clause is an observation or a named absence (SPEC DT-6). A volatile
+/// Every clause is an observation or a named absence (SPEC design contract). A volatile
 /// tier whose only copy is itself cannot report an authority — that is the
 /// orphan-page condition this whole SPEC exists to make impossible, and the
 /// row says so rather than printing a location the operator would trust.
@@ -381,7 +381,7 @@ pub(in crate::monitor) fn draw_tiers(frame: &mut Frame<'_>, area: Rect, observat
                 zram.size_kib,
             );
 
-            // SPEC DT-1: the tier's role is a fact of the running system, and
+            // SPEC Contract: the tier's role is a fact of the running system, and
             // the header has to say it. In the writeback topology the tier is
             // the zram's writeback target: it is not a swap device, it never
             // appears in the swap table, and "unmeasured" would describe a
@@ -536,13 +536,13 @@ pub(in crate::monitor) fn draw_tiers(frame: &mut Frame<'_>, area: Rect, observat
                     // No accepted window for this frame: the idle below is a
                     // measurement, and this is not one.
                     return format!(
-                        "Read: {read_cell:>5} │ Write: {write_cell:>5} MB/s (not measured)"
+                        "Read: {read_cell:>5} │ Write: {write_cell:>5} MiB/s (not measured)"
                     );
                 }
                 // Both directions are measured here, so the negation of the
                 // paging predicate is exactly the quiet floor — one boundary,
                 // already decided, not a second test of the same fact.
-                let rates = format!("Read: {read_cell:>5} │ Write: {write_cell:>5} MB/s");
+                let rates = format!("Read: {read_cell:>5} │ Write: {write_cell:>5} MiB/s");
                 if tier_is_paging(io) {
                     return format!("{rates} (⚡ Paging Active)");
                 }
@@ -603,14 +603,14 @@ pub(in crate::monitor) fn draw_tiers(frame: &mut Frame<'_>, area: Rect, observat
                 // rounding would otherwise print.
                 match (io.max_mbs, io.avg_mbs) {
                     (Some(burst), Some(avg)) => format!(
-                        "Peak: ⬇️ {:>4} │ ⬆️ {:>4} │ Burst: {:>4} MB/s (Avg: {:>3})",
+                        "Peak: ⬇️ {:>4} │ ⬆️ {:>4} │ Burst: {:>4} MiB/s (Avg: {:>3})",
                         display_mbs(read_peak),
                         display_mbs(write_peak),
                         display_mbs(burst),
                         display_mbs(avg),
                     ),
                     _ => format!(
-                        "Peak: ⬇️ {:>4} │ ⬆️ {:>4} MB/s",
+                        "Peak: ⬇️ {:>4} │ ⬆️ {:>4} MiB/s",
                         display_mbs(read_peak),
                         display_mbs(write_peak),
                     ),

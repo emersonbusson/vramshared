@@ -4,7 +4,7 @@
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
 // File: crates/ramshared-cli/src/cascade/cascade_io/nbd_netlink.rs
-//! Generic Netlink `nbd` client and live peer-replacement orchestration (`GAP-REGISTER` #85).
+//! Generic Netlink `nbd` client and live peer-replacement wire framing.
 //!
 //! Uses safe `rustix::net` netlink sockets (`#![deny(unsafe_code)]`) so the product:
 //! 1. Arms a finite `NBD_ATTR_DEAD_CONN_TIMEOUT` (`15 s`, never infinite `-persist`) on
@@ -627,12 +627,32 @@ pub(in crate::cascade) struct NbdPeerAttachOptions<'a> {
     pub(in crate::cascade) backend_identifier: Option<&'a str>,
 }
 
-pub(in crate::cascade) fn replace_peer_socket_with<T: NbdNetlinkTransport>(
-    transport: &mut T,
+/// Keep the offered file descriptor alive through submission on the same socket.
+#[derive(Debug)]
+pub(super) struct PreparedPeer<'a, T> {
+    transport: &'a mut T,
+    stream: UnixStream,
+    export: NbdHandshakeExport,
+    request: Vec<u8>,
+    seq: u32,
+}
+
+impl<T: NbdNetlinkTransport> PreparedPeer<'_, T> {
+    /// Once this starts, even a failed exchange may have handed off the socket.
+    pub(super) fn submit(self) -> Result<NbdHandshakeExport, CascadeError> {
+        let reply = self.transport.exchange(&self.request)?;
+        parse_netlink_ack(&reply, self.seq)?;
+        drop(self.stream);
+        Ok(self.export)
+    }
+}
+
+pub(super) fn prepare_peer_socket_with<'a, T: NbdNetlinkTransport>(
+    transport: &'a mut T,
     seq: u32,
     swap_dev: &str,
     options: &NbdPeerAttachOptions<'_>,
-) -> Result<NbdHandshakeExport, CascadeError> {
+) -> Result<PreparedPeer<'a, T>, CascadeError> {
     let index = nbd_device_index(swap_dev)?;
     let (stream, export) =
         handshake_unix_nbd_socket(options.socket_path, options.export_name, NETLINK_IO_TIMEOUT)?;
@@ -657,10 +677,13 @@ pub(in crate::cascade) fn replace_peer_socket_with<T: NbdNetlinkTransport>(
             socket_fds: &fds,
         },
     )?;
-    let reply = transport.exchange(&req)?;
-    parse_netlink_ack(&reply, seq)?;
-    drop(stream);
-    Ok(export)
+    Ok(PreparedPeer {
+        transport,
+        stream,
+        export,
+        request: req,
+        seq,
+    })
 }
 
 #[cfg(test)]

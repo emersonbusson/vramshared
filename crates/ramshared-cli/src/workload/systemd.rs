@@ -26,7 +26,7 @@ pub(super) fn parse_meminfo(text: &str) -> Result<u64, String> {
             .flatten()
     });
     total_kib
-        .map(|value| value.saturating_mul(1024))
+        .and_then(|value| value.checked_mul(1024))
         .ok_or_else(|| "MemTotal missing from /proc/meminfo".into())
 }
 
@@ -578,6 +578,7 @@ impl ScopeRunner for SystemScopeRunner {
             .arg("--no-block")
             .arg("--")
             .args(command);
+        crate::supervisor::verify_guest_launch()?;
         let acknowledgement = bounded_process::configure_process_group(&mut systemd_run)
             .spawn()
             .map_err(|error| format!("failed to start managed systemd scope: {error}"))?;

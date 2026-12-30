@@ -27,7 +27,8 @@ use super::transition_custody::{open_directory_no_follow, validate_directory, va
 use super::{CustomerError, CustomerReason, CustomerState};
 use crate::installed_image::sha256_reader;
 use crate::runtime::host_memory::{
-    WSL_HOST_MEM_PROBE_TIMEOUT, WSL_HOST_MEM_REFRESH_MS, observe_host, unix_time_ms,
+    WSL_HOST_MEM_FRESH_CAP_MS, WSL_HOST_MEM_PROBE_TIMEOUT, WSL_HOST_MEM_REFRESH_MS, observe_host,
+    unix_time_ms,
 };
 
 pub(super) type Identity = (u64, u64);
@@ -336,7 +337,7 @@ fn probe_windows_host_memory_now() -> Option<HostSample> {
 
 /// Bounded clean-install WSL2 host memory observer that preserves exact capture timestamps.
 pub(super) struct WslInstallHostMemoryCache {
-    cached: Option<HostSample>,
+    cached: Option<(HostSample, u64)>,
 }
 
 impl WslInstallHostMemoryCache {
@@ -347,17 +348,31 @@ impl WslInstallHostMemoryCache {
     pub(super) fn observe_with(
         &mut self,
         now_ms: u64,
-        mut probe: impl FnMut() -> Option<HostSample>,
+        probe: impl FnOnce() -> Option<(HostSample, u64)>,
     ) -> Option<HostSample> {
-        if let Some(sample) = self.cached
+        // PowerShell startup can take longer than the refresh interval. Bound
+        // reuse from completion and freshness separately from actual capture.
+        if let Some((sample, completed)) = self.cached
             && now_ms
-                .checked_sub(sample.physical.sampled_at_unix_ms)
+                .checked_sub(completed)
                 .is_some_and(|age| age < WSL_HOST_MEM_REFRESH_MS)
+            && Self::fresh(sample, now_ms)
         {
             return Some(sample);
         }
-        self.cached = probe();
-        self.cached
+        self.cached = None;
+        let (sample, completed) = probe()?;
+        if completed < now_ms || !Self::fresh(sample, completed) {
+            return None;
+        }
+        self.cached = Some((sample, completed));
+        Some(sample)
+    }
+
+    fn fresh(sample: HostSample, now_ms: u64) -> bool {
+        now_ms
+            .checked_sub(sample.physical.sampled_at_unix_ms)
+            .is_some_and(|age| age < WSL_HOST_MEM_FRESH_CAP_MS)
     }
 
     pub(super) fn observe_install_memory(&mut self) -> Option<MemoryObservation> {
@@ -368,7 +383,9 @@ impl WslInstallHostMemoryCache {
             return None;
         }
         let now_ms = unix_time_ms()?;
-        let host = self.observe_with(now_ms, probe_windows_host_memory_now)?;
+        let host = self.observe_with(now_ms, || {
+            Some((probe_windows_host_memory_now()?, unix_time_ms()?))
+        })?;
         MemoryObservation::with_visible_cgroups(HostScope::Wsl(host))
     }
 }
@@ -526,7 +543,7 @@ mod tests {
         let first = cache
             .observe_with(10_000, || {
                 calls += 1;
-                Some(parsed)
+                Some((parsed, 10_000))
             })
             .unwrap();
         assert_eq!(calls, 1);
@@ -535,7 +552,7 @@ mod tests {
         let reused = cache
             .observe_with(11_500, || {
                 calls += 1;
-                Some(parsed)
+                Some((parsed, 10_000))
             })
             .unwrap();
         assert_eq!(calls, 1);
@@ -546,7 +563,7 @@ mod tests {
         let refreshed = cache
             .observe_with(12_000, || {
                 calls += 1;
-                Some(fresher)
+                Some((fresher, 12_000))
             })
             .unwrap();
         assert_eq!(calls, 2);
@@ -562,6 +579,34 @@ mod tests {
                 .is_none()
         );
         assert_eq!(calls, 3);
+        assert!(cache.cached.is_none());
+
+        // A slow successful probe can serve adjacent members without shifting capture time.
+        assert!(
+            cache
+                .observe_with(10_000, || Some((parsed, 12_440)))
+                .is_some()
+        );
+        let reused = cache
+            .observe_with(13_999, || panic!("redundant probe"))
+            .unwrap();
+        assert_eq!(reused.physical.sampled_at_unix_ms, 10_000);
+        assert!(cache.observe_with(14_000, || None).is_none());
+        assert!(
+            cache
+                .observe_with(10_000, || Some((parsed, 14_000)))
+                .is_none()
+        );
+        assert!(
+            cache
+                .observe_with(10_001, || Some((parsed, 10_000)))
+                .is_none()
+        );
+        assert!(
+            cache
+                .observe_with(10_000, || Some((fresher, 10_000)))
+                .is_none()
+        );
         assert!(cache.cached.is_none());
 
         // Live WSL2 host-memory smoke: returns a fresh observation on WSL2 with PowerShell present.

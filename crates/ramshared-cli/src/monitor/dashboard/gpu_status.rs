@@ -1,9 +1,12 @@
 //! Presentation of GPU-only telemetry faults and read-only detected GPU hardware.
 
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use ratatui::Frame;
+use ratatui::layout::Rect;
 use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 use serde_json::Value;
 
 use super::super::classify::observation_sample_is_stale;
@@ -189,21 +192,35 @@ pub(super) fn enrich_amd_igpu_name(
 /// Probes read-only WSL2 `/dev/dxg` hardware topology at most once per process.
 pub(in crate::monitor) fn observe_detected_gpu_once() -> Option<DetectedGpuSummary> {
     static DETECTED: OnceLock<Option<DetectedGpuSummary>> = OnceLock::new();
-    DETECTED
-        .get_or_init(
-            || match d3d12_probe::probe(Instant::now() + DETECTED_GPU_PROBE_TIMEOUT) {
-                ProbeObservation::Measured(obs) => {
-                    DetectedGpuSummary::from_d3d12_with_cpu(&obs, read_cpu_model_once().as_deref())
-                }
-                ProbeObservation::Unknown => None,
-            },
-        )
-        .clone()
+    static START: Once = Once::new();
+    // Bound the initial paint without losing a slow first topology response.
+    START.call_once(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new()
+            .name("top-gpu-detect".into())
+            .spawn(move || {
+                let result = match d3d12_probe::probe(Instant::now() + Duration::from_secs(5)) {
+                    ProbeObservation::Measured(obs) => DetectedGpuSummary::from_d3d12_with_cpu(
+                        &obs,
+                        read_cpu_model_once().as_deref(),
+                    ),
+                    ProbeObservation::Unknown => None,
+                };
+                let _ = DETECTED.set(result);
+                let _ = tx.send(());
+            });
+        let _ = rx.recv_timeout(DETECTED_GPU_PROBE_TIMEOUT);
+    });
+    DETECTED.get().cloned().flatten()
 }
 
 /// Truthful GPU adapter summary lines rendered when worker telemetry is absent.
-pub(super) fn detected_gpu_lines(
+/// Softens `0 B admitted` to `standby` for an integrated carve-out ONLY when the
+/// daemon is explicitly proven cleanly stopped (preserving fail-closed `0 B admitted`
+/// on blocked or uncertain states — Audit C6/H4).
+pub(super) fn detected_gpu_lines_for_state(
     summary: &DetectedGpuSummary,
+    daemon_cleanly_stopped: bool,
     language: Language,
 ) -> Vec<Line<'static>> {
     let adapter_line = format!(
@@ -214,6 +231,16 @@ pub(super) fn detected_gpu_lines(
     let dedicated = fmt_bytes(summary.dedicated_bytes, language);
     let admitted = fmt_bytes(summary.admitted_bytes, language);
     let mode_detail = match summary.kind {
+        ObservedAdapterKind::IntegratedUma
+            if daemon_cleanly_stopped && summary.admitted_bytes == 0 =>
+        {
+            match language {
+                Language::En => format!(" Mode: integrated-uma · {dedicated} carve-out · standby"),
+                Language::PtBr => {
+                    format!(" Modo: UMA integrada · {dedicated} carve-out · em espera")
+                }
+            }
+        }
         ObservedAdapterKind::IntegratedUma => match language {
             Language::En => {
                 format!(" Mode: integrated-uma · {dedicated} carve-out · {admitted} admitted")
@@ -236,6 +263,65 @@ pub(super) fn detected_gpu_lines(
         },
     };
     vec![Line::from(adapter_line), Line::from(mode_detail)]
+}
+
+/// Truthful worker VRAM status line rendered when `observation.gpu` is absent (`design contract`, Audit C6).
+///
+/// Only claims `"SSD failover"` when the daemon is proven alive, `cache_state == "UNAVAILABLE"`,
+/// AND `origin_state == "READY"`; otherwise remains strictly fail-closed `"not measured"`.
+pub(super) fn worker_budget_status_line(
+    observation: &Observation,
+    language: Language,
+) -> &'static str {
+    let kind = if is_daemon_cleanly_stopped(observation) {
+        0
+    } else if observation.daemon_alive() == Some(true)
+        && observation.string("cache_state") == "UNAVAILABLE"
+        && observation.string("origin_state") == "READY"
+    {
+        1
+    } else {
+        2
+    };
+    crate::monitor::i18n::worker_budget_status_text(language, kind)
+}
+
+/// Formats live Windows host WDDM GPU process rows (or a calm idle line when
+/// the sample is fresh and every engine is at `0%`) so the GPU card never drops
+/// into blank space when `host_gpu_activity` is absent (`design contract`, Audit H5).
+pub(super) fn host_wddm_process_rows(
+    sample: &HostWddmGpuSample,
+    language: Language,
+    max_rows: usize,
+) -> Vec<String> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    if sample.processes.is_empty() {
+        if sample.engine_kind.is_empty() || sample.busy_pct > 0 {
+            return Vec::new();
+        }
+        return vec![
+            pick(
+                language,
+                " GPU processes: idle (0%)",
+                " Processos GPU: ociosos (0%)",
+            )
+            .to_string(),
+        ];
+    }
+    let mut rows = Vec::with_capacity(sample.processes.len().min(max_rows));
+    for proc in sample.processes.iter().take(max_rows) {
+        let label = match proc.name.as_deref() {
+            Some(name) if !name.is_empty() => format!("{name} (pid {})", proc.pid),
+            _ => format!("pid {}", proc.pid),
+        };
+        rows.push(format!(
+            " GPU proc: {label} · {} {}%",
+            proc.engine_kind, proc.busy_pct
+        ));
+    }
+    rows
 }
 
 /// True only when status explicitly proves the daemon is stopped and both
@@ -339,7 +425,9 @@ pub(super) fn host_wddm_gpu_lines(
         )));
     }
     lines.push(Line::from(vram_line));
-    lines.push(Line::from(busy_line));
+    if !sample.engine_kind.is_empty() {
+        lines.push(Line::from(busy_line));
+    }
     lines
 }
 
@@ -384,4 +472,47 @@ pub(super) fn gpu_panel_delay(observation: &Observation) -> Option<GpuPanelDelay
             )
         })
         .then_some(GpuPanelDelay::Telemetry)
+}
+
+// Preserve small bursts on a fixed scale. A dot means sampled zero.
+pub(super) fn engine_glyph(pct: u64) -> char {
+    match pct {
+        0 => '·',
+        1..=2 => '▁',
+        3..=5 => '▂',
+        6..=10 => '▃',
+        11..=20 => '▄',
+        21..=35 => '▅',
+        36..=55 => '▆',
+        56..=79 => '▇',
+        _ => '█',
+    }
+}
+
+pub(super) fn draw_engine_charts(frame: &mut Frame, area: Rect, sample: &HostWddmGpuSample) {
+    let columns = sample.charts.len().div_ceil(2) as u16;
+    let Some(width) = area.width.checked_div(columns) else {
+        return;
+    };
+    for (i, (name, values)) in sample.charts.iter().enumerate() {
+        let label = if *name == "High Priority Compute" && width < 36 {
+            "HP Compute"
+        } else {
+            name
+        };
+        let Some(pct) = values.back() else { continue };
+        let keep = usize::from(width).saturating_sub(label.len() + 8);
+        let plot: String = values
+            .iter()
+            .skip(values.len().saturating_sub(keep))
+            .map(|v| engine_glyph(*v))
+            .collect();
+        let cell = Rect::new(
+            area.x + i as u16 % columns * width,
+            area.y + i as u16 / columns,
+            width,
+            1,
+        );
+        frame.render_widget(Paragraph::new(format!(" {label} {pct:>3}% {plot}")), cell);
+    }
 }

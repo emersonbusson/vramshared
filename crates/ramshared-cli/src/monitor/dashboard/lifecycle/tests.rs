@@ -23,6 +23,38 @@ use crate::monitor::model::{
 use crate::monitor::render::DashHistory;
 use crate::operation_progress::{OperationKind, OperationProgressV1};
 
+#[test]
+fn refused_health_never_recommends_starting_a_stopped_tier() {
+    let mut off = clean_off_observation();
+    for verdict in ["refused_mce", "refused_sigbus", "refused_unclean"] {
+        off.status.insert("hardware_health".into(), json!(verdict));
+        for lang in [Language::En, Language::PtBr] {
+            let (screen, color) = render_frame(&off, &meta(true), lang);
+            assert_eq!(color, Color::Red);
+            assert!(screen.contains(verdict), "{screen}");
+            assert!(!screen.contains("systemctl start"), "{screen}");
+            assert!(!screen.contains("ramshared menu"), "{screen}");
+            assert!(!screen.contains("ready to start"), "{screen}");
+            assert_eq!(screen.contains("SIGBUS"), verdict != "refused_unclean");
+        }
+    }
+    off.status.insert("hardware_health".into(), json!("clean"));
+    for scope in [MemoryScope::Wsl, MemoryScope::Wsl2] {
+        off.memory_scope = scope;
+        for lang in [Language::En, Language::PtBr] {
+            let (screen, color) = render_frame(&off, &meta(true), lang);
+            assert_eq!(color, Color::Yellow);
+            assert!(screen.contains("WSL") && screen.contains("NBD"), "{screen}");
+            assert!(!screen.contains("systemctl start"), "{screen}");
+            assert!(!screen.contains("ready to start"), "{screen}");
+            assert!(!screen.contains("pronto para iniciar"), "{screen}");
+        }
+    }
+    off.memory_scope = MemoryScope::LinuxHost;
+    let (screen, _) = render_frame(&off, &meta(true), Language::En);
+    assert!(screen.contains("systemctl start"), "{screen}");
+}
+
 fn clean_off_observation() -> Observation {
     let mut status = BTreeMap::new();
     status.insert("overall_state".into(), json!("BLOCKED"));
@@ -99,7 +131,7 @@ fn render_frame(
 
 #[test]
 fn not_installed_standby_and_installing_render_calm_guided_views_en_and_ptbr() {
-    let off = clean_off_observation();
+    let mut off = clean_off_observation();
 
     // 1. NotInstalled (Screenshot 184 root-cause fix): cyan header, live RAM/swap,
     // zero red BLOCKED, zero "not measured" wall spam, actionable next steps.
@@ -130,6 +162,7 @@ fn not_installed_standby_and_installing_render_calm_guided_views_en_and_ptbr() {
     );
 
     // 2. Standby (installed, cleanly stopped): yellow header, calm guidance.
+    off.memory_scope = MemoryScope::LinuxHost;
     assert_eq!(
         classify_lifecycle(&off, &meta(true)),
         LifecyclePresentation::Standby

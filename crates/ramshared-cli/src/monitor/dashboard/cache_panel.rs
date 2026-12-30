@@ -14,11 +14,11 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
+use super::super::gpu_activity::current_worker;
 use super::super::i18n::{
     DashboardPhrase, Language, dashboard_phrase, reason_label, status_label, text,
 };
 use super::super::model::Observation;
-use super::super::observations::cache_telemetry_record;
 use super::super::render::{DashHistory, make_tier_bar};
 use super::{KIB, fmt_bytes, observation_sample_is_stale, sparkline, state_lane};
 
@@ -47,6 +47,7 @@ pub(super) struct CacheSnapshot {
     pub(super) effective_ratio: Option<f64>,
     pub(super) payload_compression_ratio: Option<f64>,
     pub(super) codec_active: bool,
+    codec_name: Option<&'static str>,
 }
 
 impl CacheSnapshot {
@@ -67,6 +68,24 @@ impl CacheSnapshot {
             held
         };
         Some(basis.saturating_mul(100) / target)
+    }
+
+    pub(super) fn fill_label(&self) -> Option<String> {
+        let pct = self.fill_pct()?;
+        Some(if pct == 0 && self.held_bytes.is_some_and(|n| n > 0) {
+            "<1%".into()
+        } else {
+            format!("{pct}%")
+        })
+    }
+
+    pub(super) fn hit_label(&self) -> Option<String> {
+        let pct = self.hit_rate()?;
+        Some(if pct == 0 && self.hits.is_some_and(|n| n > 0) {
+            "<1%".into()
+        } else {
+            format!("{pct}%")
+        })
     }
 
     pub(super) fn payload_stored_bytes(&self) -> u64 {
@@ -96,7 +115,7 @@ impl CacheSnapshot {
         if total == 0 {
             return None;
         }
-        Some(hits.saturating_mul(100) / total)
+        Some(((u128::from(hits) * 100) / (u128::from(hits) + u128::from(fallback))) as u64)
     }
 
     pub(super) fn logical_target(&self) -> Option<u64> {
@@ -127,22 +146,15 @@ pub(super) fn cache_snapshot(observation: &Observation) -> CacheSnapshot {
             "UNKNOWN".to_string()
         };
     }
-    let cache = cache_telemetry_record(observation.value("gpu_cache"));
+    let cache = current_worker(observation);
     let target_bytes = observation
         .capacity_u64("cache_target_kib")
         .map(|kib| kib.saturating_mul(KIB));
     let logical_capacity_bytes = observation
         .capacity_u64("logical_capacity_kib")
         .map(|kib| kib.saturating_mul(KIB));
-    let held_bytes = cache
-        .as_ref()
-        .map(|cache| cache.logical_cached_bytes)
-        .or_else(|| {
-            observation
-                .value("vram_cached_kib")
-                .and_then(|value| value.as_u64())
-                .map(|kib| kib.saturating_mul(KIB))
-        });
+    // Frame allocation and cached logical data have different units of occupancy.
+    let held_bytes = cache.as_ref().map(|cache| cache.logical_cached_bytes);
     let compressed_payload_bytes = cache
         .as_ref()
         .map_or(0, |cache| cache.compressed_payload_bytes);
@@ -201,7 +213,20 @@ pub(super) fn cache_snapshot(observation: &Observation) -> CacheSnapshot {
     .then_some(observation.value("pooled_cache"))
     .flatten()
     .and_then(PooledCacheObservation::from_record);
+    // The adapter in the worker budget identifies the backend. A GPU model
+    // or an available codec alone cannot establish which API ran the work.
+    let codec_name = match observation
+        .gpu
+        .as_ref()
+        .map(|gpu| gpu.adapter.backend.as_str())
+    {
+        Some("d3d12") => Some("GPU D3D12 LZ4"),
+        Some("cuda") => Some("GPU CUDA/PTX LZ4"),
+        Some("vulkan") => Some("GPU Vulkan LZ4"),
+        _ => None,
+    };
     CacheSnapshot {
+        codec_name,
         state,
         pooled,
         reason,
@@ -271,7 +296,9 @@ pub(super) fn draw_cache(
     } else {
         area
     };
-    if !has_vram_cache_surface(&cache, history) {
+    if super::gpu_status::is_standalone_zram_daemon_off(observation)
+        || !has_vram_cache_surface(&cache, history)
+    {
         super::zram_engine_panel::draw_zram_engine_panel(
             frame,
             area,
@@ -313,9 +340,9 @@ pub(super) fn draw_cache(
             .max(1),
         graph_width,
     );
-    let hit = match (cache.hit_rate(), cache.hits) {
-        (Some(pct), Some(count)) => format!("{pct}% ({count})"),
-        (Some(pct), None) => format!("{pct}%"),
+    let hit = match (cache.hit_label(), cache.hits) {
+        (Some(pct), Some(count)) => format!("{pct} ({count})"),
+        (Some(pct), None) => pct,
         _ => text.not_measured.to_string(),
     };
     let fallback = cache
@@ -335,8 +362,7 @@ pub(super) fn draw_cache(
         .map(|bytes| fmt_bytes(bytes, language))
         .unwrap_or_else(|| text.not_measured.to_string());
     let fill = cache
-        .fill_pct()
-        .map(|pct| format!("{pct}%"))
+        .fill_label()
         .unwrap_or_else(|| text.not_measured.to_string());
     let mut right = vec![
         Line::from(text.now.to_uppercase()),
@@ -358,7 +384,6 @@ pub(super) fn draw_cache(
             text.logical_capacity,
             cache
                 .logical_capacity_bytes
-                .or_else(|| cache.logical_target())
                 .map(|bytes| fmt_bytes(bytes, language))
                 .unwrap_or_else(|| text.not_measured.to_string())
         )),
@@ -429,7 +454,9 @@ pub(super) fn draw_cache(
         )),
         Line::from(format!(
             " {} {} {} / {logical_limit_text}",
-            text.logical, logical_bar, held,
+            super::pick(language, "logical (est. limit)", "lógico (limite est.)"),
+            logical_bar,
+            held,
         )),
         Line::from(codec_line(&cache, language)),
         Line::from(format!(" {} {}", text.state, state_lane(history, 40))),
@@ -493,7 +520,9 @@ pub(super) fn codec_line(cache: &CacheSnapshot, language: Language) -> String {
             text.codec, text.no_codec, text.ratio_unavailable
         ),
         CodecState::Ready => {
-            let codec_name = dashboard_phrase(language, DashboardPhrase::GpuCodecName);
+            let codec_name = cache
+                .codec_name
+                .unwrap_or_else(|| dashboard_phrase(language, DashboardPhrase::GpuCodecName));
             let ws = fmt_bytes(cache.workspace_bytes, language);
             if let Some(ratio_val) = cache.effective_ratio {
                 let ratio = format!("{}:1", language.number(format!("{ratio_val:.2}")));

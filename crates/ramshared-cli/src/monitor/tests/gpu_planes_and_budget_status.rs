@@ -507,12 +507,12 @@ fn the_first_frame_reports_an_unmeasured_rate_instead_of_a_standby_idle() {
         .collect::<String>();
 
     assert!(
-        rendered.contains("Read:   n/a │ Write:   n/a MB/s (not measured)"),
+        rendered.contains("Read:   n/a │ Write:   n/a MiB/s (not measured)"),
         "{rendered}"
     );
     // Every tier with no window says so, not just the first one.
     assert!(
-        rendered.matches("MB/s (not measured)").count() >= 3,
+        rendered.matches("MiB/s (not measured)").count() >= 3,
         "{rendered}"
     );
     assert!(
@@ -584,12 +584,12 @@ fn a_measured_idle_still_renders_the_standby_row() {
         .collect::<String>();
 
     assert!(
-        rendered.contains("Read:   0.0 │ Write:   0.0 MB/s"),
+        rendered.contains("Read:   0.0 │ Write:   0.0 MiB/s"),
         "{rendered}"
     );
     assert!(rendered.contains("Standby"), "{rendered}");
     assert!(rendered.contains("Idle (Awaiting Workload)"), "{rendered}");
-    assert!(!rendered.contains("MB/s (not measured)"), "{rendered}");
+    assert!(!rendered.contains("MiB/s (not measured)"), "{rendered}");
     assert!(
         !rendered.contains("Throughput Stats:   not measured"),
         "{rendered}"

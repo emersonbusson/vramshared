@@ -4,7 +4,7 @@
 // Source: https://github.com/emersonbusson/vramshared | File: crates/ramshared-wsl2d/src/tier_release.rs
 //! Managed-tier release and transient swap custody.
 //!
-//! SPEC: `swap-drain-safety`. Crash recording stays in `crash_record`.
+//! Design specification`swap-drain-safety`. Crash recording stays in `crash_record`.
 
 mod helper;
 mod observation;
@@ -40,7 +40,7 @@ fn free_bytes(root: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Candidate roots for the emergency absorber (SPEC RF-2/RF-3).
+/// Candidate roots for the emergency absorber (SPEC design contract/design contract).
 fn emergency_swap_candidates() -> Vec<PathBuf> {
     let mut candidates = vec![std::path::PathBuf::from("/")];
     for letter in b'a'..=b'z' {
@@ -615,7 +615,12 @@ fn release_managed_tier_with(
         };
         if cleanup != CleanupOutcome::Released {
             io.retain(backing);
-            if cleanup == CleanupOutcome::HeadroomBlocked {
+            // Resume only after a late target exit, proven absence and fresh headroom.
+            let deferred = matches!(
+                cleanup,
+                CleanupOutcome::HeadroomBlocked | CleanupOutcome::NotStarted
+            );
+            if outcome == ReleaseOutcome::Pending || deferred {
                 io.wait_for_cleanup_memory();
             }
             return ReleaseOutcome::Pending;
@@ -701,7 +706,7 @@ fn resume_owned_cleanup_with(
     record_release_outcome(flight, ReleaseOutcome::Pending)
 }
 
-/// Resume only cleanup that previously could not start for lack of headroom.
+/// Resume only deferred cleanup after the target is confirmed absent.
 pub fn resume_owned_absorber_cleanup(
     flight: &mut ReleaseFlight<'_>,
     cleanup_timeout: Duration,

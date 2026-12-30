@@ -26,3 +26,4 @@ expect_used = "deny"
 [dependencies]
 libc = "0.2.189"
 ramshared-vram = { version = "1.0.8", path = "../ramshared-vram" }
+rustix = { version = "1.1.4", features = ["fs"] }

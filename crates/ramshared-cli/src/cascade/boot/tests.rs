@@ -10,6 +10,17 @@ pub(super) use super::*;
 
 pub(super) use std::collections::HashMap;
 
+#[test]
+fn boot_transport_requires_native_linux() {
+    use ramshared_block::platform::PlatformKind;
+    for kind in [Some(PlatformKind::Wsl1), Some(PlatformKind::Wsl2), None] {
+        let error = boot_transport_gate(kind).unwrap_err();
+        assert!(matches!(error, BootError::TransportUnavailable(_)));
+        assert!(error.to_string().contains("NBD"));
+    }
+    boot_transport_gate(Some(PlatformKind::NativeLinux)).unwrap();
+}
+
 pub(super) struct MapEnv(HashMap<String, String>);
 
 impl MapEnv {
@@ -199,7 +210,7 @@ fn boot_config_defaults_to_conservative_1024_1024_when_file_absent() {
 
 #[test]
 fn boot_config_refuses_headroom_below_the_sealed_authority() {
-    // DT-8 raise-only: 256 MiB is the retired silent default and 512 MiB is
+    // design contract raise-only: 256 MiB is the retired silent default and 512 MiB is
     // the old conf test value — both undercut the seal and must be refused,
     // never clamped up and never accepted as if they were the cushion.
     for low in ["256", "512", "2047"] {
@@ -314,7 +325,7 @@ fn scoped_approval_parses_activate_with_and_without_size_binding() {
 
 #[test]
 fn a_token_without_a_posture_is_refused() {
-    // DT-1/DT-2: absence never chooses. The code is stable so `status` and
+    // design contract/Contract: absence never chooses. The code is stable so `status` and
     // the journal do not need to parse prose.
     let missing = parse_scoped_approval("activate:0.15.0").unwrap_err();
     assert_eq!(missing, BootError::Posture(PostureError::Absent));
@@ -354,7 +365,7 @@ fn scoped_approval_accepts_only_the_running_release_version() {
 
 #[test]
 fn wsl2_acceptance_wire_format_is_exact() {
-    // DT-13: the durable acknowledgment is its own verb and names exactly
+    // Contract: the durable acknowledgment is its own verb and names exactly
     // the release it was issued for. A malformed or mismatched document is
     // never read as consent.
     assert_eq!(
@@ -424,7 +435,7 @@ fn activation_argv_carries_the_durable_acceptance_after_the_posture() {
 fn approval_token_trust_refuses_non_root_and_writable_tokens() {
     assert_eq!(approval_token_trust(0, 0, 0o0400), Ok(()));
     assert_eq!(approval_token_trust(0, 0, 0o0000), Ok(()));
-    // SPEC DT-4: `uid==0 && mode&0o022==0`. Read bits are not a refusal.
+    // SPEC Contract: `uid==0 && mode&0o022==0`. Read bits are not a refusal.
     assert_eq!(approval_token_trust(0, 0, 0o0644), Ok(()));
     assert!(approval_token_trust(1000, 1000, 0o0400).is_err());
     assert!(approval_token_trust(0, 0, 0o0402).is_err());
@@ -503,7 +514,7 @@ fn boot_refuses_stale_version_scoped_approval() {
         );
         let _ = fs::set_permissions(&token, fs::Permissions::from_mode(0o0400));
     }
-    // Direct unit proof of the version-equality rule (RF-9).
+    // Direct unit proof of the version-equality rule.
     let approval = parse_scoped_approval("activate:0.14.0:posture=writeback").unwrap();
     assert!(!approval.matches_release("0.15.0"));
     let _ = fs::remove_dir_all(&dir);
@@ -607,7 +618,7 @@ fn verify_host_lease_accepts_the_producer_document_and_rejects_a_foreign_boot() 
     write(&lease, &producer_lease(&boot_id));
     assert!(verify_host_lease(&lease, &boot_id).is_ok());
 
-    // The lease dies with the boot it was minted for (DT-11). There is no
+    // The lease dies with the boot it was minted for. There is no
     // wall-clock deadline to race against.
     write(
         &lease,
@@ -650,7 +661,7 @@ fn the_lease_requires_hardware_health_clean() {
         BootError::HostPrerequisite("host-resume lease is malformed")
     );
 
-    // Schema 1 leases minted before ITEM-3 are dead: the proof they lack
+    // Schema 1 leases minted before design contract are dead: the proof they lack
     // is exactly the one this gate exists to carry.
     write(
         &lease,
@@ -675,7 +686,7 @@ fn the_lease_requires_hardware_health_clean() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// RF-8 test seam: true when `path` is a product binary path `boot` must never
+/// design contract test seam: true when `path` is a product binary path `boot` must never
 /// write. Used by `boot_never_mutates_product_binaries`.
 fn assert_no_product_binary_mutation(path: &Path) -> bool {
     let text = path.to_string_lossy();

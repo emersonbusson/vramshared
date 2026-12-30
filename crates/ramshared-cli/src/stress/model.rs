@@ -379,10 +379,13 @@ pub struct WaveSummary {
     pub sha256_chunks_verified: u64,
     pub sha256_bytes_verified: u64,
     pub sha256_mismatches: u64,
+    /// Subset of mismatches due to missing buffers or digests. Older reports lack this evidence.
+    #[serde(default)]
+    pub unpaired_chunks: Option<u64>,
     pub elapsed_sec: f64,
 }
 
-/// GPU CUDA PTX LZ4 cache compression and I/O counters folded across the run.
+/// GPU LZ4 cache compression and I/O counters folded across the run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GpuCacheRunTelemetry {
     pub logical_mb: Option<f64>,

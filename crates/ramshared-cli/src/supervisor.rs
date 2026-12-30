@@ -15,10 +15,10 @@ use crate::published_budget::read_status_document;
 use crate::workload::{self, OwnerIdentity};
 #[cfg_attr(not(test), allow(unused_imports))]
 use actions::*;
-pub(crate) use runtime::parse_psi_full_avg10;
 pub use runtime::run;
 #[cfg_attr(not(test), allow(unused_imports))]
 use runtime::*;
+pub(crate) use runtime::{parse_psi_full_avg10, verify_guest_launch};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::fs::{self, File};
@@ -28,6 +28,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Optional Off-state planning must not launch helpers into an emergency.
+/// This does not control an active cache or the authoritative lease.
+pub(crate) fn off_probe_permitted() -> bool {
+    collect_sample(Instant::now()).is_ok_and(|sample| sample.permits_off_probe())
+}
 
 const CACHE_STATUS_MAX_AGE_MS: u64 = 15_000;
 const SYSTEMCTL_IDENTITY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -61,6 +67,13 @@ pub struct PressureSample {
     pub control_reserve_bytes: u64,
     pub psi_full_avg10: f64,
     pub sample_delay_ms: u64,
+}
+
+impl PressureSample {
+    fn permits_off_probe(self) -> bool {
+        self.memory_available_bytes >= self.control_reserve_bytes / 2
+            && (0.0..10.0).contains(&self.psi_full_avg10)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

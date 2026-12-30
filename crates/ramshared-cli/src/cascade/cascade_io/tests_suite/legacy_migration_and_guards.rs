@@ -355,15 +355,15 @@ fn transport_nbd_and_ublk_policy_fails_closed_on_wsl2() {
         );
     }
     let wsl2_error = check_transport_for(Transport::Nbd, true, false)
-        .expect_err("NBD swap on WSL2 needs the operator's acknowledgment");
+        .expect_err("WSL NBD cannot guarantee last-link recovery");
     assert!(wsl2_error.to_string().contains("NBD"));
     assert!(
         wsl2_error.to_string().contains("--accept-wsl2-nbd"),
         "the refusal names the acknowledgment: {wsl2_error}"
     );
-    // The explicit acknowledgment admits a measured WSL2 host; the refusal never weakens the off-WSL2 path.
-    check_transport_for(Transport::Nbd, true, true)
-        .expect("the acknowledgment admits NBD on a measured WSL2 host");
+    let acknowledged = check_transport_for(Transport::Nbd, true, true)
+        .expect_err("consent cannot repair occupied swap after last-link loss");
+    assert!(acknowledged.to_string().contains("last-link"));
     check_transport_for(Transport::Nbd, false, false).expect("NBD remains available off WSL2");
 }
 

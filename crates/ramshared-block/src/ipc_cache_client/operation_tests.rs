@@ -176,3 +176,42 @@ fn urgent_heartbeat_never_interleaves_mid_frame_pending_buffer() {
     let mut drain = [0u8; 16];
     let _ = peer.read(&mut drain);
 }
+
+#[test]
+fn write_mirror_admits_bounded_byte_burst_before_pausing_for_reads() {
+    use std::io::Read;
+    let (client_sock, mut peer) = UnixStream::pair().unwrap();
+    let drainer = std::thread::spawn(move || {
+        let mut buf = [0u8; 64 * 1024];
+        while let Ok(n) = peer.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    let mut client = IpcCacheClient::new(client_sock, Duration::from_millis(200), 4096);
+    let chunk = vec![0x33u8; MAX_MUTATION_FRAME_DATA_BYTES];
+    let burst_frames = MAX_WRITE_MIRROR_BURST_BYTES / MAX_MUTATION_FRAME_DATA_BYTES;
+    for i in 0..burst_frames {
+        assert_eq!(
+            client.update((i * MAX_MUTATION_FRAME_DATA_BYTES) as u64, &chunk),
+            CacheMutation::Accepted,
+            "write-mirror frame {i} inside 1 MiB burst must be admitted"
+        );
+    }
+    // Next frame crosses MAX_WRITE_MIRROR_BURST_BYTES and pauses into invalidation.
+    assert_eq!(
+        client.update(
+            (burst_frames * MAX_MUTATION_FRAME_DATA_BYTES) as u64,
+            &chunk
+        ),
+        CacheMutation::Skipped
+    );
+    assert!(client.mirror_pause_until.is_some());
+    // Clearing the unacked window resets the burst counter cleanly.
+    client.mirror_pause_until = None;
+    client.clear_unacked_mutation_window();
+    assert_eq!(client.update(0, &chunk), CacheMutation::Accepted);
+    drop(client);
+    drainer.join().unwrap();
+}

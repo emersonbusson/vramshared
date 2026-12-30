@@ -119,3 +119,93 @@ fn parses_proc_meminfo_and_cgroup_v2_tightest_ancestor_limit() {
         .is_none()
     );
 }
+
+#[test]
+fn ttl_caches_meminfo_and_resilient_floor_survives_swap_pressure_but_shrinks_on_emergency_or_cgroup()
+ {
+    let swap_pressure = HostMemoryObservation {
+        total_host_bytes: 12 * GIB,
+        available_host_bytes: 400 * MIB, // Below 512 MiB reserve -> dynamic=0, above 128 MiB emergency!
+        cgroup_headroom_bytes: None,
+    };
+    assert_eq!(swap_pressure.total_metadata_ceiling_bytes(), 0);
+    // Resilient floor keeps up to 32 MiB (bounded by limit_bytes) alive during active swapping!
+    assert_eq!(
+        effective_live_ceiling_bytes(swap_pressure, 64 * MIB, 600 * 1024),
+        SWAP_RESILIENT_METADATA_FLOOR_MAX_BYTES
+    );
+    assert_eq!(
+        effective_live_ceiling_bytes(swap_pressure, 12 * MIB, 600 * 1024),
+        12 * MIB
+    );
+
+    // Multi-worker dynamic ceiling is NEVER clamped down to a single worker's limit_bytes (Audit C5).
+    let healthy_multi = HostMemoryObservation {
+        total_host_bytes: 32 * GIB,
+        available_host_bytes: 16 * GIB,
+        cgroup_headroom_bytes: None,
+    };
+    let cap_multi = effective_live_ceiling_bytes(healthy_multi, 16 * MIB, 600 * 1024);
+    assert_eq!(cap_multi, healthy_multi.total_metadata_ceiling_bytes());
+    assert!(cap_multi > 16 * MIB);
+
+    // Tight cgroup caps resilient floor strictly to cgroup_free / 2 (#13).
+    let cgroup_tight = HostMemoryObservation {
+        total_host_bytes: 12 * GIB,
+        available_host_bytes: 400 * MIB,
+        cgroup_headroom_bytes: Some(10 * MIB),
+    };
+    assert_eq!(
+        effective_live_ceiling_bytes(cgroup_tight, 64 * MIB, 600 * 1024),
+        5 * MIB
+    );
+
+    // Genuine emergency (< 128 MiB MemAvailable) disengages resilient floor fail-closed (#13).
+    let emergency = HostMemoryObservation {
+        total_host_bytes: 12 * GIB,
+        available_host_bytes: 96 * MIB,
+        cgroup_headroom_bytes: None,
+    };
+    assert_eq!(
+        effective_live_ceiling_bytes(emergency, 64 * MIB, 600 * 1024),
+        0
+    );
+
+    // TTL caching avoids per-write /proc/meminfo syscalls and never caches `None` failures.
+    let (_frames, guard) = WorkerHostMetadataGuard::admit_frames(8192, 1, None, None);
+    let t0 = Instant::now();
+    *guard.cached_observation.lock().unwrap() = None;
+    let mut probe_calls = 0u32;
+    let first = guard.observe_cached_at(t0, || {
+        probe_calls += 1;
+        Some(swap_pressure)
+    });
+    assert_eq!(first, Some(swap_pressure));
+    assert_eq!(probe_calls, 1);
+
+    // Within 1 s TTL -> cache hit, probe NOT called again!
+    let hit = guard.observe_cached_at(t0 + Duration::from_millis(500), || {
+        probe_calls += 1;
+        Some(healthy_multi)
+    });
+    assert_eq!(hit, Some(swap_pressure));
+    assert_eq!(probe_calls, 1);
+
+    // After 1 s TTL -> refreshes; transient `None` does not overwrite or cache `None`.
+    let none_res = guard.observe_cached_at(t0 + HOST_MEMORY_PROBE_TTL, || {
+        probe_calls += 1;
+        None
+    });
+    assert_eq!(none_res, None);
+    assert_eq!(probe_calls, 2);
+
+    let recovered = guard.observe_cached_at(
+        t0 + HOST_MEMORY_PROBE_TTL + Duration::from_millis(1),
+        || {
+            probe_calls += 1;
+            Some(healthy_multi)
+        },
+    );
+    assert_eq!(recovered, Some(healthy_multi));
+    assert_eq!(probe_calls, 3);
+}

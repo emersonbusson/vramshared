@@ -72,7 +72,7 @@ foreach ($required in @(
     'guardian_stale_watch_instance_not_reaped',
     'guardian_prior_watch_instance_unproven',
     'stop_prior',
-    # DT-11/DT-12: one sealed windowless launcher and one absolute
+    # design contract/Contract: one sealed windowless launcher and one absolute
     # interpreter; the action and the payload seal must name both.
     '$HostLauncherPath',
     'ramshared-host-launch.exe',
@@ -89,8 +89,8 @@ foreach ($required in @(
     'guardian_payload_identity_mismatch',
     'payload.seal.json',
     'Register-ScheduledTask -TaskName $TaskName -Xml',
-    'function Get-GuardianWslCommandPrefix',
-    '$guardianWslPrefix = Get-GuardianWslCommandPrefix',
+    'function Read-GuardianFrame',
+    'function Test-GuardianFrame',
     'function Resolve-GuardianTaskUserName',
     '[System.Security.Principal.SecurityIdentifier]::new($Sid)',
     '$TaskUserName = Resolve-GuardianTaskUserName -Sid $UserSid',
@@ -102,7 +102,6 @@ foreach ($required in @(
     'function Protect-GuardianConsoleLifetime',
     'TreatControlCAsInput',
     'New-ScheduledTaskPrincipal -UserId $TaskUserName -LogonType Interactive -RunLevel Highest',
-    '--terminate',
     'Ubuntu-24.04',
     'WaitForExit',
     'guardian-events.jsonl',
@@ -120,9 +119,9 @@ foreach ($required in @(
     'volume_unique_id',
     '[Convert]::ToBase64String',
     'termination_already_recorded',
-    'Complete-TerminationRecord',
-    'new_boot_id',
-    'Get-GuardianTerminationDecision',
+    'guardian_proven_guest_inaccessible',
+    'safe_mode_already_recorded',
+    'Get-GuardianContainmentDecision',
     'guardian_policy',
     '-HeartbeatPath',
     '-ArtifactRoot',
@@ -168,9 +167,13 @@ foreach ($forbidden in @(
     'Restart-Computer',
     'Stop-Computer',
     'shutdown.exe',
-    'wsl.exe --terminate',
+    '--terminate',
+    'Invoke-TargetedTerminate',
+    'Get-GuardianWslCommandPrefix',
+    '-d " + $Distro',
+    '/proc/sys/kernel/random/boot_id',
     'wsl.exe --shutdown',
-    # A direct PowerShell action is the visible-console regression DT-11
+    # A direct PowerShell action is the visible-console regression design contract
     # closes; the launcher is the only program the task may name.
     'New-ScheduledTaskAction -Execute "PowerShell.exe"',
     'New-ScheduledTaskAction -Execute "powershell.exe"'
@@ -266,13 +269,9 @@ foreach ($required in @(
     'PASS guardian_refuses_when_guest_probe_is_responsive',
     'PASS guardian_refuses_when_host_probe_is_healthy',
     'PASS guardian_refuses_when_snapshot_is_open',
-    'PASS guardian_terminates_only_after_all_gates',
+    'PASS guardian_contains_only_after_all_gates',
     'PASS guardian_refuses_duplicate_termination',
     'PASS guardian_task_arguments_seal_distro_timeout_and_artifact_policy',
-    'PASS guardian_terminates_exactly_once_and_enters_safe_mode',
-    'PASS host_safe_mode_gate_survives_guardian_and_guest_restart',
-    'PASS guardian_never_uses_wsl_shutdown_or_host_restart',
-    'PASS guardian_only_terminates_the_sealed_distro_after_all_gates',
     'PASS guardian_timeout_cleanup_is_bounded',
     'PASS disabled_guardian_task_never_mutates_wsl_or_disk_at_logon',
     'PASS guardian_install_failure_rolls_back_all_phases',
@@ -305,7 +304,7 @@ foreach ($required in @(
     'PASS guardian_ensure_validates_the_sealed_identity_before_any_host_mutation'
     'PASS guardian_staging_shape_refuses_the_task_scheduler_battery_defaults'
     'PASS guardian_activation_is_explicit_and_staging_remains_disabled'
-    'PASS guardian_wsl_arguments_are_scheduler_safe'
+    'PASS guardian_passive_boot_identity'
     'PASS guardian_hcs_status_accepts_serialized_running_enum'
     'PASS guardian_hcs_status_json_is_normalized'
     'PASS guardian_boot_probe_summary_is_sanitized'
@@ -324,10 +323,10 @@ foreach ($required in @(
     'guardian task definition is disabled; ensure never enables a task',
     'Invoke-GuardianWatchIteration',
     'guardian_watch_heartbeat_checked_before_healthy_publish',
-    'guardian_watch_revalidates_guest_recovery_before_termination',
+    'guardian_watch_revalidates_guest_recovery_before_containment',
     'guardian_task_xml_fingerprint',
     'guardian_task_operator_edit_detected',
-    'Invoke-GuardianWatchTerminationTail',
+    'Invoke-GuardianWatchContainment',
     'guardian_tail_refuses_recovered_guest',
     'guardian_task_registration_seal_pending_disable',
     'guardian_uninstall_unregister_failed',
@@ -351,11 +350,15 @@ if ($source.Contains('-GuestFailed $true')) {
 # decision Boolean.  These named outcomes are emitted only by that path.
 foreach ($required in @(
     'PASS guardian_watch_heartbeat_checked_before_healthy_publish',
-    'PASS guardian_watch_revalidates_guest_recovery_before_termination',
+    'PASS guardian_watch_revalidates_guest_recovery_before_containment',
+    'PASS guardian_missing_proof_never_executes_guest_commands',
+    'PASS guardian_rechecks_heartbeat_before_writing_gate',
     'PASS guardian_task_xml_seal_refuses_operator_edit_and_preserves_backup',
     'PASS guardian_boot_id_rejects_noncanonical_guid'
-    'PASS guardian_tail_refuses_recovered_guest_before_targeted_termination'
+    'PASS guardian_contains_once_without_guest_restart',
+    'PASS guardian_tail_refuses_recovered_guest'
     'PASS guardian_register_success_disable_failure_restores_task_config_and_seal'
+    'PASS guardian_upgrade_rollback_keeps_legacy_watch_disabled'
     'PASS guardian_uninstall_failure_retains_seal_and_state'
     'PASS guardian_activation_export_failure_restores_exact_task_seal_and_operator_config'
     'PASS guardian_pid_reuse_never_signals_foreign_process'

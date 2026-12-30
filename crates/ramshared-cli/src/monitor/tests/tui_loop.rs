@@ -147,7 +147,7 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 }
 
 fn fault_rates_row(rendered: &str) -> String {
-    let marker = "Page Faults Rate:";
+    let marker = "OS page faults:";
     let start = rendered
         .find(marker)
         .unwrap_or_else(|| panic!("fault rates row missing from {rendered}"));
@@ -301,7 +301,7 @@ fn rates_publish_only_from_one_co_sampled_pair_and_never_a_mixed_window() {
     let rendered = buffer_text(&terminal);
     let speed_line = rendered
         .lines()
-        .find(|line| line.contains("Real-Time Speed:"))
+        .find(|line| line.contains("Swap I/O:"))
         .expect("speed row");
     // An accepted window publishes a figure. `n/a` is the unmeasured arm
     // and `stale` is the aged-sample arm; neither is a co-sampled rate.
@@ -314,7 +314,7 @@ fn rates_publish_only_from_one_co_sampled_pair_and_never_a_mixed_window() {
         "a live window must not freeze as stale, got: {speed_line}"
     );
     assert!(
-        speed_line.contains("MB/s"),
+        speed_line.contains("MiB/s"),
         "the speed row keeps its unit: {speed_line}"
     );
     // The fault pair publishes from the same window.
@@ -430,7 +430,7 @@ fn the_exit_keys_are_exactly_q_esc_and_ctrl_c_on_press() {
     );
 }
 
-/// A pending restart is taken only after a frame is drawn (SPEC DT-4 /
+/// A pending restart is taken only after a frame is drawn (SPEC design contract /
 /// NFR-5), so the operator sees which transition is happening before the
 /// process is replaced.
 #[test]

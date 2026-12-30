@@ -54,6 +54,7 @@ pub(super) enum CliCommand {
         args: Vec<String>,
     },
     MigrateLegacyCascade,
+    CheckBootTransport,
     EnsureOrigin,
     EnsureGuardian,
     Boot,
@@ -458,6 +459,16 @@ pub(super) fn parse_cli_command(args: &[String]) -> Result<CliCommand, CliParseE
             } else {
                 Err(CliParseError::InvalidOption {
                     command: "migrate-cascade",
+                    options: options.to_vec(),
+                })
+            }
+        }
+        "check-boot-transport" => {
+            if options.is_empty() {
+                Ok(CliCommand::CheckBootTransport)
+            } else {
+                Err(CliParseError::InvalidOption {
+                    command: "check-boot-transport",
                     options: options.to_vec(),
                 })
             }

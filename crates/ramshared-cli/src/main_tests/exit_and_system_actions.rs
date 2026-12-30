@@ -373,6 +373,12 @@ fn finish_release_sync_boot_rebalance_recover_and_systemd_exit_cover_all_paths()
         ExitCode::SUCCESS
     );
     let refused = cascade::BootError::DeployRefused;
+    let transport = cascade::BootError::TransportUnavailable("WSL NBD unavailable");
+    assert_eq!(
+        finish_boot_result(&Err(transport), &mut stdout, &mut stderr),
+        ExitCode::from(78)
+    );
+    assert!(String::from_utf8_lossy(&stderr).contains("WSL NBD unavailable"));
     assert_eq!(
         finish_boot_result(&Err(refused), &mut stdout, &mut stderr),
         ExitCode::from(1)

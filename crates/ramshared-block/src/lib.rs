@@ -6,8 +6,8 @@
 // File: crates/ramshared-block/src/lib.rs
 //! ramshared-block — NBD fixed-newstyle protocol + I/O model of the VRAM tier.
 //!
-//! SPEC: `SPECv3-WSL2.md` §8 (I/O atomicity) and §10.1 (NBD backend).
-//! Also hosts [`VramBackend`] (windows-swap-driver ITEM-2 / DT-6).
+//! Design specification`SPECv3-WSL2.md` §8 (I/O atomicity) and §10.1 (NBD backend).
+//! Also hosts [`VramBackend`] (windows-swap-driver design contract / design contract).
 //!
 //! Protocol and cache policy are testable without root. Linux origin and
 //! emergency backings own descriptor-bound files and retain failed allocations.
@@ -17,6 +17,8 @@
 
 pub mod cache_group;
 pub mod compressed_cache;
+#[cfg(target_os = "linux")]
+pub mod dm_cache;
 pub mod elastic_cache;
 #[cfg(unix)]
 pub mod gpu_cache_worker;

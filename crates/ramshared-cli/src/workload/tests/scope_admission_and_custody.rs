@@ -304,7 +304,7 @@ fn malformed_or_foreign_host_resume_lease_never_admits_a_workload() {
         ),
         (
             // A lease from another boot is dead on this one — that binding
-            // is the lease's lifetime (DT-11), not a wall-clock deadline.
+            // is the lease's lifetime, not a wall-clock deadline.
             "foreign_boot",
             serde_json::json!({
                 "schema_version": 1,
@@ -583,5 +583,78 @@ fn scope_invocation_id_is_persisted() {
 
     assert_eq!(*runner.start_calls.borrow(), 1);
     assert_eq!(runner.wait_calls.load(AtomicOrdering::SeqCst), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn twentyfold_offered_demand_preserves_live_reservations_and_recovers() {
+    let root = fixture();
+    let ledger_root = root.join("ledger");
+    let paths = LedgerPaths::new(&ledger_root);
+    let supervisor = root.join("supervisor.json");
+    let lease = root.join("lease");
+    let owner = OwnerIdentity::current().unwrap();
+    fs::write(
+        &supervisor,
+        healthy_supervisor_status(&owner, now_ms()).to_string(),
+    )
+    .unwrap();
+    fs::write(&lease, valid_host_resume_lease(&owner.boot_id).to_string()).unwrap();
+    publish_open_admission_state(&ledger_root, &owner);
+    let offered = 20 * 20_171_180_u64 * 1024;
+    let capacity = calculate_budget(12_249_792 * 1024, 0)
+        .unwrap()
+        .memory_max_bytes;
+    let admit = |bytes| {
+        admit_reservation_at(
+            &ledger_root,
+            &root.join("safe"),
+            &lease,
+            &supervisor,
+            owner.clone(),
+            WorkloadClass::Build,
+            bytes,
+            capacity,
+            &SystemOwnerProbe,
+            &OccupiedScopeStatus,
+        )
+    };
+    let mut held = Vec::new();
+    let mut accepted = 0;
+    let mut refused = 0;
+    let mut remaining = offered;
+    while remaining > 0 {
+        let bytes = remaining.min(GIB);
+        match admit(bytes) {
+            Ok((reservation, lock)) => {
+                held.push(reservation);
+                drop(lock);
+                accepted += bytes;
+                assert!(accepted <= capacity);
+            }
+            Err(error) => {
+                assert!(
+                    error.contains("aggregate workload budget exceeded"),
+                    "{error}"
+                );
+                assert!(accepted + bytes > capacity);
+                refused += bytes;
+            }
+        }
+        remaining -= bytes;
+    }
+    assert_eq!(accepted + refused, offered);
+    assert_eq!(accepted, 7 * GIB);
+    assert_eq!(
+        load_ledger(&paths.ledger).unwrap().reservations.len(),
+        held.len()
+    );
+    for reservation in held {
+        assert!(release_reservation_at(&ledger_root, &reservation, &SystemOwnerProbe).unwrap());
+    }
+    let (next, lock) = admit(GIB).unwrap();
+    drop(lock);
+    assert!(release_reservation_at(&ledger_root, &next, &SystemOwnerProbe).unwrap());
+    assert!(load_ledger(&paths.ledger).unwrap().reservations.is_empty());
     fs::remove_dir_all(root).unwrap();
 }

@@ -287,7 +287,7 @@ pub(super) fn page_io_side(pages: Option<u64>) -> String {
 /// Render the fault rates of one frame.
 ///
 /// Both counters are written from the same accepted window, so an absent pair
-/// is "no window yet" and not a measured zero — the same rule as the MB/s
+/// is "no window yet" and not a measured zero — the same rule as the MiB/s
 /// rates. A present `0` is a measured idle.
 pub(super) fn format_page_fault_rates(
     pgfault_per_sec: Option<u64>,

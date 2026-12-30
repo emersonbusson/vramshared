@@ -11,7 +11,7 @@
 
 use super::nbd_netlink::{
     DEFAULT_DEAD_CONN_TIMEOUT_SECS, KernelNbdNetlink, NbdNetlinkTransport, NbdPeerAttachOptions,
-    query_device_status_with, replace_peer_socket_with,
+    prepare_peer_socket_with, query_device_status_with,
 };
 #[allow(unused_imports)]
 use super::*;
@@ -89,7 +89,27 @@ fn validate_dead_peer_recovery(
     Ok(nbd)
 }
 
-fn update_binding_for_replacement_peer(
+fn parse_instance_start_ticks(new_instance: &str) -> Result<u64, CascadeError> {
+    new_instance
+        .rsplit_once('-')
+        .and_then(|(_, ticks)| ticks.parse::<u64>().ok())
+        .filter(|ticks| *ticks > 0)
+        .ok_or_else(|| CascadeError::Precondition("replacement daemon start ticks invalid".into()))
+}
+
+fn encode_bounded_pending_peer(
+    binding: &LifecycleBinding,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CascadeError> {
+    let payload = serde_json::to_vec(binding)
+        .map_err(|error| CascadeError::Io(format!("serialize pending peer: {error}")))?;
+    if payload.len() as u64 > max_bytes {
+        return Err(CascadeError::Precondition("oversized pending peer".into()));
+    }
+    Ok(payload)
+}
+
+fn prepare_binding_for_replacement_peer(
     paths: &RuntimePaths,
     binding: &mut LifecycleBinding,
     new_pid: u32,
@@ -97,19 +117,51 @@ fn update_binding_for_replacement_peer(
     let new_instance = daemon_instance_id_from_pid(new_pid).ok_or_else(|| {
         CascadeError::Precondition("replacement daemon PID/start identity unavailable".into())
     })?;
-    let new_start_ticks = new_instance
-        .rsplit_once('-')
-        .and_then(|(_, ticks)| ticks.parse::<u64>().ok())
-        .filter(|ticks| *ticks > 0)
-        .ok_or_else(|| {
-            CascadeError::Precondition("replacement daemon start ticks invalid".into())
-        })?;
+    let new_start_ticks = parse_instance_start_ticks(&new_instance)?;
     binding.daemon_pid = new_pid;
     binding.daemon_start_ticks = new_start_ticks;
     binding.daemon_instance_id = new_instance;
     binding.daemon_invocation_id = daemon_invocation_id(new_pid)?;
     binding.export_socket = socket_identity(&paths.socket)?;
-    write_lifecycle_binding(paths, binding)
+    validate_lifecycle_binding(binding)?;
+    // This boot-scoped intent is exclusive. A truncated record can only
+    // block another attempt, never authorize an attach or process signal.
+    let payload = encode_bounded_pending_peer(binding, LIFECYCLE_BINDING_MAX_BYTES)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(pending_peer_path(paths))
+        .map_err(|error| CascadeError::Io(format!("reserve pending peer: {error}")))?;
+    file.write_all(&payload)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::File::open(&paths.runtime_dir)?.sync_all())
+        .map_err(|error| CascadeError::Io(format!("persist pending peer: {error}")))
+}
+
+fn pending_peer_path(paths: &RuntimePaths) -> PathBuf {
+    paths.runtime_dir.join("pending-nbd-peer.json")
+}
+
+// The transition lock serializes publication. Only the exact, already
+// committed binding proves the ACK path completed before interruption.
+fn reconcile_peer(paths: &RuntimePaths, committed: &LifecycleBinding) -> Result<(), CascadeError> {
+    let path = pending_peer_path(paths);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(CascadeError::Io(format!("inspect pending peer: {error}"))),
+        Ok(_) => {}
+    }
+    let pending = super::effect_binding::read_binding_at(&path)?;
+    if &pending != committed || pending.boot_id != current_boot_id()? {
+        return Err(CascadeError::Precondition(format!(
+            "unresolved NBD replacement pid={} start={} boot={}. Preserve the peer and verify kernel attachment before retrying.",
+            pending.daemon_pid, pending.daemon_start_ticks, pending.boot_id
+        )));
+    }
+    fs::remove_file(path)
+        .and_then(|()| fs::File::open(&paths.runtime_dir)?.sync_all())
+        .map_err(|error| CascadeError::Io(format!("release pending peer: {error}")))
 }
 
 pub(in crate::cascade::cascade_io) fn recover_dead_nbd_peer_with<T, F>(
@@ -129,6 +181,7 @@ where
     ) -> Result<std::process::Child, CascadeError>,
 {
     let mut binding = read_lifecycle_binding(paths)?;
+    reconcile_peer(paths, &binding)?;
     let nbd = validate_dead_peer_recovery(paths, &binding, swaps, live_devices)?;
     let expected_size_bytes = read_nbd_block_size_bytes(&paths.sys_block, &nbd.path)?;
     let status = query_device_status_with(transport, 2, &nbd.path)?;
@@ -139,7 +192,7 @@ where
         );
     }
     let mut child = spawn(paths, params, &nbd.path)?;
-    let replace_result = replace_peer_socket_with(
+    let prepared = prepare_peer_socket_with(
         transport,
         3,
         &nbd.path,
@@ -151,20 +204,56 @@ where
             backend_identifier: None,
         },
     );
-    if let Err(error) = replace_result {
-        setup::stop_daemon_bounded(&mut child);
-        return Err(error);
-    }
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            setup::stop_daemon_bounded(&mut child);
+            return Err(error);
+        }
+    };
+    // Never signal the possible last peer after submission. A failed receive
+    // cannot undo the request, and directory sync can fail after rename.
     let new_pid = child.id();
-    if let Err(error) = update_binding_for_replacement_peer(paths, &mut binding, new_pid) {
+    if let Err(error) = prepare_binding_for_replacement_peer(paths, &mut binding, new_pid) {
         setup::stop_daemon_bounded(&mut child);
         return Err(error);
     }
+    let preserve = |phase: &str, error: CascadeError| {
+        CascadeError::Precondition(format!(
+            "NBD {} replacement {phase} failed: {error}. Preserved candidate pid={new_pid}. Verify kernel and binding state before retrying.",
+            nbd.path,
+        ))
+    };
+    prepared
+        .submit()
+        .map_err(|error| preserve("exchange", error))?;
+    write_lifecycle_binding(paths, &binding)
+        .and_then(|()| read_lifecycle_binding(paths))
+        .and_then(|committed| reconcile_peer(paths, &committed))
+        .map_err(|error| preserve("binding", error))?;
     eprintln!(
         "[recover --nbd-peer] attached replacement ramsharedd pid={new_pid} onto {} ({} B)",
         nbd.path, expected_size_bytes
     );
     Ok(new_pid)
+}
+
+fn spawn_replacement_daemon(
+    paths: &RuntimePaths,
+    params: &PeerRecoveryParams,
+    nbd_path: &str,
+) -> Result<std::process::Child, CascadeError> {
+    setup::spawn_daemon_with_deadline(
+        &params.daemon_path,
+        params.vram_mb,
+        params.cache_cap_mib,
+        nbd_path,
+        &params.origin_path,
+        paths,
+        ORIGIN_DAEMON_READINESS_TIMEOUT,
+        params.accept_wsl2_nbd,
+        params.spill_pump_tier.as_deref(),
+    )
 }
 
 pub(in crate::cascade::cascade_io) fn recover_dead_nbd_peer_at(
@@ -180,19 +269,7 @@ pub(in crate::cascade::cascade_io) fn recover_dead_nbd_peer_at(
         &swaps,
         &live_devices,
         &mut transport,
-        |paths, params, nbd_path| {
-            setup::spawn_daemon_with_deadline(
-                &params.daemon_path,
-                params.vram_mb,
-                params.cache_cap_mib,
-                nbd_path,
-                &params.origin_path,
-                paths,
-                ORIGIN_DAEMON_READINESS_TIMEOUT,
-                params.accept_wsl2_nbd,
-                params.spill_pump_tier.as_deref(),
-            )
-        },
+        spawn_replacement_daemon,
     )?;
     Ok(())
 }
@@ -234,14 +311,23 @@ fn recover_up_args(wsl2: bool) -> Vec<String> {
     }
 }
 
-pub fn recover_nbd_peer() -> Result<(), CascadeError> {
-    let _guard =
-        super::super::mutation_guard::enter(crate::customer::transition::OperationOwner::Up)?;
-    let paths = RuntimePaths::system();
-    recover_nbd_peer_from(&paths, || {
+fn recover_nbd_peer_with_guard<G>(
+    enter_guard: impl FnOnce() -> Result<G, CascadeError>,
+    paths: &RuntimePaths,
+) -> Result<(), CascadeError> {
+    let _guard = enter_guard()?;
+    recover_nbd_peer_from(paths, || {
         let args = recover_up_args(up_config::is_wsl2());
         crate::cascade::up_config::parse_up_args_from(&args, default_daemon())
     })
+}
+
+pub fn recover_nbd_peer() -> Result<(), CascadeError> {
+    let paths = RuntimePaths::system();
+    recover_nbd_peer_with_guard(
+        || super::super::mutation_guard::enter(crate::customer::transition::OperationOwner::Up),
+        &paths,
+    )
 }
 
 #[cfg(test)]

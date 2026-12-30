@@ -14,6 +14,7 @@ use crate::customer::install_args::{InstallMode, InstallRequest};
 use crate::customer::install_units::UnitRuntimeStatus;
 
 mod native_observation;
+mod quiescence_and_outputs;
 
 pub(in crate::customer) struct NoopLifecycleHost;
 
@@ -335,12 +336,30 @@ fn activate_installed_units_starts_in_strict_order_and_fails_closed() {
         host.events,
         vec![
             format!("start:{HEALTH_UNIT}"),
-            format!("start:{HOST_GATE_UNIT}"),
             format!("start:{SUPERVISOR_UNIT}"),
+            format!("start:{HOST_GATE_UNIT}"),
             format!("start:{CASCADE_UNIT}"),
         ]
     );
 
+    let mut no_supervisor = FakeLifecycle {
+        fail_start_on: Some(SUPERVISOR_UNIT),
+        ..Default::default()
+    };
+    assert!(matches!(
+        activate_installed_units(&mut no_supervisor, false),
+        ActivationOutcome::Refused {
+            unit: SUPERVISOR_UNIT,
+            ..
+        }
+    ));
+    assert_eq!(
+        no_supervisor.events,
+        [
+            format!("start:{HEALTH_UNIT}"),
+            format!("start:{SUPERVISOR_UNIT}")
+        ]
+    );
     let mut refused_host = FakeLifecycle {
         fail_start_on: Some(HOST_GATE_UNIT),
         ..Default::default()
@@ -358,6 +377,7 @@ fn activate_installed_units_starts_in_strict_order_and_fails_closed() {
         refused_host.events,
         vec![
             format!("start:{HEALTH_UNIT}"),
+            format!("start:{SUPERVISOR_UNIT}"),
             format!("start:{HOST_GATE_UNIT}")
         ]
     );
@@ -510,8 +530,8 @@ fn seamless_auto_update_drains_quiesces_and_reactivates_on_success() {
         host.events,
         vec![
             format!("start:{HEALTH_UNIT}"),
-            format!("start:{HOST_GATE_UNIT}"),
             format!("start:{SUPERVISOR_UNIT}"),
+            format!("start:{HOST_GATE_UNIT}"),
             format!("start:{CASCADE_UNIT}"),
         ]
     );
@@ -544,8 +564,8 @@ fn seamless_auto_update_restores_prior_units_and_tiers_on_apply_failure() {
             format!("enable:{CASCADE_UNIT}"),
             format!("enable:{HEALTH_UNIT}"),
             format!("start:{HEALTH_UNIT}"),
-            format!("start:{HOST_GATE_UNIT}"),
             format!("start:{SUPERVISOR_UNIT}"),
+            format!("start:{HOST_GATE_UNIT}"),
             format!("start:{CASCADE_UNIT}"),
         ]
     );
@@ -842,6 +862,28 @@ fn prepare_upgrade_stops_and_restores_supervisor_even_when_cascade_is_inactive()
             .events
             .contains(&format!("stop:{SUPERVISOR_UNIT}")),
         "supervisor must be stopped during quiescence even if cascade is down"
+    );
+    lifecycle.events.clear();
+    let (_, result) = finish_upgrade_lifecycle(
+        &UpgradeQuiescenceState {
+            was_health_active: true,
+            was_host_gate_active: true,
+            ..quiescence
+        },
+        &mut lifecycle,
+        Ok(()),
+        |_| true,
+        true,
+        &mut std::io::sink(),
+    )
+    .unwrap();
+    assert_eq!(result, ActivationOutcome::Off);
+    assert_eq!(
+        lifecycle.events,
+        [
+            format!("start:{HEALTH_UNIT}"),
+            format!("start:{SUPERVISOR_UNIT}")
+        ]
     );
     lifecycle.events.clear();
     assert_eq!(

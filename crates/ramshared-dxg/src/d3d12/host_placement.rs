@@ -25,8 +25,9 @@ pub use win_probe::{observe_wddm_segment_windows, resolve_windows_host_luid};
 
 /// Maximum bytes read from the bounded Windows WDDM observer stdout (`64 KiB`).
 pub const MAX_WDDM_PROBE_BYTES: usize = 64 * 1024;
-/// Default wall timeout for a bounded Windows WDDM counter snapshot (`3 s`).
-pub const DEFAULT_WDDM_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default wall timeout for a bounded Windows WDDM counter snapshot, capped by evidence freshness.
+pub const DEFAULT_WDDM_PROBE_TIMEOUT: Duration =
+    Duration::from_millis(ramshared_vram::MAX_PLACEMENT_SAMPLE_AGE_MS);
 
 /// Point-in-time Windows WDDM segment usage for one exact adapter LUID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,7 +59,7 @@ pub fn parse_wddm_counter_lines(
     }
     let text =
         std::str::from_utf8(raw).map_err(|_| DeviceError::Unavailable("wddm_counter_utf8"))?;
-    let token = wddm_luid_token(luid);
+    let instance = format!("gpu adapter memory({})", wddm_luid_token(luid));
     let mut dedicated: Option<u64> = None;
     let mut shared: Option<u64> = None;
 
@@ -75,14 +76,16 @@ pub fn parse_wddm_counter_lines(
             .parse::<u64>()
             .map_err(|_| DeviceError::Unavailable("wddm_counter_value"))?;
         let path_lc = path.trim().to_ascii_lowercase();
-        if !path_lc.contains(&token) {
+        let mut parts = path_lc.rsplit('\\');
+        let counter = parts.next();
+        if parts.next() != Some(instance.as_str()) {
             continue;
         }
-        if path_lc.ends_with("\\dedicated usage") {
+        if counter == Some("dedicated usage") {
             if dedicated.replace(val).is_some() {
                 return Err(DeviceError::Unavailable("wddm_counter_duplicate"));
             }
-        } else if path_lc.ends_with("\\shared usage") && shared.replace(val).is_some() {
+        } else if counter == Some("shared usage") && shared.replace(val).is_some() {
             return Err(DeviceError::Unavailable("wddm_counter_duplicate"));
         }
     }
@@ -107,7 +110,10 @@ pub fn build_verified_authority(
     probe_bytes: u64,
     now: Instant,
 ) -> Result<(PlacementVerificationEvidence, HostPlacementAuthority), CarveoutRefusal> {
-    if before.adapter_luid != during.adapter_luid || during.observed_at < before.observed_at {
+    if before.adapter_luid != during.adapter_luid
+        || during.observed_at < before.observed_at
+        || during.observed_at > now
+    {
         return Err(CarveoutRefusal::StaleOrInconsistentSample);
     }
     let age_ms = u64::try_from(
@@ -128,6 +134,50 @@ pub fn build_verified_authority(
     };
     let authority = HostPlacementAuthority::from_verified_probe(evidence)?;
     Ok((evidence, authority))
+}
+
+impl super::LiveCanaryOutcome {
+    /// Recheck the measurement window after pipeline compilation, with
+    /// the driver's actual local process charge and budget.
+    pub fn initial_target(
+        &self,
+        budget: super::com_abi::DxcoreMemoryBudgetOutput,
+        requested: u64,
+        now: Instant,
+    ) -> Result<u64, CarveoutRefusal> {
+        let total = self.evidence.dedicated_total_bytes;
+        let (_, authority) = build_verified_authority(
+            total,
+            self.before,
+            self.during,
+            self.evidence.probe_bytes,
+            now,
+        )?;
+        if self.authority != authority
+            || self.host_luid != self.before.adapter_luid
+            || self.after.adapter_luid != self.host_luid
+            || self.after.observed_at < self.during.observed_at
+            || self.after.observed_at > now
+            || budget.budget == 0
+        {
+            return Err(CarveoutRefusal::StaleOrInconsistentSample);
+        }
+        let policy = super::carveout_reserve_policy();
+        let sample = ramshared_vram::VerifiedSample {
+            dedicated_bytes: total,
+            process_budget_bytes: budget.budget,
+            host_segment_used_bytes: self.after.dedicated_usage_bytes,
+            process_used_bytes: budget.current_usage,
+            overhead_bytes: 0,
+            cap_bytes: requested.min(policy.trial_ceiling_bytes),
+            pending_commitment_bytes: 0,
+            current_slab_bytes: 0,
+            pending_slab_bytes: 0,
+            fresh_and_consistent: true,
+            authority,
+        };
+        ramshared_vram::carveout_policy::target(&policy, &sample)
+    }
 }
 
 /// Pure, zero-dependency parser for invariant `VEN|DEV|SUBSYS|REV|LUID_HI|LUID_LO|DED_BYTES`
@@ -157,7 +207,7 @@ pub fn resolve_host_luid_from_dxgi_lines(
             continue;
         }
         let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() < 7 {
+        if parts.len() != 7 {
             return Err(DeviceError::Unavailable("dxgi_map_format"));
         }
         let ven = parse_hex_u32(parts[0])?;
@@ -232,6 +282,12 @@ mod tests {
             shared_usage_bytes: sample.shared_usage_bytes + MIB,
             observed_at: now + Duration::from_millis(25),
         };
+        assert!(build_verified_authority(2_130_460_672, sample, during, 16 * MIB, now).is_err());
+        let lines = std::str::from_utf8(raw).unwrap();
+        for alias in ["_phys_01", "_phys_0_extra", "_phys_0)\\other(_phys_0"] {
+            let invalid = lines.replace("_phys_0", alias);
+            assert!(parse_wddm_counter_lines(invalid.as_bytes(), VEGA_LUID, now).is_err());
+        }
         let (ev, auth) = build_verified_authority(
             2_130_460_672,
             sample,
@@ -242,6 +298,38 @@ mod tests {
         .expect("verified carve-out canary must mint authority");
         assert!(auth.is_authorized());
         assert_eq!(ev.adapter_luid_low, VEGA_LUID.low);
+
+        let finish = now + Duration::from_millis(50);
+        let mut outcome = crate::d3d12::LiveCanaryOutcome {
+            host_luid: VEGA_LUID,
+            before: sample,
+            during,
+            after: WddmSegmentSample {
+                observed_at: finish,
+                ..sample
+            },
+            evidence: ev,
+            authority: auth,
+        };
+        let mut budget = crate::d3d12::com_abi::DxcoreMemoryBudgetOutput::default();
+        assert!(outcome.initial_target(budget, 512 * MIB, finish).is_err());
+        budget.budget = ev.dedicated_total_bytes;
+        assert!(outcome.initial_target(budget, 512 * MIB, finish).unwrap() > 0);
+        budget.current_usage = budget.budget;
+        assert_eq!(outcome.initial_target(budget, 512 * MIB, finish), Ok(0));
+        budget.current_usage = 0;
+        assert!(
+            outcome
+                .initial_target(budget, 512 * MIB, finish + Duration::from_secs(6))
+                .is_err()
+        );
+        assert!(
+            outcome
+                .initial_target(budget, 512 * MIB, during.observed_at)
+                .is_err()
+        );
+        outcome.after.adapter_luid.low += 1;
+        assert!(outcome.initial_target(budget, 512 * MIB, finish).is_err());
 
         // Adverse controls (#13):
         let wrong_during = WddmSegmentSample {
@@ -310,6 +398,10 @@ mod tests {
             resolve_host_luid_from_dxgi_lines(dxgi_raw, hw, 2_130_460_672),
             Ok(VEGA_LUID)
         );
+        let extra = std::str::from_utf8(dxgi_raw)
+            .unwrap()
+            .replace("2130460672", "2130460672|0");
+        assert!(resolve_host_luid_from_dxgi_lines(extra.as_bytes(), hw, 2_130_460_672).is_err());
         let dup_raw = b"0x1002|0x1638|0x88091043|0xc9|0x00000000|0x000110a0|2130460672\n0x1002|0x1638|0x88091043|0xc9|0x00000000|0x000110a1|2130460672\n";
         assert_eq!(
             resolve_host_luid_from_dxgi_lines(dup_raw, hw, 2_130_460_672),

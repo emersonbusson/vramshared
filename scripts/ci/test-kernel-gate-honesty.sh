@@ -94,9 +94,14 @@ for c in "${CHECKPATCH:-}" \
 done
 [[ -n "$CHECKPATCH_PATH" ]] || fail "no_checkpatch_available_for_the_suite"
 
+# Isolate all four discovery paths, including PATH and an explicit
+# CHECKPATCH supplied for the later real-tool controls.
+mkdir -p "$scratch/empty/scripts/ci" "$scratch/bin"
+cp "$CHECKPATCH_GATE" "$scratch/empty/$CHECKPATCH_GATE"
+ln -s "$(command -v dirname)" "$scratch/bin/dirname"
 set +e
-out=$(env XDG_CACHE_HOME="$scratch/cache" HOME="$scratch" \
-  bash "$CHECKPATCH_GATE" 2>&1)
+out=$(env -u CHECKPATCH PATH="$scratch/bin" XDG_CACHE_HOME="$scratch/cache" HOME="$scratch" \
+  "$BASH" "$scratch/empty/$CHECKPATCH_GATE" 2>&1)
 code=$?
 set -e
 [[ $code -eq 2 ]] \

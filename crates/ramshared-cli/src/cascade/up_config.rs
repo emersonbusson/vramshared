@@ -113,23 +113,6 @@ pub(super) fn ublk_refusal(running_on_wsl2: bool) -> &'static str {
     }
 }
 
-/// WSL2 NBD-backed swap is admitted only under an explicit operator
-/// acknowledgment after the isolated qualification.
-///
-/// The qualification exists: peer liveness, a bounded teardown
-/// (a measured-dead peer refuses `down` before any kernel swapoff; a hung
-/// peer is bounded by the 120 s deadline with the backend preserved),
-/// reconnect and restart. The refusal stands without the acknowledgment
-/// because a peer failure can still SIGBUS processes holding pages on the
-/// tier, and there is no silent re-enable.
-pub(super) fn nbd_refusal() -> &'static str {
-    "transport NBD on WSL2 requires --accept-wsl2-nbd: isolated testing qualified peer liveness, bounded teardown, reconnect and restart, but a peer failure can still SIGBUS processes holding pages on the tier — keep the configured WSL fallback swap active. Pass --accept-wsl2-nbd to arm it."
-}
-
-pub(super) fn nbd_admission_notice() -> &'static str {
-    "[up] WSL2 NBD accepted by operator acknowledgment: WSL2 NBD qualification covers peer liveness, bounded teardown, reconnect and restart; a peer failure can still SIGBUS processes holding pages on the tier, so the fallback swap stays active below it."
-}
-
 pub(super) fn check_transport_for(
     transport: Transport,
     running_on_wsl2: bool,
@@ -142,13 +125,9 @@ pub(super) fn check_transport_for(
         Transport::Ublk => Err(CascadeError::Precondition(
             ublk_refusal(running_on_wsl2).into(),
         )),
-        Transport::Nbd if running_on_wsl2 && !accept_wsl2_nbd => {
-            Err(CascadeError::Precondition(nbd_refusal().into()))
-        }
-        Transport::Nbd if running_on_wsl2 => {
-            eprintln!("{}", nbd_admission_notice());
-            Ok(())
-        }
+        Transport::Nbd if running_on_wsl2 => Err(CascadeError::Precondition(
+            ramshared_block::platform::wsl_nbd_refusal(accept_wsl2_nbd).into(),
+        )),
         Transport::Nbd => Ok(()),
     }
 }
@@ -157,7 +136,17 @@ pub(super) fn check_transport(
     transport: Transport,
     accept_wsl2_nbd: bool,
 ) -> Result<(), CascadeError> {
-    check_transport_for(transport, is_wsl2(), accept_wsl2_nbd)
+    use ramshared_block::platform::{PlatformKind, probe_platform};
+    let wsl = match probe_platform().platform {
+        Some(PlatformKind::NativeLinux) => false,
+        Some(PlatformKind::Wsl1 | PlatformKind::Wsl2) => true,
+        None => return Err(CascadeError::Precondition("unknown swap platform".into())),
+    };
+    if wsl && transport == Transport::Nbd {
+        ramshared_block::platform::check_wsl_swap_evidence()
+            .map_err(|error| CascadeError::Precondition(error.into()))?;
+    }
+    check_transport_for(transport, wsl, accept_wsl2_nbd)
 }
 
 /// The product's ublk design is a single ring, so a request for more than one

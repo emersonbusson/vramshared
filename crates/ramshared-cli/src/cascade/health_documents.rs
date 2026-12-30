@@ -137,6 +137,7 @@ impl HardwareVerdict {
 /// Schema 1 of `hardware-health.json` as the classifier writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HardwareHealth {
+    pub generated_at_ms: u64,
     pub boot_id: String,
     pub boots_scanned: u64,
     pub mce_kill_count: u64,
@@ -314,7 +315,7 @@ pub fn read_hardware_health(path: &Path) -> Result<Option<HardwareHealth>, Healt
     if !schema_is_v1(&map) {
         return Err(HealthError::Malformed("hardware health schema is not 1"));
     }
-    let _generated_at_ms = required_u64(&map, "generated_at_ms")?;
+    let generated_at_ms = required_u64(&map, "generated_at_ms")?;
     let boot_id = required_string(&map, "boot_id")?;
     if boot_id.is_empty()
         || boot_id.len() > 64
@@ -344,6 +345,7 @@ pub fn read_hardware_health(path: &Path) -> Result<Option<HardwareHealth>, Healt
         ));
     }
     Ok(Some(HardwareHealth {
+        generated_at_ms,
         boot_id: boot_id.to_string(),
         boots_scanned,
         mce_kill_count,
@@ -477,6 +479,11 @@ pub fn render_json_fragments(
         "writeback_p99_ms": pump.and_then(|pump| pump.p99_cycle_ms),
         "consecutive_slow_cycles": pump.map(|pump| pump.consecutive_slow_cycles),
         "hardware_health": hardware_health,
+        "hardware_generated_at_ms": hardware.map(|h| h.generated_at_ms),
+        "hardware_sample_age_ms": hardware.and_then(|h| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+            u64::try_from(now.as_millis()).ok()?.checked_sub(h.generated_at_ms)
+        }),
         "mce_kill_count": hardware.map(|hardware| hardware.mce_kill_count),
         "sigbus_mceerr_count": hardware.map(|hardware| hardware.sigbus_mceerr_count),
         "whea_event_count": hardware.and_then(|hardware| hardware.whea_event_count),
@@ -717,6 +724,7 @@ mod tests {
             consecutive_slow_cycles: 3,
         };
         let hardware = HardwareHealth {
+            generated_at_ms: 100,
             boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
             boots_scanned: 2,
             mce_kill_count: 0,

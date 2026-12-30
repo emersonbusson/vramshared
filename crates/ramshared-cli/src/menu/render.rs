@@ -531,13 +531,13 @@ fn append_architecture_guide(lines: &mut Vec<Line<'static>>, lang: Language, inn
         Language::En => (
             "CASCADE ARCHITECTURE",
             ("Tier 1 · ZRAM ", "in-RAM lzo-rle + cold zstd recompress"),
-            ("Tier 2 · VRAM ", "CUDA/PTX LZ4 read cache (fail-closed)"),
+            ("Tier 2 · VRAM ", "GPU LZ4 read cache (fail-closed)"),
             ("Tier 3 · SSD  ", "authoritative origin · swapoff-first"),
         ),
         Language::PtBr => (
             crate::monitor::pt_br::CASCADE_ARCHITECTURE,
             ("Tier 1 · ZRAM ", "lzo-rle em RAM + recompressão zstd fria"),
-            ("Tier 2 · VRAM ", "cache CUDA/PTX LZ4 (fail-closed)"),
+            ("Tier 2 · VRAM ", "cache GPU LZ4 (fail-closed)"),
             ("Tier 3 · SSD  ", "origem autoritativa · swapoff-first"),
         ),
     };

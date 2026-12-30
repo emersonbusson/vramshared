@@ -104,6 +104,10 @@ EOF
 cat >"$cascade_fixture_repo/bin/ramshared" <<'EOF'
 #!/usr/bin/env bash
 printf 'ramshared %s\n' "$*" >>"${RAMSHARED_CASCADE_TEST_LOG:?}"
+if [[ $1 == status ]]; then
+  printf 'fixture status\n'
+  exit "${STATUS_RC:-0}"
+fi
 EOF
 cat >"$fixture_bin/id" <<'EOF'
 #!/usr/bin/env bash
@@ -123,6 +127,20 @@ grep -Fqx 'CASCADE_APP=STAGING_REFUSED' <<<"$cascade_start_output" || {
   echo 'direct cascade start did not expose plan-only staging refusal' >&2; exit 1;
 }
 [[ ! -s $cascade_log ]] || { echo 'direct cascade start reached preflight, modprobe, or CLI up' >&2; exit 1; }
+
+for expected in 0 7; do
+  : >"$cascade_log"
+  rc=0
+  output=$(RAMSHARED_CLI="$cascade_fixture_repo/bin/ramshared" RAMSHARED_CASCADE_TEST_LOG="$cascade_log" \
+    STATUS_RC="$expected" bash "$cascade_fixture_repo/scripts/safety/cascade-app.sh" --cli status 2>&1) || rc=$?
+  [[ $rc == "$expected" && "$output" == "fixture status" && $(<"$cascade_log") == 'ramshared status' ]] || {
+    echo "legacy status must preserve CLI status and exit code" >&2; exit 1;
+  }
+done
+if grep -Eq -- '--terminate|--shutdown' "$cascade_app"; then
+  echo 'legacy app must not recommend terminating a distribution' >&2; exit 1
+fi
+: >"$cascade_log"
 
 # Final legacy-path gate: the old installer and direct preflight are source
 # fixtures only.  Both must refuse before an installer can write a system path

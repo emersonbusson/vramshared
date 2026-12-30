@@ -22,6 +22,8 @@ unsafe extern "C" {
 }
 
 pub mod d3d12;
+#[cfg(target_os = "linux")]
+pub mod interop;
 mod process_identity;
 mod query_scope;
 pub mod topology;

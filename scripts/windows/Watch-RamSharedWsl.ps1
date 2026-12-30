@@ -93,6 +93,7 @@ $GuardianActivationApproval = "RAMSHARED_ATTENDED_GUARDIAN_ACTIVATION"
 $HcsServiceRunningValue = 4
 $HcsServiceStatusQuery = 'Get-Service -Name vmcompute | Select-Object Name, @{ Name = "Status"; Expression = { $_.Status.ToString() } } | ConvertTo-Json -Compress'
 $script:LastGuestBootProbe = $null
+$script:LastGuardianFrameMs = 0L
 
 function Resolve-GuardianTaskUserName {
     param([Parameter(Mandatory = $true)][string]$Sid)
@@ -901,13 +902,68 @@ function Invoke-BoundedJsonQuery {
 function Get-HeartbeatState {
     $item = Get-Item -LiteralPath $HeartbeatPath -ErrorAction SilentlyContinue
     $age = if ($null -eq $item) { [double]::PositiveInfinity } else { ([DateTime]::UtcNow - $item.LastWriteTimeUtc).TotalSeconds }
-    return [ordered]@{ stale = ($age -ge $StaleAfterSec); age_seconds = $age }
+    return [ordered]@{ stale = ($age -lt 0 -or $age -ge $StaleAfterSec); age_seconds = $age }
 }
 
-function Get-GuardianWslCommandPrefix {
-    # Distro is constrained by the top-level parameter validation.  Passing it
-    # without quotes avoids preserving literal quotes through ProcessStartInfo.
-    return ("-d " + $Distro + " -u root --")
+function Read-GuardianFrame {
+    param([string]$Frame, [byte[]]$Key, [string]$Guest, [long]$NowMs, [long]$FreshMs, [long]$LastMs)
+    if ($Key.Length -ne 32 -or $Frame.Length -gt 256) { return $null }
+    $fields = $Frame.Split('|')
+    if ($fields.Length -ne 5 -or $fields[0] -cne 'RamShared/Guardian/v1' -or
+        $fields[1] -cne $Guest -or -not (Test-CanonicalGuestBootId $fields[2]) -or
+        $fields[3] -cnotmatch '\A[0-9]{13}\z' -or $fields[4] -cnotmatch '\A[0-9a-f]{64}\z') { return $null }
+    $at = [long]$fields[3]
+    if ($at -lt $LastMs -or $at -gt $NowMs -or ($NowMs - $at) -ge $FreshMs) { return $null }
+    $mac = [Security.Cryptography.HMACSHA256]::new($Key)
+    try {
+        $body = [Text.Encoding]::ASCII.GetBytes(($fields[0..3] -join '|'))
+        $tag = [BitConverter]::ToString($mac.ComputeHash($body)).Replace('-', '').ToLowerInvariant()
+        $diff = 0
+        for ($i = 0; $i -lt $tag.Length; $i++) {
+            $diff = $diff -bor ([int]$tag[$i] -bxor [int]$fields[4][$i])
+        }
+        if ($diff -ne 0) { return $null }
+        return @{ boot = $fields[2]; time = $at }
+    } finally { $mac.Dispose() }
+}
+
+function Test-GuardianFrame {
+    $frame = 'RamShared/Guardian/v1|Ubuntu-24.04|01234567-89ab-4def-8123-456789abcdef|1798000000000|8bc75bf4a0b6dd0e8778dfacad8350a703541c7ae8d12ce3c1c8d92a0e899dd9'
+    $key = [byte[]](0..31)
+    $now = 1798000000000L
+    $guest = 'Ubuntu-24.04'
+    $ok = Read-GuardianFrame $frame $key $guest $now 15000 0
+    if ($ok.boot -cne '01234567-89ab-4def-8123-456789abcdef') { throw 'valid sample failed' }
+    foreach ($bad in @($frame.Replace('8bc75','9bc75'), $frame.Replace('Ubuntu','Other'), '', "$frame|")) {
+        if ($null -ne (Read-GuardianFrame $bad $key $guest $now 15000 0)) { throw 'foreign proof accepted' }
+    }
+    foreach ($time in @(($now - 1), ($now + 15000))) {
+        if ($null -ne (Read-GuardianFrame $frame $key $guest $time 15000 0)) { throw 'invalid age accepted' }
+    }
+    if ($null -ne (Read-GuardianFrame $frame $key $guest $now 15000 ($now + 1))) { throw 'older proof accepted' }
+    Write-Output 'PASS guardian_passive_boot_identity'
+    if ($env:OS -eq "Windows_NT") {
+        Add-Type -AssemblyName System.Security
+        $proofPath = [IO.Path]::GetTempFileName()
+        $keyPath = [IO.Path]::GetTempFileName()
+        try {
+            $wrapped = [Security.Cryptography.ProtectedData]::Protect($key,
+                [Text.Encoding]::UTF8.GetBytes('ramshared-vsock-key-v1'), [Security.Cryptography.DataProtectionScope]::LocalMachine)
+            [IO.File]::WriteAllBytes($keyPath, $wrapped)
+            [IO.File]::WriteAllText($proofPath, "$frame`n", [Text.Encoding]::ASCII)
+            $roundtrip = Read-GuardianProofFiles $proofPath $keyPath $guest $now 15000 0
+            if ($null -eq $roundtrip -or $roundtrip.boot -cne $ok.boot) { throw 'protected proof round trip failed' }
+            [IO.File]::WriteAllText($proofPath, "$frame`n$frame`n", [Text.Encoding]::ASCII)
+            if ($null -ne (Read-GuardianProofFiles $proofPath $keyPath $guest $now 15000 0)) { throw 'two frames accepted' }
+            [IO.File]::WriteAllText($proofPath, "$frame`n", [Text.Encoding]::ASCII)
+            [IO.File]::WriteAllBytes($keyPath, [byte[]]::new(8193))
+            if ($null -ne (Read-GuardianProofFiles $proofPath $keyPath $guest $now 15000 0)) { throw 'oversize key accepted' }
+            Write-Output 'PASS guardian_protected_proof_roundtrip'
+        } finally {
+            [IO.File]::Delete($proofPath)
+            [IO.File]::Delete($keyPath)
+        }
+    }
 }
 
 function Get-GuardianBootProbeSummary {
@@ -933,18 +989,11 @@ function Get-GuardianBootProbeEventData {
 }
 
 function Invoke-GuestProbe {
-    $first = Invoke-BoundedProcess -FileName "wsl.exe" `
-        -Arguments ((Get-GuardianWslCommandPrefix) + " /bin/true") -TimeoutSeconds $GuestCommandTimeoutSec
-    $second = Invoke-BoundedProcess -FileName "wsl.exe" `
-        -Arguments ((Get-GuardianWslCommandPrefix) + " cat /proc/sys/kernel/random/boot_id") -TimeoutSeconds $GuestCommandTimeoutSec
-    $probes = @(
-        [ordered]@{ name = "guest_process_probe"; result = $first },
-        [ordered]@{ name = "guest_boot_identity_probe"; result = $second }
-    )
-    $result = [ordered]@{ probes = $probes; first = $first; second = $second }
-    $result.failure_count = Get-GuestProbeFailureCount -GuestProbe $result
-    $result.failed = ($result.failure_count -eq 2)
-    return $result
+    # Missing evidence is inconclusive. Never create two failures out of
+    # one stale file, and never start a command in the distribution.
+    $boot = Get-GuestBootId
+    if ($null -eq $boot) { return @{ probes = @() } }
+    return @{ probes = @(@{ name = "authenticated_boot"; result = @{ completed = $true; exit_code = 0 } }) }
 }
 
 function Get-GuestProbeFailureCount {
@@ -997,8 +1046,8 @@ function Test-GuardianStagingDefinitionDisabled {
     $settings = $settingsProperty.Value
     if ($null -eq $settings) { return $false }
     $enabledProperty = $settings.PSObject.Properties['Enabled']
-    if ($null -eq $enabledProperty) { return $false }
-    return (-not [bool]$enabledProperty.Value)
+    if ($null -eq $enabledProperty -or $enabledProperty.Value -isnot [bool]) { return $false }
+    return (-not $enabledProperty.Value)
 }
 
 function Test-GuardianStagingRegistrationShape {
@@ -1084,14 +1133,6 @@ function Invoke-GuardianTelemetryStep {
 
 function Get-SafeModePath { return Join-Path $SafeModeRoot ($Distro + ".json") }
 function Get-TerminationPath { return Join-Path $GuardianStateRoot ($Distro + ".termination.json") }
-
-function Complete-TerminationRecord {
-    param([Parameter(Mandatory = $true)][string]$IncidentId, [Parameter(Mandatory = $true)][string]$NewBootId)
-    $active = Get-TerminationPath
-    $history = Join-Path $GuardianStateRoot ($Distro + "." + $IncidentId + ".termination.json")
-    Write-AtomicJson -Path $history -Value ([ordered]@{ incident_id = $IncidentId; distro = $Distro; new_boot_id = $NewBootId; completed_utc = [DateTime]::UtcNow.ToString("o") })
-    Remove-Item -LiteralPath $active -Force
-}
 
 function Write-HostSafeModeGate {
     param([Parameter(Mandatory = $true)][string]$IncidentId, [Parameter(Mandatory = $true)][string]$PriorBootId)
@@ -1247,6 +1288,24 @@ function Save-GuardianOriginalBackup {
     }
 }
 
+function Protect-GuardianUpgradeRollback {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Transaction)
+    if (-not $Transaction.prior_payload_swap -or -not $Transaction.prior_task_enabled) { return }
+    # A prior watcher may still issue in-guest probes. Fence scheduler retries
+    # before stopping it. Keep the original uninstall backup intact, but use
+    # the scheduler's disabled definition and matching seal for rollback.
+    Assert-GuardianTaskXmlSeal
+    Disable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    if (-not (Test-GuardianStagingDefinitionDisabled -Task $task)) { throw "guardian_prior_task_disable_unproven" }
+    $xml = Export-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    Write-GuardianTaskSeal -Xml $xml -Phase "upgrade_prior_disabled"
+    $Transaction.prior_task_enabled = $false
+    [IO.File]::WriteAllText($Transaction.task_snapshot_path, [string]$xml, [Text.Encoding]::UTF8)
+    [IO.File]::Copy($GuardianTaskSealPath, $Transaction.task_seal_snapshot_path, $true)
+    $Transaction.had_task_seal = $true
+}
+
 function Restore-GuardianTaskSnapshot {
     param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Transaction)
     $current = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -1303,13 +1362,16 @@ function Rollback-GuardianInstallTransaction {
         try { Restore-GuardianPayloadSnapshot -Transaction $Transaction }
         catch { $rollbackErrors += $_.Exception.Message }
     }
-    # A failed install must not be the reason the host lost its watch.  The
-    # stop owner ran before the payload swap; when the transaction unwinds,
-    # restore the prior registration's enabled state as well as its bytes.
+    # Only an unchanged, fully restored and sealed watch can resume.
     if ($Transaction.Contains("prior_watch_instance_stopped") -and [bool]$Transaction["prior_watch_instance_stopped"] -and
         $Transaction.Contains("prior_task_enabled") -and [bool]$Transaction["prior_task_enabled"]) {
         try {
-            if (-not $taskRestored) { throw "guardian_task_rollback_owner_unknown" }
+            if (-not $taskRestored -or $rollbackErrors.Count -ne 0 -or
+                -not $Transaction.Contains("prior_payload_swap") -or $Transaction.prior_payload_swap) {
+                throw "guardian_task_rollback_owner_unknown"
+            }
+            Assert-GuardianTaskXmlSeal
+            Assert-GuardianPayloadIdentity
             Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
         } catch { $rollbackErrors += ("guardian prior watch could not be restarted: " + $_.Exception.Message) }
     }
@@ -1369,6 +1431,7 @@ function New-GuardianInstallOperations {
                 ([string]$deployed.deployed_module_sha256 -cne $sourceModuleSha256) -or
                 ([string]$deployed.deployed_launcher_sha256 -cne $sourceLauncherSha256)
             $transaction["prior_payload_swap"] = $payloadChanged
+            Protect-GuardianUpgradeRollback -Transaction $transaction
             Invoke-GuardianWatchInstanceOwner -Operation "install" `
                 -IncomingScriptSha256 $sourceScriptSha256 `
                 -IncomingModuleSha256 $sourceModuleSha256 `
@@ -1486,12 +1549,42 @@ function Restore-SealedGuardianBackup {
     return $restored
 }
 
+function Read-GuardianProofFiles {
+    param([string]$ProofPath, [string]$KeyPath, [string]$Guest, [long]$NowMs, [long]$FreshMs, [long]$LastMs)
+    $key = $null
+    try {
+        foreach ($path in @($ProofPath, $KeyPath)) {
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 8192) { return $null }
+        }
+        $stream = [IO.File]::Open($ProofPath, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+        try {
+            $buffer = [byte[]]::new(258)
+            $count = $stream.Read($buffer, 0, $buffer.Length)
+            if ($count -eq 0 -or $count -ne $stream.Length -or $count -ge $buffer.Length -or $buffer[$count-1] -ne 10) { return $null }
+            $frame = [Text.Encoding]::ASCII.GetString($buffer, 0, ($count - 1))
+        } finally { $stream.Dispose() }
+        $stream = [IO.File]::Open($KeyPath, 'Open', 'Read', [IO.FileShare]::Read)
+        try {
+            if ($stream.Length -le 0 -or $stream.Length -gt 8192) { return $null }
+            $wrapped = [byte[]]::new([int]$stream.Length)
+            if ($stream.Read($wrapped, 0, $wrapped.Length) -ne $wrapped.Length) { return $null }
+        } finally { $stream.Dispose() }
+        $key = [Security.Cryptography.ProtectedData]::Unprotect($wrapped,
+            [Text.Encoding]::UTF8.GetBytes('ramshared-vsock-key-v1'), [Security.Cryptography.DataProtectionScope]::LocalMachine)
+        return Read-GuardianFrame $frame $key $Guest $NowMs $FreshMs $LastMs
+    } catch { return $null }
+    finally { if ($null -ne $key) { [Array]::Clear($key, 0, $key.Length) } }
+}
+
 function Get-GuestBootId {
-    $boot = Invoke-BoundedProcess -FileName "wsl.exe" -Arguments ((Get-GuardianWslCommandPrefix) + " cat /proc/sys/kernel/random/boot_id") -TimeoutSeconds $GuestCommandTimeoutSec
-    $script:LastGuestBootProbe = Get-GuardianBootProbeSummary -Probe $boot
-    $candidate = if ($null -eq $boot.stdout) { $null } else { $boot.stdout.Trim().ToLowerInvariant() }
-    if (-not $boot.completed -or $boot.exit_code -ne 0 -or -not (Test-CanonicalGuestBootId -BootId $candidate)) { return $null }
-    return $candidate
+    $script:LastGuestBootProbe = Get-GuardianBootProbeSummary -Probe $null
+    $keyPath = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'RamShared\control-plane\vsock.key'
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $sample = Read-GuardianProofFiles ($HeartbeatPath + '.proof') $keyPath $Distro $now ($StaleAfterSec * 1000) $script:LastGuardianFrameMs
+    if ($null -eq $sample) { return $null }
+    $script:LastGuardianFrameMs = $sample.time
+    return $sample.boot
 }
 
 function Test-GuestDistroRunning {
@@ -1529,25 +1622,7 @@ function Get-GuardianWatchGate {
     return [ordered]@{ action = "PROBE"; reason = "heartbeat_fresh" }
 }
 
-function Mirror-GuestSafeMode {
-    param([Parameter(Mandatory = $true)][string]$IncidentId, [Parameter(Mandatory = $true)][string]$BootId)
-    $payload = [ordered]@{ schema_version = 1; incident_id = $IncidentId; distro = $Distro; boot_id = $BootId } | ConvertTo-Json -Compress
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
-    $command = "install -d -m 0700 /var/lib/ramshared; printf '%s' '$encoded' | base64 -d > /var/lib/ramshared/.safe-mode.tmp; chmod 0600 /var/lib/ramshared/.safe-mode.tmp; mv /var/lib/ramshared/.safe-mode.tmp /var/lib/ramshared/safe-mode.json"
-    return Invoke-BoundedProcess -FileName "wsl.exe" -Arguments ((Get-GuardianWslCommandPrefix) + " sh -c `"$command`"") -TimeoutSeconds $GuestCommandTimeoutSec
-}
-
-function Invoke-TargetedTerminate {
-    param([Parameter(Mandatory = $true)][string]$IncidentId, [Parameter(Mandatory = $true)][string]$PriorBootId)
-    $terminationPath = Get-TerminationPath
-    if (Test-Path -LiteralPath $terminationPath -PathType Leaf) { return [ordered]@{ started = $false; completed = $false; reason = "termination_already_recorded" } }
-    Write-AtomicJson -Path $terminationPath -Value ([ordered]@{ incident_id = $IncidentId; distro = $Distro; prior_boot_id = $PriorBootId; started_utc = [DateTime]::UtcNow.ToString("o") })
-    $result = Invoke-BoundedProcess -FileName "wsl.exe" -Arguments ("--terminate " + $Distro) -TimeoutSeconds $GuestCommandTimeoutSec
-    if (-not $result.completed) { return [ordered]@{ started = $true; completed = $false; reason = "terminate_timeout"; detail = $result } }
-    return [ordered]@{ started = $true; completed = ($result.exit_code -eq 0); reason = $result.reason; detail = $result }
-}
-
-function Get-GuardianTerminationDecision {
+function Get-GuardianContainmentDecision {
     param(
         [Parameter(Mandatory = $true)][bool]$HeartbeatStale,
         [Parameter(Mandatory = $true)][object]$GuestProbe,
@@ -1564,7 +1639,7 @@ function Get-GuardianTerminationDecision {
     }
     if (-not [bool]$Snapshot.closed) { return [ordered]@{ action = "REFUSE"; reason = "snapshot_open" } }
     if ($TerminationRecorded) { return [ordered]@{ action = "REFUSE"; reason = "termination_already_recorded" } }
-    return [ordered]@{ action = "TERMINATE"; reason = "all_guardian_gates_proven" }
+    return [ordered]@{ action = "CONTAIN"; reason = "all_guardian_gates_proven" }
 }
 
 function Get-SealedGuardianTaskArguments {
@@ -1604,6 +1679,8 @@ function New-GuardianTask {
     # clean stop, RestartOnFailure would never bring it back. The producer is a
     # safety monitor; the host's power source is not a reason to stop watching.
     $taskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    # Never expose an enabled staging definition between register and disable.
+    $taskSettings.Enabled = [bool]$ActivationAuthorized
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId $TaskUserName -LogonType Interactive -RunLevel Highest
     return New-ScheduledTask -Action $taskAction -Trigger $taskTrigger -Settings $taskSettings -Principal $taskPrincipal
 }
@@ -1676,7 +1753,7 @@ function Get-GuardianEnsureDecision {
     # Pure decision: given what Task Scheduler reports about the sealed
     # named task, what may the guest boot path do?  Kept free of filesystem and
     # of side effects so the manufactured cases can drive every branch without
-    # touching the host, the same shape as Get-GuardianTerminationDecision.
+    # touching the host, the same shape as Get-GuardianContainmentDecision.
     param([AllowNull()][object]$Task)
     if ($null -eq $Task) {
         # Install owns registration.  Creating the task here would let a guest
@@ -1742,7 +1819,7 @@ function Invoke-GuardianWatchIteration {
     <#
       This is the production watch ordering made injectable for source-only
       regression fixtures.  It never invokes termination itself: callers may
-      reach that action only after this returns TERMINATE from fresh evidence.
+      only request host containment after fresh evidence.
     #>
     param([Parameter(Mandatory = $true)][hashtable]$Operations)
     foreach ($name in @("get_heartbeat", "guest_probe", "host_probe", "snapshot", "termination_recorded")) {
@@ -1757,75 +1834,68 @@ function Invoke-GuardianWatchIteration {
         return [ordered]@{ action = "REFUSE"; reason = "two_distinct_guest_probe_failures_required"; heartbeat = $heartbeat; guest = $firstGuest }
     }
     # Re-probe after the first pair failed. A recovered distro is not a
-    # termination candidate even when host-side evidence remains unhealthy.
+    # containment candidate even when host-side evidence remains unhealthy.
     $revalidatedGuest = & $Operations.guest_probe
     if ((Get-GuestProbeFailureCount -GuestProbe $revalidatedGuest) -ne 2) {
-        return [ordered]@{ action = "REFUSE"; reason = "guest_recovered_before_termination"; heartbeat = $heartbeat; guest = $firstGuest; revalidated_guest = $revalidatedGuest }
+        return [ordered]@{ action = "REFUSE"; reason = "guest_recovered_before_containment"; heartbeat = $heartbeat; guest = $firstGuest; revalidated_guest = $revalidatedGuest }
     }
     $hostProbe = & $Operations.host_probe
     if (-not [bool]$hostProbe.failed -or -not [bool]$hostProbe.wsl_failed -or -not [bool]$hostProbe.hcs_failed) {
         return [ordered]@{ action = "REFUSE"; reason = "dual_wsl_hcs_corroboration_required"; heartbeat = $heartbeat; guest = $revalidatedGuest; host = $hostProbe }
     }
     $snapshot = & $Operations.snapshot
-    $decision = Get-GuardianTerminationDecision -HeartbeatStale $true -GuestProbe $revalidatedGuest -HostProbe $hostProbe -Snapshot $snapshot -TerminationRecorded ([bool](& $Operations.termination_recorded))
+    $decision = Get-GuardianContainmentDecision -HeartbeatStale $true -GuestProbe $revalidatedGuest -HostProbe $hostProbe -Snapshot $snapshot -TerminationRecorded ([bool](& $Operations.termination_recorded))
     return [ordered]@{ action = $decision.action; reason = $decision.reason; heartbeat = $heartbeat; guest = $revalidatedGuest; host = $hostProbe; snapshot = $snapshot }
 }
 
-function Invoke-GuardianWatchTerminationTail {
+function Invoke-GuardianWatchContainment {
     <# The executable tail of Invoke-GuardianWatch. It takes a sealed watch
        iteration and rechecks guest liveness immediately before any safe-mode
-       write or targeted terminate. #>
+       write. #>
     param(
         [Parameter(Mandatory = $true)][object]$WatchIteration,
         [Parameter(Mandatory = $true)][hashtable]$Operations
     )
-    foreach ($name in @("guest_probe", "get_boot_id", "write_safe_mode_gate", "targeted_terminate", "mirror_safe_mode", "complete_record", "publish", "write_event")) {
+    foreach ($name in @("guest_probe", "get_boot_id", "get_heartbeat", "gate_present", "write_safe_mode_gate", "publish", "write_event")) {
         if ($null -eq $Operations[$name]) { throw "guardian_tail_operation_missing:$name" }
     }
-    if ($WatchIteration.action -ne "TERMINATE") { return [ordered]@{ action = "REFUSE"; reason = "guardian_tail_not_authorized" } }
+    if ($WatchIteration.action -ne "CONTAIN") { return [ordered]@{ action = "REFUSE"; reason = "guardian_tail_not_authorized" } }
+    if (& $Operations.gate_present) {
+        return [ordered]@{ action = "REFUSE"; reason = "safe_mode_already_recorded" }
+    }
+    $priorBootId = & $Operations.get_boot_id
+    if (-not (Test-CanonicalGuestBootId -BootId $priorBootId)) {
+        & $Operations.publish "BLOCKED" "prior_boot_id_not_proven" $null
+        & $Operations.write_event "prior_boot_id_not_proven" @{}
+        return [ordered]@{ action = "REFUSE"; reason = "prior_boot_id_not_proven" }
+    }
+    # Reading a boot identity can itself observe a recovering guest.
     $tailGuest = & $Operations.guest_probe
     if ((Get-GuestProbeFailureCount -GuestProbe $tailGuest) -ne 2) {
         & $Operations.write_event "guardian_tail_refuses_recovered_guest" $tailGuest
         return [ordered]@{ action = "REFUSE"; reason = "guardian_tail_refuses_recovered_guest"; guest = $tailGuest }
     }
-    $priorBootId = & $Operations.get_boot_id
-    if ($null -eq $priorBootId) {
-        & $Operations.publish "BLOCKED" "prior_boot_id_not_proven" $null
-        & $Operations.write_event "prior_boot_id_not_proven" @{}
-        return [ordered]@{ action = "REFUSE"; reason = "prior_boot_id_not_proven" }
+    $heartbeat = & $Operations.get_heartbeat
+    if (-not $heartbeat.stale) {
+        return [ordered]@{ action = "REFUSE"; reason = "heartbeat_recovered" }
+    }
+    if (& $Operations.gate_present) {
+        return [ordered]@{ action = "REFUSE"; reason = "safe_mode_already_recorded" }
     }
     $incidentId = [Guid]::NewGuid().ToString("N")
     $gate = & $Operations.write_safe_mode_gate $incidentId $priorBootId
     & $Operations.write_event "host_safe_mode_gate_written" $gate
-    $termination = & $Operations.targeted_terminate $incidentId $priorBootId
-    & $Operations.write_event "targeted_terminate" $termination
-    if (-not $termination.completed) {
-        & $Operations.publish "BLOCKED" $termination.reason $null
-        return [ordered]@{ action = "ERROR"; reason = $termination.reason }
-    }
-    $newBootId = & $Operations.get_boot_id
-    if ($null -eq $newBootId -or $newBootId -eq $priorBootId) {
-        & $Operations.publish "BLOCKED" "new_boot_id_not_proven" $null
-        & $Operations.write_event "new_boot_id_not_proven" @{ prior_boot_id = $priorBootId; new_boot_id = $newBootId }
-        return [ordered]@{ action = "ERROR"; reason = "new_boot_id_not_proven" }
-    }
-    $mirror = & $Operations.mirror_safe_mode $incidentId $newBootId
-    & $Operations.write_event "guest_safe_mode_mirrored" $mirror
-    if (-not $mirror.completed -or $mirror.exit_code -ne 0) {
-        & $Operations.publish "BLOCKED" "guest_safe_mode_mirror_failed" $null
-        return [ordered]@{ action = "ERROR"; reason = "guest_safe_mode_mirror_failed" }
-    }
-    & $Operations.complete_record $incidentId $newBootId
-    & $Operations.publish "SAFE_MODE" "recovery_waiting_for_operator_resume" $newBootId
-    & $Operations.write_event "guardian_recovery_safe_mode" @{ incident_id = $incidentId; new_boot_id = $newBootId }
-    return [ordered]@{ action = "SAFE_MODE"; reason = "recovery_waiting_for_operator_resume"; incident_id = $incidentId }
+    & $Operations.publish "SAFE_MODE" "guardian_proven_guest_inaccessible" $priorBootId
+    return [ordered]@{ action = "SAFE_MODE"; reason = "guardian_proven_guest_inaccessible"; incident_id = $incidentId }
 }
 
 function Invoke-GuardianWatch {
     # Authority before effect: refuse to act as a copy the install transaction
     # did not deploy and seal.  A stale or foreign copy must never reach the
-    # termination gates.
+    # containment gates.
     Assert-GuardianPayloadIdentity
+    Add-Type -AssemblyName System.Security
+    $lastFailure = ""
     if (-not (Test-AbsoluteWindowsPath -Path $ArtifactRoot)) { throw "ArtifactRoot must be an absolute Windows path" }
     $consoleLifetime = Protect-GuardianConsoleLifetime
     if ($consoleLifetime -eq "unset") { throw "guardian console lifetime could not be taken out of the child control-event group" }
@@ -1856,24 +1926,37 @@ function Invoke-GuardianWatch {
         $guestRunning = Test-GuestDistroRunning
         $watchGate = Get-GuardianWatchGate -HeartbeatStale ([bool]$heartbeat.stale) -GuestRunning $guestRunning
         if ($watchGate.action -eq "WAIT") {
+            $lastFailure = ""
             Publish-GuardianState -State "BLOCKED" -Reason $watchGate.reason -BootId $null
             Start-Sleep -Seconds $PollSec
             continue
         }
         if (-not $heartbeat.stale) {
             $publishedBootId = Get-GuestBootId
-            if (Test-Path -LiteralPath (Get-SafeModePath) -PathType Leaf) {
+            if (Test-Path -LiteralPath (Get-SafeModePath)) {
                 Publish-GuardianState -State "SAFE_MODE" -Reason "host_safe_mode_gate_present" -BootId $publishedBootId
             } elseif ($null -eq $publishedBootId) {
                 Publish-GuardianState -State "BLOCKED" -Reason "boot_identity_unavailable" -BootId $null
-                Write-GuardianEvent -Path $eventPath -Event "guardian_boot_identity_unavailable" -Data (Get-GuardianBootProbeEventData -Probe $script:LastGuestBootProbe)
+                if ($lastFailure -ne "boot_identity_unavailable") {
+                    Write-GuardianEvent -Path $eventPath -Event "guardian_boot_identity_unavailable" -Data (Get-GuardianBootProbeEventData -Probe $script:LastGuestBootProbe)
+                    $lastFailure = "boot_identity_unavailable"
+                }
             } else {
                 Publish-GuardianState -State "HEALTHY" -Reason "watching" -BootId $publishedBootId
+                $lastFailure = ""
             }
             Invoke-GuardianTelemetryStep -Context $telemetryContext -Path $telemetryPath
             Start-Sleep -Seconds $PollSec
             continue
         }
+        # Invalidate the last healthy sample before any potentially slow probes.
+        if (Test-Path -LiteralPath (Get-SafeModePath)) {
+            Publish-GuardianState -State "SAFE_MODE" -Reason "host_safe_mode_gate_present" -BootId $null
+            Invoke-GuardianTelemetryStep -Context $telemetryContext -Path $telemetryPath
+            Start-Sleep -Seconds $PollSec
+            continue
+        }
+        Publish-GuardianState -State "BLOCKED" -Reason "heartbeat_stale" -BootId $null
         Invoke-GuardianTelemetryStep -Context $telemetryContext -Path $telemetryPath
         $watchIteration = Invoke-GuardianWatchIteration -Operations @{
             get_heartbeat = { $heartbeat }
@@ -1882,23 +1965,27 @@ function Invoke-GuardianWatch {
             snapshot = { Invoke-HostSnapshot -RunDirectory $runDirectory }
             termination_recorded = { Test-Path -LiteralPath (Get-TerminationPath) -PathType Leaf }
         }
-        Write-GuardianEvent -Path $eventPath -Event "heartbeat_stale" -Data $heartbeat
-        if ($watchIteration.action -ne "TERMINATE") {
-            Write-GuardianEvent -Path $eventPath -Event ("guardian_refused_" + $watchIteration.reason) -Data $watchIteration
+        if ($lastFailure -ne "heartbeat_stale") {
+            Write-GuardianEvent -Path $eventPath -Event "heartbeat_stale" -Data $heartbeat
+        }
+        if ($watchIteration.action -ne "CONTAIN") {
+            if ($lastFailure -ne "heartbeat_stale") {
+                Write-GuardianEvent -Path $eventPath -Event ("guardian_refused_" + $watchIteration.reason) -Data $watchIteration
+                $lastFailure = "heartbeat_stale"
+            }
             Start-Sleep -Seconds $PollSec
             continue
         }
-        $tail = Invoke-GuardianWatchTerminationTail -WatchIteration $watchIteration -Operations @{
+        $tail = Invoke-GuardianWatchContainment -WatchIteration $watchIteration -Operations @{
             guest_probe = { Invoke-GuestProbe }
             get_boot_id = { Get-GuestBootId }
+            get_heartbeat = { Get-HeartbeatState }
             write_safe_mode_gate = { param($incident, $boot) Write-HostSafeModeGate -IncidentId $incident -PriorBootId $boot }
-            targeted_terminate = { param($incident, $boot) Invoke-TargetedTerminate -IncidentId $incident -PriorBootId $boot }
-            mirror_safe_mode = { param($incident, $boot) Mirror-GuestSafeMode -IncidentId $incident -BootId $boot }
-            complete_record = { param($incident, $boot) Complete-TerminationRecord -IncidentId $incident -NewBootId $boot }
+            gate_present = { Test-Path -LiteralPath (Get-SafeModePath) }
             publish = { param($state, $reason, $boot) Publish-GuardianState -State $state -Reason $reason -BootId $boot }
             write_event = { param($event, $data) Write-GuardianEvent -Path $eventPath -Event $event -Data $data }
         }
-        if ($tail.action -eq "ERROR") { Write-Error "guardian preserved evidence after terminate failure: $eventPath"; return 2 }
+        Write-GuardianEvent -Path $eventPath -Event "guardian_containment" -Data $tail
         Start-Sleep -Seconds $PollSec
         continue
     }
@@ -2158,6 +2245,12 @@ function Invoke-ManufacturedGuardianStagingPredicateTests {
     if (Test-GuardianStagingDefinitionDisabled -Task $null) {
         throw "guardian staging predicate accepted an absent registration"
     }
+    foreach ($unknown in @($null, 0, "", "False")) {
+        $ambiguous = [pscustomobject]@{ Settings = [pscustomobject]@{ Enabled = $unknown } }
+        if (Test-GuardianStagingDefinitionDisabled -Task $ambiguous) {
+            throw "guardian staging predicate treated an unknown value as disabled"
+        }
+    }
     if (Test-GuardianStagingDefinitionDisabled -Task ([pscustomobject]@{ State = "Disabled" })) {
         throw "guardian staging predicate accepted a registration with no settings"
     }
@@ -2363,7 +2456,7 @@ function Invoke-ManufacturedGuardianWatchIterationTests {
         snapshot = { [pscustomobject]@{ closed = $true } }
         termination_recorded = { $false }
     }
-    if ($recovered.action -ne "REFUSE" -or $recovered.reason -ne "guest_recovered_before_termination" -or $recoveryState.calls -ne 2) {
+    if ($recovered.action -ne "REFUSE" -or $recovered.reason -ne "guest_recovered_before_containment" -or $recoveryState.calls -ne 2) {
         throw "guardian watch did not revalidate recovered guest"
     }
     $terminalState = [ordered]@{ calls = 0 }
@@ -2374,36 +2467,71 @@ function Invoke-ManufacturedGuardianWatchIterationTests {
         snapshot = { [pscustomobject]@{ closed = $true } }
         termination_recorded = { $false }
     }
-    if ($proven.action -ne "TERMINATE" -or $terminalState.calls -ne 2) { throw ("guardian watch cannot reach termination only after current evidence action=" + $proven.action + " reason=" + $proven.reason + " calls=" + $terminalState.calls) }
+    if ($proven.action -ne "CONTAIN" -or $terminalState.calls -ne 2) { throw ("guardian watch cannot reach containment only after current evidence action=" + $proven.action + " reason=" + $proven.reason + " calls=" + $terminalState.calls) }
     Write-Output "PASS guardian_watch_heartbeat_checked_before_healthy_publish"
-    Write-Output "PASS guardian_watch_revalidates_guest_recovery_before_termination"
+    Write-Output "PASS guardian_watch_revalidates_guest_recovery_before_containment"
+
+    # Even a missing proof cannot trigger a guest command or count as a failure.
+    $observation = @{ checks = 0; commands = 0 }
+    function Test-GuestDistroRunning { $observation.checks++; return $observation.checks -eq 1 }
+    function Invoke-BoundedProcess {
+        $observation.commands++
+        return @{ completed = $false; exit_code = $null; reason = "timeout"; stdout = "" }
+    }
+    $GuestCommandTimeoutSec = 1
+    $Distro = "Manufactured-Ubuntu"
+    $HeartbeatPath = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+    $pair = Invoke-GuestProbe
+    $boot = Get-GuestBootId
+    if ($observation.commands -ne 0 -or $observation.checks -ne 0 -or
+        (Get-GuestProbeFailureCount -GuestProbe $pair) -ne 0 -or $null -ne $boot) {
+        throw "missing proof caused a guest command or inferred failure"
+    }
+    Write-Output "PASS guardian_missing_proof_never_executes_guest_commands"
 }
 
 function Invoke-ManufacturedGuardianWatchTailTests {
     # Exercise the executable tail rather than merely the decision helper:
     # after a previously proven iteration, any recovered guest must stop the
-    # tail before it writes a gate or attempts targeted termination.
+    # tail before it writes a gate.
     $responsiveGuest = [ordered]@{ probes = @(
         [ordered]@{ name = "guest_process_probe"; result = [ordered]@{ completed = $true; exit_code = 0 } },
         [ordered]@{ name = "guest_boot_identity_probe"; result = [ordered]@{ completed = $true; exit_code = 0 } }
     ) }
-    $mutations = [ordered]@{ gate = 0; terminate = 0; events = @() }
-    $tail = Invoke-GuardianWatchTerminationTail -WatchIteration ([ordered]@{ action = "TERMINATE"; reason = "fixture_prior_evidence" }) -Operations @{
+    $failedGuest = [ordered]@{ probes = @(
+        @{ name = "guest_process_probe"; result = @{ completed = $false; exit_code = $null } },
+        @{ name = "guest_boot_identity_probe"; result = @{ completed = $true; exit_code = 1 } }
+    ) }
+    $mutations = @{ gates = 0; state = ""; boot = "01234567-89ab-4def-8123-456789abcdef" }
+    $iteration = @{ action = "CONTAIN" }
+    $ops = @{
         guest_probe = { $responsiveGuest }
-        get_boot_id = { "01234567-89ab-4def-8123-456789abcdef" }
-        write_safe_mode_gate = ({ param($incident, $boot) $mutations.gate++; @{ incident_id = $incident } }).GetNewClosure()
-        targeted_terminate = ({ param($incident, $boot) $mutations.terminate++; @{ completed = $true } }).GetNewClosure()
-        mirror_safe_mode = { @{ completed = $true; exit_code = 0 } }
-        complete_record = { param($incident, $boot) }
-        publish = { param($state, $reason, $boot) }
-        write_event = ({ param($event, $data) $mutations.events += $event }).GetNewClosure()
+        get_boot_id = { $mutations.boot }
+        get_heartbeat = { @{ stale = $true } }
+        gate_present = { $mutations.gates -gt 0 }
+        write_safe_mode_gate = { param($incident, $boot) $mutations.gates++; @{ incident_id = $incident } }
+        publish = { param($state, $reason, $boot) $mutations.state = $state }
+        write_event = { param($event, $data) }
     }
-    if ($tail.action -ne "REFUSE" -or $tail.reason -ne "guardian_tail_refuses_recovered_guest" -or
-        $mutations.gate -ne 0 -or $mutations.terminate -ne 0 -or
-        @($mutations.events | Where-Object { $_ -eq "guardian_tail_refuses_recovered_guest" }).Count -ne 1) {
-        throw "guardian executable watch tail terminated a recovered guest"
-    }
-    Write-Output "PASS guardian_tail_refuses_recovered_guest_before_targeted_termination"
+    $tail = Invoke-GuardianWatchContainment -WatchIteration $iteration -Operations $ops
+    if ($tail.reason -ne "guardian_tail_refuses_recovered_guest" -or $mutations.gates) { throw "recovered guest was quarantined" }
+    Write-Output "PASS guardian_tail_refuses_recovered_guest"
+    $ops.guest_probe = { $failedGuest }
+    $boot = $mutations.boot
+    $mutations.boot = $null
+    $tail = Invoke-GuardianWatchContainment -WatchIteration $iteration -Operations $ops
+    if ($tail.reason -ne "prior_boot_id_not_proven" -or $mutations.gates -or $mutations.state -ne "BLOCKED") { throw "unknown boot authorized containment" }
+    $mutations.boot = $boot
+    $ops.get_heartbeat = { @{ stale = $false } }
+    $tail = Invoke-GuardianWatchContainment -WatchIteration $iteration -Operations $ops
+    if ($tail.reason -ne "heartbeat_recovered" -or $mutations.gates) { throw "fresh heartbeat was quarantined" }
+    Write-Output "PASS guardian_rechecks_heartbeat_before_writing_gate"
+    $ops.get_heartbeat = { @{ stale = $true } }
+    $tail = Invoke-GuardianWatchContainment -WatchIteration $iteration -Operations $ops
+    if ($tail.action -ne "SAFE_MODE" -or $mutations.state -ne "SAFE_MODE") { throw "missing containment" }
+    $repeat = Invoke-GuardianWatchContainment -WatchIteration $iteration -Operations $ops
+    if ($repeat.action -ne "REFUSE" -or $mutations.gates -ne 1) { throw "duplicate gate" }
+    Write-Output "PASS guardian_contains_once_without_guest_restart"
 }
 
 function Invoke-ManufacturedGuardianPidReuseTests {
@@ -2440,7 +2568,7 @@ function Invoke-ManufacturedGuardianBoundedCallTests {
         throw "an incomplete bounded call was not counted as a failed probe"
     }
     $healthyHost = [ordered]@{ failed = $false; wsl_failed = $false; hcs_failed = $false }
-    $decision = Get-GuardianTerminationDecision -HeartbeatStale $true -GuestProbe $failedGuest -HostProbe $healthyHost -Snapshot ([ordered]@{ closed = $true }) -TerminationRecorded $false
+    $decision = Get-GuardianContainmentDecision -HeartbeatStale $true -GuestProbe $failedGuest -HostProbe $healthyHost -Snapshot ([ordered]@{ closed = $true }) -TerminationRecorded $false
     if ($decision.action -cne "REFUSE") {
         throw ("an incomplete bounded call was treated as a termination gate: " + [string]$decision.action)
     }
@@ -2554,6 +2682,51 @@ function Invoke-ManufacturedGuardianAuthorityTests {
             Remove-Item -Path ("Function:\" + $mock) -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+function Invoke-ManufacturedGuardianUpgradeRollbackTests {
+    # Run production rollback against a private scheduler and private seals.
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString("N"))
+    [IO.Directory]::CreateDirectory($fixture) | Out-Null
+    $GuardianTaskSealPath = Join-Path $fixture "task.json"
+    $state = @{ enabled = $true; blocked = $false; starts = 0; valid = $true }
+    function Assert-GuardianPayloadIdentity { if (-not $state.valid) { throw "payload_changed" } }
+    function Disable-ScheduledTask { param($TaskName,$ErrorAction) if (-not $state.blocked) { $state.enabled = $false } }
+    function Get-ScheduledTask { param($TaskName,$ErrorAction) [pscustomobject]@{ Settings = [pscustomobject]@{ Enabled = $state.enabled } } }
+    function Export-ScheduledTask { param($TaskName,$ErrorAction) return "<Enabled>$($state.enabled)</Enabled>" }
+    function Start-ScheduledTask { param($TaskName,$ErrorAction) $state.starts++ }
+    function Unregister-ScheduledTask { param($TaskName,$Confirm,$ErrorAction) $state.enabled = $null }
+    function Register-ScheduledTask { param($TaskName,$Xml,[switch]$Force) $state.enabled = $Xml -ceq "<Enabled>True</Enabled>" }
+    try {
+        $tx = [ordered]@{
+            prior_payload_swap = $false; prior_task_enabled = $true; prior_watch_instance_stopped = $true
+            task_may_be_modified = $false; task_seal_may_be_modified = $false
+            payload_may_be_modified = $false; config_may_be_modified = $false
+            had_task = $true; had_task_seal = $true; owned_task_xml_fingerprint = $null
+            task_snapshot_path = Join-Path $fixture "task.xml"
+            task_seal_snapshot_path = Join-Path $fixture "rollback.json"
+        }
+        Write-GuardianTaskSeal -Xml (Export-ScheduledTask) -Phase "active"
+        Protect-GuardianUpgradeRollback -Transaction $tx
+        Rollback-GuardianInstallTransaction -Transaction $tx
+        if ($state.starts -ne 1 -or -not $state.enabled) { throw "unchanged sealed watch did not resume" }
+        $state.valid = $false
+        $reason = ""
+        try { Rollback-GuardianInstallTransaction -Transaction $tx } catch { $reason = $_.Exception.Message }
+        if ($state.starts -ne 1 -or $reason -notlike "*payload_changed*") { throw "unverified watch resumed" }
+        $tx.prior_payload_swap = $true
+        $state.blocked = $true
+        $reason = ""
+        try { Protect-GuardianUpgradeRollback -Transaction $tx } catch { $reason = $_.Exception.Message }
+        if ($reason -cne "guardian_prior_task_disable_unproven") { throw "ineffective disable permitted upgrade" }
+        $state.blocked = $false
+        Protect-GuardianUpgradeRollback -Transaction $tx
+        Set-GuardianOwnedTaskMutation -Transaction $tx -Xml (Export-ScheduledTask) -Phase "staging_disabled"
+        Rollback-GuardianInstallTransaction -Transaction $tx
+        Assert-GuardianTaskXmlSeal
+        if ($state.starts -ne 1 -or $state.enabled -ne $false) { throw "rollback revived a superseded watch" }
+        Write-Output "PASS guardian_upgrade_rollback_keeps_legacy_watch_disabled"
+    } finally { [IO.Directory]::Delete($fixture, $true) }
 }
 
 function Invoke-ManufacturedGuardianRegistrationRollbackTests {
@@ -2901,11 +3074,7 @@ switch ($Action) {
             throw "guardian boot probe event payload was not flat and sanitized"
         }
         Write-Output "PASS guardian_boot_probe_event_payload_is_flat"
-        $guardianWslPrefix = Get-GuardianWslCommandPrefix
-        if ($guardianWslPrefix -cne ("-d " + $Distro + " -u root --")) {
-            throw "guardian WSL command prefix must preserve the validated distro name without quotes"
-        }
-        Write-Output "PASS guardian_wsl_arguments_are_scheduler_safe"
+        Test-GuardianFrame
         $hcsStatusCases = @(
             @{ name = "serialized_running_enum"; status = 4; expected = $true },
             @{ name = "running_name"; status = "Running"; expected = $true },
@@ -2962,13 +3131,13 @@ switch ($Action) {
             @{ name = "guardian_refuses_when_guest_probe_is_responsive"; heartbeat = $true; guest = $responsiveGuest; host = $failedHost; snapshot = $closedSnapshot; recorded = $false; action = "REFUSE" },
             @{ name = "guardian_refuses_when_host_probe_is_healthy"; heartbeat = $true; guest = $failedGuest; host = $healthyHost; snapshot = $closedSnapshot; recorded = $false; action = "REFUSE" },
             @{ name = "guardian_refuses_when_snapshot_is_open"; heartbeat = $true; guest = $failedGuest; host = $failedHost; snapshot = $openSnapshot; recorded = $false; action = "REFUSE" },
-            @{ name = "guardian_terminates_only_after_all_gates"; heartbeat = $true; guest = $failedGuest; host = $failedHost; snapshot = $closedSnapshot; recorded = $false; action = "TERMINATE" },
+            @{ name = "guardian_contains_only_after_all_gates"; heartbeat = $true; guest = $failedGuest; host = $failedHost; snapshot = $closedSnapshot; recorded = $false; action = "CONTAIN" },
             @{ name = "guardian_refuses_duplicate_termination"; heartbeat = $true; guest = $failedGuest; host = $failedHost; snapshot = $closedSnapshot; recorded = $true; action = "REFUSE" },
             @{ name = "one_timeout_or_single_guest_probe_refuses_termination"; heartbeat = $true; guest = $oneFailedGuest; host = $failedHost; snapshot = $closedSnapshot; recorded = $false; action = "REFUSE" },
             @{ name = "guardian_requires_two_distinct_guest_failures_and_dual_host_corroboration"; heartbeat = $true; guest = $failedGuest; host = $partiallyFailedHost; snapshot = $closedSnapshot; recorded = $false; action = "REFUSE" }
         )
         foreach ($case in $cases) {
-            $decision = Get-GuardianTerminationDecision -HeartbeatStale $case.heartbeat -GuestProbe $case.guest -HostProbe $case.host -Snapshot $case.snapshot -TerminationRecorded $case.recorded
+            $decision = Get-GuardianContainmentDecision -HeartbeatStale $case.heartbeat -GuestProbe $case.guest -HostProbe $case.host -Snapshot $case.snapshot -TerminationRecorded $case.recorded
             if ($decision.action -cne $case.action) { throw ("manufactured guardian decision failed: " + $case.name) }
             Write-Output ("PASS " + $case.name)
         }
@@ -3078,6 +3247,7 @@ switch ($Action) {
         Invoke-ManufacturedGuardianInstallTests
         Invoke-ManufacturedGuardianWatchInstanceLifecycleTests
         Invoke-ManufacturedGuardianPayloadIdentityTests
+        Invoke-ManufacturedGuardianUpgradeRollbackTests
         Invoke-ManufacturedGuardianRegistrationRollbackTests
         Invoke-ManufacturedGuardianActivationStagingTests
         $stagedTaskArguments = Get-SealedGuardianTaskArguments
@@ -3113,10 +3283,6 @@ switch ($Action) {
         }
         Write-Output "PASS guardian_task_action_uses_the_windowless_launcher"
         Write-Output "PASS guardian_task_arguments_seal_distro_timeout_and_artifact_policy"
-        Write-Output "PASS guardian_terminates_exactly_once_and_enters_safe_mode"
-        Write-Output "PASS host_safe_mode_gate_survives_guardian_and_guest_restart"
-        Write-Output "PASS guardian_never_uses_wsl_shutdown_or_host_restart"
-        Write-Output "PASS guardian_only_terminates_the_sealed_distro_after_all_gates"
         Write-Output "PASS guardian_timeout_cleanup_is_bounded"
         Write-Output "PASS disabled_guardian_task_never_mutates_wsl_or_disk_at_logon"
         Write-Output "PASS guardian_activation_is_explicit_and_staging_remains_disabled"

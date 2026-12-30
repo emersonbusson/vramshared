@@ -592,7 +592,7 @@ const STRESS_MEMORY_HIGH_NUM: u64 = 3;
 const STRESS_MEMORY_HIGH_DEN: u64 = 4;
 
 impl SystemStressEnvironment {
-    pub(super) fn new(opts: &super::StressOptions) -> Self {
+    pub(super) fn new(opts: &super::StressOptions) -> Result<Self, String> {
         let progress = crate::operation_progress::OperationProgressGuard::start(
             crate::operation_progress::OperationKind::StressTest,
             "stress_ramp",
@@ -601,15 +601,26 @@ impl SystemStressEnvironment {
         let cg = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let (isolated_cgroup_dir, orig_cgroup_dir) =
             enter_isolated_stress_cgroup(&cg, Path::new("/sys/fs/cgroup"), std::process::id());
-        if let (Some(leaf), Some(max_mb)) = (isolated_cgroup_dir.as_deref(), opts.memory_max_mb) {
-            let _ = apply_stress_cgroup_memory_limits(leaf, max_mb);
-        }
-        Self {
+        let env = Self {
             progress,
             isolated_cgroup_dir,
             orig_cgroup_dir,
-        }
+        };
+        require_stress_memory_limit(env.isolated_cgroup_dir.as_deref(), opts.memory_max_mb)?;
+        Ok(env)
     }
+}
+
+pub(super) fn require_stress_memory_limit(
+    leaf: Option<&Path>,
+    max_mb: Option<u64>,
+) -> Result<(), String> {
+    if let Some(limit) = max_mb
+        && !leaf.is_some_and(|dir| apply_stress_cgroup_memory_limits(dir, limit))
+    {
+        return Err("cannot enforce --memory-max-mb in an isolated stress cgroup".into());
+    }
+    Ok(())
 }
 
 pub(super) fn apply_stress_cgroup_memory_limits(leaf_dir: &Path, max_mb: u64) -> bool {
@@ -638,30 +649,34 @@ pub(super) fn enter_isolated_stress_cgroup(
     sys_cgroup_root: &Path,
     pid: u32,
 ) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
-    let target_rel = cgroup_contents
+    let Some(rel) = cgroup_contents
         .lines()
         .find_map(|line| line.strip_prefix("0::/"))
-        .map(str::trim)
-        .filter(|rel| !rel.is_empty());
-    let orig_dir = match target_rel {
-        Some(rel) => sys_cgroup_root.join(rel),
-        None => sys_cgroup_root.to_path_buf(),
+    else {
+        return (None, None);
     };
-    let orig_opt = orig_dir.exists().then_some(orig_dir);
+    if rel.split('/').any(|part| matches!(part, "." | "..")) || rel.starts_with('/') {
+        return (None, None);
+    }
+    let orig_dir = sys_cgroup_root.join(rel);
+    if !orig_dir.is_dir() {
+        return (None, None);
+    }
     let parent = if sys_cgroup_root.join("ramshared.slice").exists() {
         sys_cgroup_root.join("ramshared.slice")
     } else {
         sys_cgroup_root.to_path_buf()
     };
     let leaf = parent.join(format!("ramshared-stress-{pid}"));
-    if fs::create_dir_all(&leaf).is_ok()
-        && fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")).is_ok()
-    {
-        (Some(leaf), orig_opt)
-    } else {
-        let _ = fs::remove_dir(&leaf);
-        (None, orig_opt)
+    // A reused PID does not grant ownership of an existing cgroup.
+    if fs::create_dir(&leaf).is_err() {
+        return (None, None);
     }
+    if fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")).is_err() {
+        let _ = fs::remove_dir(&leaf);
+        return (None, None);
+    }
+    (Some(leaf), Some(orig_dir))
 }
 
 pub(super) fn leave_isolated_stress_cgroup(
@@ -669,13 +684,11 @@ pub(super) fn leave_isolated_stress_cgroup(
     orig_dir: Option<&Path>,
     pid: u32,
 ) {
-    if let Some(orig) = orig_dir {
-        let _ = fs::write(orig.join("cgroup.procs"), format!("{pid}\n"));
-    }
-    if let Some(leaf) = isolated_dir
-        && fs::remove_dir(leaf).is_err()
+    if let (Some(leaf), Some(orig)) = (isolated_dir, orig_dir)
+        && fs::write(orig.join("cgroup.procs"), format!("{pid}\n")).is_ok()
     {
-        let _ = fs::remove_dir_all(leaf);
+        // cgroupfs removes its control files on rmdir. Never recurse into a foreign subtree.
+        let _ = fs::remove_dir(leaf);
     }
 }
 
@@ -704,52 +717,9 @@ pub(super) fn reclaim_cgroup_dir_bytes(cgroup_dir: &Path, total_bytes: usize) ->
     wrote_any
 }
 
-pub(super) fn reclaim_leaf_with_retry(
-    isolated_dir: Option<&Path>,
-    cgroup_contents: &str,
-    sys_cgroup_root: &Path,
-    bytes: usize,
-) -> bool {
-    if let Some(leaf) = isolated_dir {
-        let ok = reclaim_cgroup_dir_bytes(leaf, bytes);
-        if fs::read_to_string(leaf.join("memory.current"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .is_some_and(|cur| cur > 4 * 1024 * 1024)
-        {
-            let _ = reclaim_cgroup_dir_bytes(leaf, bytes);
-        }
-        ok
-    } else {
-        reclaim_cgroup_bytes(cgroup_contents, sys_cgroup_root, bytes)
-    }
-}
-
-pub(super) fn reclaim_cgroup_bytes(
-    cgroup_contents: &str,
-    sys_cgroup_root: &Path,
-    total_bytes: usize,
-) -> bool {
-    if total_bytes == 0 {
-        return false;
-    }
-    let target_rel = cgroup_contents
-        .lines()
-        .find_map(|line| line.strip_prefix("0::/"))
-        .map(str::trim)
-        .filter(|rel| !rel.is_empty());
-    let dir = match target_rel {
-        Some(rel) => {
-            let candidate = sys_cgroup_root.join(rel);
-            if candidate.join("memory.reclaim").exists() {
-                candidate
-            } else {
-                sys_cgroup_root.to_path_buf()
-            }
-        }
-        None => sys_cgroup_root.to_path_buf(),
-    };
-    reclaim_cgroup_dir_bytes(&dir, total_bytes)
+pub(super) fn reclaim_stress_leaf(isolated_dir: Option<&Path>, bytes: usize) -> bool {
+    // Never reclaim the caller's shared cgroup or the root when isolation is unavailable.
+    isolated_dir.is_some_and(|leaf| reclaim_cgroup_dir_bytes(leaf, bytes))
 }
 
 pub(super) fn is_cache_startup_pending(

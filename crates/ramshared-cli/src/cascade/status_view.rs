@@ -333,7 +333,7 @@ pub fn status(as_json: bool) -> Result<(), CascadeError> {
             );
         }
         eprintln!(
-            "  action: capture evidence, run `wsl --terminate {}`, then ramshared down/up",
+            "  action: save work in {}, preserve the backend and inspect kernel swap errors",
             sealed_distro_or_unknown()
         );
     }

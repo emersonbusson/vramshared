@@ -28,7 +28,9 @@ use crate::operation_progress::{OperationProgressGuard, ProgressUpdate};
 
 const ENABLE_ORDER: [&str; 3] = [HOST_GATE_UNIT, SUPERVISOR_UNIT, CASCADE_UNIT];
 const DISABLE_ORDER: [&str; 3] = [CASCADE_UNIT, SUPERVISOR_UNIT, HOST_GATE_UNIT];
-const FULL_ACTIVATE_ORDER: [&str; 4] = [HEALTH_UNIT, HOST_GATE_UNIT, SUPERVISOR_UNIT, CASCADE_UNIT];
+// Pressure supervision is independent of the optional tier. A gate
+// refusal must leave both protective services running.
+const FULL_ACTIVATE_ORDER: [&str; 4] = [HEALTH_UNIT, SUPERVISOR_UNIT, HOST_GATE_UNIT, CASCADE_UNIT];
 const INSTALL_TOTAL_STEPS: u32 = 4;
 const PHASE_VERIFY_RELEASE: &str = "verify_release";
 const PHASE_QUIESCE_RUNTIME: &str = "quiesce_runtime";
@@ -588,7 +590,16 @@ pub(super) fn finish_upgrade_lifecycle<T>(
                 lifecycle.ensure_recommended_config(stdout);
                 activate_installed_units(lifecycle, false)
             } else if no_activate {
-                ActivationOutcome::Off
+                // Restore only previously running observers. A disabled
+                // cascade must not silence the heartbeat during an upgrade.
+                restore_runtime(
+                    &UpgradeQuiescenceState {
+                        was_active: false,
+                        was_host_gate_active: false,
+                        ..*quiescence
+                    },
+                    lifecycle,
+                )
             } else {
                 restore_runtime(quiescence, lifecycle)
             };
@@ -624,8 +635,8 @@ fn restore_runtime(
     }
     let units = [
         (HEALTH_UNIT, state.was_health_active),
-        (HOST_GATE_UNIT, state.was_host_gate_active),
         (SUPERVISOR_UNIT, state.was_supervisor_active),
+        (HOST_GATE_UNIT, state.was_host_gate_active),
     ];
     for (unit, was_active) in units {
         if was_active && let Err(err) = lifecycle.start_unit(unit) {

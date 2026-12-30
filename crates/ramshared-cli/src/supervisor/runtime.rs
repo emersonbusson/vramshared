@@ -8,16 +8,48 @@
 
 use super::*;
 
+fn memory_bytes(text: &str, field: &str) -> Option<u64> {
+    let mut rows = text.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key == field).then_some(value)
+    });
+    let mut parts = rows.next()?.split_ascii_whitespace();
+    let bytes = parts.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+    (parts.next() == Some("kB") && parts.next().is_none() && rows.next().is_none()).then_some(bytes)
+}
+
 pub(super) fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
-    let value = |name: &str| {
-        text.lines().find_map(|line| {
-            let (key, rest) = line.split_once(':')?;
-            (key == name)
-                .then(|| rest.split_whitespace().next()?.parse::<u64>().ok())
-                .flatten()
-        })
-    };
-    Some((value("MemTotal")? * 1024, value("MemAvailable")? * 1024))
+    let total = memory_bytes(text, "MemTotal")?;
+    let available = memory_bytes(text, "MemAvailable")?;
+    (total != 0 && available <= total).then_some((total, available))
+}
+
+pub(super) fn verify_launch_sample(mem: &str, psi: &str) -> Result<(), String> {
+    let (total, available) = parse_meminfo(mem).ok_or("invalid guest memory sample")?;
+    let swap = memory_bytes(mem, "SwapTotal").ok_or("missing swap capacity")?;
+    let free = memory_bytes(mem, "SwapFree").ok_or("missing swap headroom")?;
+    let full = parse_psi_full_avg10(psi).ok_or("missing guest pressure")?;
+    if available < memory_policy::control_reserve_bytes(total)
+        || full >= 10.0
+        || free > swap
+        || (swap > 0 && free == 0)
+    {
+        return Err("guest pressure changed during admission, retry after recovery".into());
+    }
+    Ok(())
+}
+
+/// Recheck local pressure at the process boundary. The authorized ledger
+/// and boot lease can still be fresh while other workloads consume RAM.
+pub(crate) fn verify_guest_launch() -> Result<(), String> {
+    let start = Instant::now();
+    let mem = fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
+    let psi = fs::read_to_string("/proc/pressure/memory").map_err(|e| e.to_string())?;
+    verify_launch_sample(&mem, &psi)?;
+    if start.elapsed() >= Duration::from_millis(SAMPLE_DELAY_GUARDED_MS) {
+        return Err("guest pressure sample expired before launch".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_psi_full_avg10(text: &str) -> Option<f64> {

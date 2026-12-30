@@ -12,7 +12,7 @@
 
 mod poller;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 pub(in crate::monitor) use poller::HostWddmGpuPoller;
@@ -97,20 +97,59 @@ pub(super) struct HostDxgiIdentity {
     pub(super) hardware_ids: Option<HostGpuHardwareIds>,
 }
 
-/// Point-in-time read-only Windows host WDDM VRAM and busiest-engine snapshot.
+/// One active Windows host GPU process observed via read-only WDDM PDH counters (`design contract`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::monitor) struct HostWddmGpuProcess {
+    pub(in crate::monitor) pid: u32,
+    pub(in crate::monitor) name: Option<String>,
+    pub(in crate::monitor) engine_kind: String,
+    pub(in crate::monitor) busy_pct: u8,
+}
+
+/// Point-in-time read-only Windows host WDDM VRAM, busiest-engine, and active GPU process snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::monitor) struct HostWddmGpuSample {
+    pub(super) luid_token: String,
+    pub(super) vmmem_bytes: Option<u64>,
     pub(in crate::monitor) dedicated_used_bytes: u64,
     pub(in crate::monitor) shared_used_bytes: u64,
     pub(in crate::monitor) busy_pct: u8,
     pub(in crate::monitor) engine_kind: String,
     pub(in crate::monitor) hardware_ids: Option<HostGpuHardwareIds>,
+    pub(in crate::monitor) processes: Vec<HostWddmGpuProcess>,
+    pub(super) charts: BTreeMap<&'static str, VecDeque<u64>>,
     pub(in crate::monitor) observed_at: Instant,
 }
 
 impl HostWddmGpuSample {
+    pub(super) fn matches_adapter(&self, adapter: &ramshared_vram::GpuAdapterIdentity) -> bool {
+        let Some((hi, lo)) = adapter.luid.as_deref().and_then(|l| l.split_once(':')) else {
+            return false;
+        };
+        let Some(index) = adapter.wddm_physical_adapter_index() else {
+            return false;
+        };
+        self.luid_token
+            .eq_ignore_ascii_case(&format!("luid_0x{hi}_0x{lo}_phys_{index}"))
+    }
+
+    // Append once per successful poll. Missing counters break continuity.
+    fn inherit_charts(&mut self, previous: &Self) {
+        if previous.luid_token != self.luid_token || !previous.is_fresh_at(self.observed_at) {
+            return;
+        }
+        for (name, values) in &mut self.charts {
+            if let Some(history) = previous.charts.get(name) {
+                for value in history.iter().rev().take(31) {
+                    values.push_front(*value);
+                }
+            }
+        }
+    }
+
     pub(in crate::monitor) fn is_fresh_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.observed_at) <= HOST_WDDM_MAX_AGE
+        now.checked_duration_since(self.observed_at)
+            .is_some_and(|age| age <= HOST_WDDM_MAX_AGE)
     }
 }
 
@@ -206,10 +245,11 @@ fn parse_hex_u32(raw: &str) -> Option<u32> {
 }
 
 /// Pure, locale-invariant parser for combined Windows WDDM counter lines
-/// (`PATH|FLOAT_INVARIANT`) scoped to one exact `luid_token`.
+/// (`PATH|FLOAT_INVARIANT`) plus optional order-independent `PROC|<pid>|<name>`
+/// rows scoped to one exact `luid_token` (`design contract`, Audit H5/L2).
 ///
-/// Aggregates per-PID `\GPU Engine(..._engtype_<kind>)\Utilization Percentage`
-/// into per-engine totals (clamped `0..=100%`) and selects the busiest engine.
+/// Aggregates per-PID `\GPU Engine(pid_<N>_..._engtype_<kind>)\Utilization Percentage`
+/// into per-engine totals (clamped `0..=100%`) and top-4 active GPU processes.
 pub(super) fn parse_host_wddm_gpu_lines(
     raw: &[u8],
     luid_token: &str,
@@ -220,13 +260,40 @@ pub(super) fn parse_host_wddm_gpu_lines(
     }
     let text = std::str::from_utf8(raw).ok()?;
     let token_lc = luid_token.to_ascii_lowercase();
+    let mut vmmem_bytes = None;
     let mut dedicated: Option<u64> = None;
     let mut shared: u64 = 0;
     let mut engines: BTreeMap<String, f64> = BTreeMap::new();
+    let mut pid_engines: BTreeMap<(u32, String), f64> = BTreeMap::new();
+    let mut proc_names: BTreeMap<u32, String> = BTreeMap::new();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("VMMEM|") {
+            if vmmem_bytes.replace(value.parse().ok()?).is_some() {
+                return None;
+            }
+            continue;
+        }
+        // Dispatch `PROC|<pid>|<name>` strictly before float counter parsing (Audit H5).
+        if let Some(rest) = line.strip_prefix("PROC|") {
+            let (pid_str, name_raw) = rest.split_once('|')?;
+            let pid = pid_str.trim().parse::<u32>().ok()?;
+            if pid == 0 {
+                return None;
+            }
+            let clean: String = name_raw
+                .trim()
+                .chars()
+                .filter(|c| !matches!(c, '|' | '\r' | '\n'))
+                .take(40)
+                .collect();
+            if !clean.is_empty() {
+                proc_names.insert(pid, clean);
+            }
             continue;
         }
         let (path, val_str) = line.rsplit_once('|')?;
@@ -235,48 +302,111 @@ pub(super) fn parse_host_wddm_gpu_lines(
             return None;
         }
         let path_lc = path.trim().to_ascii_lowercase();
-        if !path_lc.contains(&token_lc) {
+        if !path_lc.match_indices(&token_lc).any(|(pos, _)| {
+            let before = &path_lc[..pos];
+            let after = &path_lc[pos + token_lc.len()..];
+            (before.ends_with('(') || before.ends_with('_'))
+                && (after.starts_with(')') || after.starts_with("_eng_"))
+        }) {
             continue;
         }
         if path_lc.ends_with("\\dedicated usage") {
-            dedicated = Some(val.round() as u64);
+            if val >= u64::MAX as f64 || dedicated.replace(val.round() as u64).is_some() {
+                return None;
+            }
         } else if path_lc.ends_with("\\shared usage") {
             shared = val.round() as u64;
         } else if path_lc.ends_with("\\utilization percentage") {
-            let kind = extract_engine_kind(&path_lc).unwrap_or_else(|| "3D".to_string());
-            let entry = engines.entry(kind).or_insert(0.0);
+            let Some(kind) = extract_engine_kind(&path_lc) else {
+                continue;
+            };
+            let entry = engines.entry(kind.clone()).or_insert(0.0);
             *entry += val;
+            if let Some(pid) = extract_pid(&path_lc) {
+                let p_entry = pid_engines.entry((pid, kind)).or_insert(0.0);
+                *p_entry += val;
+            }
         }
     }
 
     let dedicated_used_bytes = dedicated?;
+    let charts = [
+        "3D",
+        "Copy",
+        "High Priority Compute",
+        "Compute 0",
+        "Compute 1",
+        "Compute",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        let pct = engines.get(name)?.round().min(100.0) as u64;
+        Some((name, VecDeque::from([pct])))
+    })
+    .collect();
     let (engine_kind, busy_pct) = engines
         .into_iter()
         .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
         .map(|(kind, pct)| (kind, pct.round().clamp(0.0, 100.0) as u8))
-        .unwrap_or_else(|| ("3D".to_string(), 0));
+        .unwrap_or_default();
+
+    let mut processes: Vec<HostWddmGpuProcess> = pid_engines
+        .into_iter()
+        .filter_map(|((pid, kind), pct)| {
+            let rounded = pct.round().clamp(0.0, 100.0) as u8;
+            (rounded > 0).then(|| HostWddmGpuProcess {
+                pid,
+                name: proc_names.get(&pid).cloned(),
+                engine_kind: kind,
+                busy_pct: rounded,
+            })
+        })
+        .collect();
+    // Deterministic ordering: highest busy_pct first, then lowest pid, then engine_kind (Audit L2).
+    processes.sort_by(|a, b| {
+        b.busy_pct
+            .cmp(&a.busy_pct)
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.engine_kind.cmp(&b.engine_kind))
+    });
+    processes.truncate(4);
 
     Some(HostWddmGpuSample {
+        luid_token: token_lc,
+        vmmem_bytes,
+        charts,
         dedicated_used_bytes,
         shared_used_bytes: shared,
         busy_pct,
         engine_kind,
         hardware_ids: None,
+        processes,
         observed_at,
     })
+}
+
+fn extract_pid(path_lc: &str) -> Option<u32> {
+    let idx = path_lc.find("pid_")?;
+    let rest = &path_lc[idx + "pid_".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let pid = digits.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
 }
 
 fn extract_engine_kind(path_lc: &str) -> Option<String> {
     let idx = path_lc.find("engtype_")?;
     let rest = &path_lc[idx + "engtype_".len()..];
     let end = rest.find(')').unwrap_or(rest.len());
-    let raw = rest[..end].trim();
+    let raw = rest[..end].split('#').next()?.trim();
     if raw.is_empty() {
         return None;
     }
     Some(match raw {
         "3d" => "3D".to_string(),
         "copy" => "Copy".to_string(),
+        "high priority compute" => "High Priority Compute".to_string(),
+        "compute 0" => "Compute 0".to_string(),
+        "compute 1" => "Compute 1".to_string(),
         "compute" => "Compute".to_string(),
         "videodecode" => "VideoDecode".to_string(),
         "videoencode" => "VideoEncode".to_string(),
@@ -290,6 +420,31 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn compute_history_is_bounded_and_resets_after_a_gap() {
+        let now = Instant::now();
+        let sample = |pct, at| {
+            let raw = format!(
+                r"\gpu adapter memory(luid_a_phys_0)\dedicated usage|1
+\gpu engine(pid_1_luid_a_phys_0_eng_2_engtype_compute 0)\utilization percentage|{pct}"
+            );
+            parse_host_wddm_gpu_lines(raw.as_bytes(), "luid_a_phys_0", at).unwrap()
+        };
+        let mut previous = sample(0, now);
+        for pct in 1..=40 {
+            let mut next = sample(pct, now);
+            next.inherit_charts(&previous);
+            previous = next;
+        }
+        assert_eq!(
+            previous.charts["Compute 0"],
+            (9..=40).collect::<VecDeque<_>>()
+        );
+        let mut resumed = sample(3, now + HOST_WDDM_MAX_AGE + Duration::from_secs(1));
+        resumed.inherit_charts(&previous);
+        assert_eq!(resumed.charts["Compute 0"], [3]);
+    }
 
     #[test]
     fn parses_host_luid_and_wddm_vram_plus_engine_busy_and_refuses_bad_input() {
@@ -340,22 +495,67 @@ mod tests {
         assert!(parse_host_luid_for_adapter(b"malformed", 2_130_460_672, "GPU").is_none());
 
         let now = Instant::now();
-        let raw = b"\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\dedicated usage|758284288\r\n\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\shared usage|292294656\r\n\\\\host\\gpu engine(pid_1376_luid_0x00000000_0x000110a0_phys_0_eng_0_engtype_3d)\\utilization percentage|1.4\r\n\\\\host\\gpu engine(pid_22360_luid_0x00000000_0x000110a0_phys_0_eng_0_engtype_3d)\\utilization percentage|2.2\r\n\\\\host\\gpu engine(pid_999_luid_0x00000000_0x000110a0_phys_0_eng_1_engtype_compute)\\utilization percentage|18.6\r\n\\\\host\\gpu engine(pid_1000_luid_0x00000000_0x000110a0_phys_0_eng_2_engtype_copy)\\utilization percentage|1.0\r\n\\\\host\\gpu engine(pid_1001_luid_0x00000000_0x000110a0_phys_0_eng_3_engtype_videodecode)\\utilization percentage|0.5\r\n\\\\host\\gpu engine(pid_1002_luid_0x00000000_0x000110a0_phys_0_eng_4_engtype_videoencode)\\utilization percentage|0.2\r\n\\\\host\\gpu engine(pid_1003_luid_0x00000000_0x000110a0_phys_0_eng_5_engtype_videoprocessing)\\utilization percentage|0.1\r\n\\\\host\\gpu engine(pid_1004_luid_0x00000000_0x000110a0_phys_0_eng_6_engtype_custom)\\utilization percentage|0.1\r\n";
+        let raw = b"PROC|999|vmmemWSL\r\n\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\dedicated usage|758284288\r\n\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\shared usage|292294656\r\n\\\\host\\gpu engine(pid_1376_luid_0x00000000_0x000110a0_phys_0_eng_0_engtype_3d)\\utilization percentage|1.4\r\n\\\\host\\gpu engine(pid_22360_luid_0x00000000_0x000110a0_phys_0_eng_0_engtype_3d)\\utilization percentage|2.2\r\n\\\\host\\gpu engine(pid_999_luid_0x00000000_0x000110a0_phys_0_eng_1_engtype_compute)\\utilization percentage|18.6\r\n\\\\host\\gpu engine(pid_1000_luid_0x00000000_0x000110a0_phys_0_eng_2_engtype_copy)\\utilization percentage|1.0\r\n\\\\host\\gpu engine(pid_1001_luid_0x00000000_0x000110a0_phys_0_eng_3_engtype_videodecode)\\utilization percentage|0.5\r\n\\\\host\\gpu engine(pid_1002_luid_0x00000000_0x000110a0_phys_0_eng_4_engtype_videoencode)\\utilization percentage|0.2\r\n\\\\host\\gpu engine(pid_1003_luid_0x00000000_0x000110a0_phys_0_eng_5_engtype_videoprocessing)\\utilization percentage|0.1\r\n\\\\host\\gpu engine(pid_1004_luid_0x00000000_0x000110a0_phys_0_eng_6_engtype_custom)\\utilization percentage|0.1\r\nPROC|22360|dwm\r\n";
         let sample = parse_host_wddm_gpu_lines(raw, "luid_0x00000000_0x000110a0_phys_0", now)
             .expect("valid WDDM sample");
         assert_eq!(sample.dedicated_used_bytes, 758_284_288);
         assert_eq!(sample.shared_used_bytes, 292_294_656);
         assert_eq!(sample.engine_kind, "Compute");
         assert_eq!(sample.busy_pct, 19);
+        assert_eq!(sample.processes.len(), 4);
+        assert_eq!(
+            sample.processes[0],
+            HostWddmGpuProcess {
+                pid: 999,
+                name: Some("vmmemWSL".to_string()),
+                engine_kind: "Compute".to_string(),
+                busy_pct: 19,
+            }
+        );
+        assert_eq!(
+            sample.processes[1],
+            HostWddmGpuProcess {
+                pid: 22360,
+                name: Some("dwm".to_string()),
+                engine_kind: "3D".to_string(),
+                busy_pct: 2,
+            }
+        );
         assert!(sample.is_fresh_at(now + Duration::from_secs(5)));
         assert!(!sample.is_fresh_at(now + HOST_WDDM_MAX_AGE + Duration::from_secs(1)));
 
-        // Dedicated-only row defaults engine_kind to "3D" and busy_pct to 0.
+        // Malformed PROC lines (non-numeric PID, zero PID, missing separator) fail closed (#13).
+        assert!(
+            parse_host_wddm_gpu_lines(
+                b"PROC|0|bad\n\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\dedicated usage|1048576\n",
+                "luid_0x00000000_0x000110a0_phys_0",
+                now
+            )
+            .is_none()
+        );
+        assert!(
+            parse_host_wddm_gpu_lines(
+                b"PROC|abc|bad\n\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\dedicated usage|1048576\n",
+                "luid_0x00000000_0x000110a0_phys_0",
+                now
+            )
+            .is_none()
+        );
+        assert!(
+            parse_host_wddm_gpu_lines(
+                b"PROC|123\n\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\dedicated usage|1048576\n",
+                "luid_0x00000000_0x000110a0_phys_0",
+                now
+            )
+            .is_none()
+        );
+
+        // Dedicated usage alone does not establish an idle engine.
         let ded_only =
             b"\\\\host\\gpu adapter memory(luid_0x00000000_0x000110a0_phys_0)\\dedicated usage|1048576\n";
         let idle = parse_host_wddm_gpu_lines(ded_only, "luid_0x00000000_0x000110a0_phys_0", now)
             .expect("dedicated-only sample");
-        assert_eq!(idle.engine_kind, "3D");
+        assert!(idle.engine_kind.is_empty());
         assert_eq!(idle.busy_pct, 0);
 
         // Adverse parser controls: negative, NaN, wrong LUID, empty, missing dedicated.

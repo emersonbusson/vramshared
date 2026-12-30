@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use ramshared_vram::device_codec::{PAGE_BYTES, PageDecodeStatus};
+use ramshared_vram::device_codec::{MAX_BATCH_PAGES, PAGE_BYTES, PageDecodeStatus};
 use ramshared_vram::slab_pool::VramSlabTicket;
 use ramshared_vram::{
     CodecId, CodecStatus, GpuBudgetSnapshot, GpuCacheCodec, VramMemory, VramOutputReservation,
@@ -175,6 +175,8 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             drop(host_metadata_guard.take());
             0
         };
+        let scratch_pages = usize::from(device_codec_reservation > 0) * MAX_BATCH_PAGES;
+        let slab_page_scratch = vec![[0u8; PAGE_BYTES]; scratch_pages];
         Self {
             provider,
             config,
@@ -189,6 +191,7 @@ impl<'p, P: VramProvider + 'p> GpuCacheWorker<'p, P> {
             slab_bridge,
             slab_pages: std::collections::BTreeMap::new(),
             slab_frame_pages: std::collections::BTreeSet::new(),
+            slab_page_scratch,
             host_metadata_guard,
             device_codec_reservation,
         }

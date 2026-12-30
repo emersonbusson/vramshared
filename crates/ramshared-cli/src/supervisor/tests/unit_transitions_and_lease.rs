@@ -163,3 +163,71 @@ fn unit_invocation_id_parser_and_query_reject_invalid_systemd_responses() {
             .contains("bounded systemd identity query failed")
     );
 }
+
+#[test]
+fn saturation_replay_preserves_sessions_across_observation_gaps() {
+    let mut supervisor = Supervisor::default();
+    for (available_mib, psi, delay) in [
+        (148, 13.23, 1_000),
+        (121, 44.72, 142_153),
+        (192, 36.38, 92_038),
+    ] {
+        let decision = supervisor.observe(PressureSample {
+            memory_available_bytes: available_mib * 1024 * 1024,
+            control_reserve_bytes: memory_policy::control_reserve_bytes(12_249_792 * 1024),
+            psi_full_avg10: psi,
+            sample_delay_ms: delay,
+        });
+        assert_eq!(decision.state, SupervisorState::Emergency);
+        assert_eq!(decision.actions, [SupervisorAction::CloseAdmission]);
+        assert_eq!(decision.cache_recovery_samples, 0);
+    }
+    for _ in 0..59 {
+        assert_eq!(
+            supervisor.observe(sample(6, 3, 0.0, 1_000)).state,
+            SupervisorState::Guarded
+        );
+    }
+    assert_eq!(
+        supervisor.observe(sample(6, 3, 0.0, 1_000)).state,
+        SupervisorState::Healthy
+    );
+}
+
+#[test]
+fn off_probe_resumes_after_emergency_without_weakening_admission() {
+    assert!(!sample(1, 3, 0.0, 0).permits_off_probe());
+    assert!(!sample(6, 3, 10.0, 0).permits_off_probe());
+    assert!(!sample(6, 3, f64::NAN, 0).permits_off_probe());
+    assert!(sample(2, 4, 9.99, 0).permits_off_probe());
+    assert!(sample(6, 3, 0.0, 0).permits_off_probe());
+}
+
+#[test]
+fn launch_rechecks_pressure_after_a_previously_healthy_frame() {
+    let healthy = "MemTotal: 12249792 kB\nMemAvailable: 6200000 kB\nSwapTotal: 18874364 kB\nSwapFree: 16000000 kB\n";
+    let calm = "full avg10=0.00 avg60=0.00 avg300=0.00 total=0";
+    assert!(verify_launch_sample(healthy, calm).is_ok());
+    assert!(
+        verify_launch_sample(
+            &healthy.replace("16000000", "0").replace("18874364", "0"),
+            calm
+        )
+        .is_ok()
+    );
+    for changed in [
+        healthy.replace("16000000", "0"),
+        healthy.replace("6200000", "123904"),
+        healthy.replace("6200000", "12249793"),
+        healthy.replace("16000000", "18874365"),
+        healthy.replace("kB", "MB"),
+        healthy.replace("SwapFree", "missing"),
+        healthy.replace("12249792", "18446744073709551615"),
+        format!("{healthy}SwapFree: 0 kB\n"),
+    ] {
+        assert!(verify_launch_sample(&changed, calm).is_err());
+    }
+    assert!(verify_launch_sample(healthy, "full avg10=10.00").is_err());
+    assert!(verify_launch_sample(healthy, "").is_err());
+    assert!(verify_launch_sample(healthy, calm).is_ok());
+}

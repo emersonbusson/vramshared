@@ -433,6 +433,12 @@ pub(super) fn collect_windows_snapshot() -> Result<WindowsSnapshot, InventoryErr
         "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
     );
     let mut command = Command::new(ps_program);
+    #[cfg(target_os = "linux")]
+    if !ramshared_dxg::interop::bind_session_relay(&mut command) {
+        return Err(InventoryError(
+            "Windows inventory requires a live session relay".into(),
+        ));
+    }
     if let Ok(distro) = std::env::var("WSL_DISTRO_NAME") {
         let wsl_env = std::env::var("WSLENV").unwrap_or_default();
         let wsl_env = if wsl_env.is_empty() {

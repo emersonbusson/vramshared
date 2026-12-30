@@ -56,7 +56,7 @@ fn a_refused_window_does_not_hide_the_peaks_a_previous_one_recorded() {
         "{rendered}"
     );
     // The per-frame rate is still honestly absent.
-    assert!(rendered.contains("MB/s (not measured)"), "{rendered}");
+    assert!(rendered.contains("MiB/s (not measured)"), "{rendered}");
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn cache_compaction_refuses_an_absent_sample_and_a_torn_pair() {
     );
 }
 
-/// SPEC DT-3 matrix: the single derivation reads the zram sysfs
+/// SPEC design contract matrix: the single derivation reads the zram sysfs
 /// `backing_dev` attribute plus the swap table, and every face is a
 /// reading or a named absence.
 #[test]

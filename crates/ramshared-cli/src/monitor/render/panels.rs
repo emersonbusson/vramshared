@@ -607,7 +607,7 @@ pub(in crate::monitor) fn draw_control(
     ) {
         (windows, Some(peak_mbs), Some(swap_read_peak), Some(swap_write_peak)) if windows > 0 => {
             format!(
-                "🚀 {:>5} MB/s (⬇️ {:>4} │ ⬆️ {:>4} MB/s)",
+                "🚀 {:>5} MiB/s (⬇️ {:>4} │ ⬆️ {:>4} MiB/s)",
                 display_mbs_tenths(peak_mbs),
                 display_mbs(swap_read_peak),
                 display_mbs(swap_write_peak),
@@ -694,7 +694,7 @@ pub(in crate::monitor) fn draw_control(
             " Reclaim Performance:      {bench_info}\n",
             " Estimated Page Fault Latency: {pf_lat_info}\n",
             " {sep}\n",
-            " Real-Time Speed:          Read: {read_mbs:>5} │ Write: {write_mbs:>5} MB/s {speed_state}\n",
+            " Real-Time Speed:          Read: {read_mbs:>5} │ Write: {write_mbs:>5} MiB/s {speed_state}\n",
             " Peak Recorded Speed:      {peak_info}\n",
             " Cumulative Page I/O:      In: {swap_in} │ Out: {swap_out}\n",
             " Page Faults Rate:         📊 {fault_rates}\n",

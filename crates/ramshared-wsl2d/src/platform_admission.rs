@@ -18,7 +18,11 @@ pub(super) enum DaemonAction {
 pub(super) fn select_daemon_action(
     args: AppArgs,
 ) -> Result<DaemonAction, Box<dyn std::error::Error>> {
-    select_daemon_action_for(args, observe_wsl2())
+    let wsl = observe_wsl2();
+    if wsl == Some(true) && args.transport == Transport::Nbd && args.origin.is_some() {
+        ramshared_block::platform::check_wsl_swap_evidence()?;
+    }
+    select_daemon_action_for(args, wsl)
 }
 
 pub(super) fn select_daemon_action_for(
@@ -45,20 +49,11 @@ pub(super) fn select_daemon_action_for(
     if args.arbiter_addr.is_some() || args.listen_nbd_addr.is_some() {
         return Err("--arbiter-listen/--listen-nbd require --slices N (N > 0)".into());
     }
-    // Fail closed: `None` — a probe that never ran — takes the same hard
-    // refusal as `Some(true)`. Only a measured absence (`Some(false)`) admits
-    // the path, so silence cannot skip a refusal that exists after a confirmed
-    // NBD timeout, swap read errors, and SIGBUS. A measured WSL2 host admits
-    // it under the operator's explicit acknowledgment (`--accept-wsl2-nbd`,
-    // verified test case qualification); the acknowledgment is never inferred.
-    if running_on_wsl2 != Some(false) && args.transport == Transport::Nbd && args.origin.is_some() {
-        if running_on_wsl2 == Some(true) && args.accept_wsl2_nbd {
-            eprintln!("{}", wsl2_nbd_admission_notice());
-        } else {
-            if running_on_wsl2.is_none() {
-                return Err("product NBD requires measured platform evidence; kernel or WSL runtime identity is unknown. Verify platform observations before retrying. --accept-wsl2-nbd cannot authorize an unknown platform; keep the configured WSL fallback swap active.".into());
-            }
-            return Err(wsl2_nbd_swap_refusal().into());
+    if args.transport == Transport::Nbd && args.origin.is_some() {
+        match running_on_wsl2 {
+            Some(true) => return Err(ramshared_block::platform::wsl_nbd_refusal(args.accept_wsl2_nbd).into()),
+            None => return Err("product NBD requires measured platform evidence; kernel or WSL runtime identity is unknown. Verify platform observations before retrying. --accept-wsl2-nbd cannot authorize an unknown platform; keep the configured WSL fallback swap active.".into()),
+            Some(false) => {}
         }
     }
     match (args.transport, args.backend) {
@@ -84,14 +79,6 @@ pub(super) fn select_daemon_action_for(
             Ok(DaemonAction::Ublk(args))
         }
     }
-}
-
-fn wsl2_nbd_swap_refusal() -> &'static str {
-    "transport NBD on WSL2 requires --accept-wsl2-nbd: isolated testing qualified peer liveness, bounded teardown, reconnect and restart, but a peer failure can still SIGBUS processes holding pages on the tier — keep the configured WSL fallback swap active. Pass --accept-wsl2-nbd to arm it."
-}
-
-fn wsl2_nbd_admission_notice() -> &'static str {
-    "[ramsharedd] WSL2 NBD accepted by operator acknowledgment: WSL2 NBD qualification covers peer liveness, bounded teardown, reconnect and restart; a peer failure can still SIGBUS processes holding pages on the tier, so the fallback swap stays active below it."
 }
 
 fn observed_wsl(kind: Option<PlatformKind>) -> Option<bool> {
