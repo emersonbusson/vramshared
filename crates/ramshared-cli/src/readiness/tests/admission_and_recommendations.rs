@@ -296,7 +296,61 @@ fn backend_env_permutations_cover_all_branches() {
 }
 
 #[test]
-fn page_cluster_nonzero_warns_and_recommends_sysctl_profile() {
+fn missing_transport_keeps_module_loading_manual_even_with_low_reserve() {
+    for (detail, suggest_loading) in [("probe-failed", false), ("module-not-loaded", true)] {
+        let mut input = ready_obs_for_capacity();
+        input.sysctl.min_free_kbytes = Some(2_731);
+        input.backends.nbd_status = Status::Fail;
+        input.backends.ublk_status = Status::Fail;
+        input.backends.ublk_detail = "unavailable".into();
+        input.backends.nbd_detail = detail.into();
+        let report = report_from_observations(input);
+        assert_eq!(report.surface.transport, TransportKind::Unavailable);
+        assert_ne!(report.decision(), Decision::Ready);
+        let advice = recommendations_for(&report).join(" ");
+        assert_eq!(advice.contains("modprobe nbd"), suggest_loading);
+        if suggest_loading {
+            assert!(advice.contains("separate manual action"));
+        }
+        assert!(!advice.contains("524288"));
+    }
+}
+
+#[test]
+fn low_reserve_warning_preserves_the_reading_without_prescribing_a_fixed_size() {
+    for (reserve_kib, expect_warning) in [
+        (None, false),
+        (Some(2_731), true),
+        (Some(131_071), true),
+        (Some(131_072), false),
+    ] {
+        for cluster in [None, Some(0), Some(3)] {
+            let mut input = ready_obs_for_capacity();
+            input.sysctl.min_free_kbytes = reserve_kib;
+            input.sysctl.page_cluster = cluster;
+            let report = report_from_observations(input);
+            let warning = report
+                .warnings
+                .iter()
+                .find(|line| line.contains("vm.min_free_kbytes"));
+            assert_eq!(warning.is_some(), expect_warning);
+            if let Some(line) = warning {
+                assert!(line.contains(&format!("{} KiB", reserve_kib.unwrap())));
+                assert!(line.contains("total RAM"));
+            }
+            assert_eq!(report.sysctl.min_free_kbytes, reserve_kib);
+            let advice = recommendations_for(&report).join(" ");
+            let output = format!("{} {advice}", render_json(&report));
+            for unsupported in ["524288", "512 MiB", "99-ramshared-performance.conf"] {
+                assert!(!output.contains(unsupported), "unexpected {unsupported}");
+            }
+            assert_eq!(advice.contains("vm.page-cluster=0"), cluster == Some(3));
+        }
+    }
+}
+
+#[test]
+fn page_cluster_nonzero_warns_and_recommends_a_conditional_comparison() {
     let mut non_optimal = obs(
         platform_probe(
             Observation::Measured(PlatformKind::NativeLinux),
@@ -383,7 +437,7 @@ fn readiness_evaluates_sysctl_kernel_and_transport_branches() {
     assert!(
         r1.warnings
             .iter()
-            .any(|w| w.contains("vm.min_free_kbytes is low"))
+            .any(|w| w.contains("vm.min_free_kbytes is 65536 KiB"))
     );
 
     // 2. WSL1 + Unavailable transport + unknown kernel configs + failed CUDA.

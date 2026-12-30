@@ -315,7 +315,7 @@ pub struct ControlPlaneObservation {
     pub vram_io: TierIoStats,
     pub disk_io: TierIoStats,
     /// Provenance of the per-tier and total swap byte counters (`sysfs_stat`,
-    /// `diskstats_crosscheck`, or combined) per SPEC `topology-aware-observability` contract requirement.
+    /// `diskstats_crosscheck`, or combined).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_io_source: Option<String>,
     pub boot_tier_latency_ms: Option<u64>,
@@ -344,21 +344,31 @@ pub struct ControlPlaneObservation {
     /// none. See [`Self::pgfault_per_sec`].
     #[serde(default)]
     pub pgmajfault_per_sec: Option<u64>,
+    /// Guest-wide returns of previously evicted anonymous pages.
+    #[serde(default)]
+    pub workingset_refault_anon: Option<u64>,
+    /// No rate until two usable readings span an accepted interval.
+    #[serde(default)]
+    pub workingset_refault_anon_per_sec: Option<u64>,
     pub memory_events: MemoryEvents,
     pub active_scopes: u64,
     /// Host memory held by the managed container scope, or `null` when the
     /// counter could not be read. Absence is unmeasured, never zero.
     #[serde(default)]
     pub docker_memory_current_bytes: Option<u64>,
+    /// Tasks observed in the managed Docker subtree. Does not imply coverage
+    /// of sibling containers or enforcement of a memory limit.
+    #[serde(default)]
+    pub docker_slice_populated: Option<bool>,
     pub managed_reservations: u64,
     pub managed_reserved_bytes: u64,
     /// The v4 JSON key is retained for compatibility; the value describes
     /// unmanaged process memory use, not measured system pressure.
     ///
-    /// Three arms from [`super::classify::classify_unmanaged_memory_usage`]:
+    /// Three arms from [`super::classify::UnmanagedUsage`]:
     /// `UNMANAGED_MEMORY` (measured positive), `NONE` (measured refutation),
-    /// `UNCLASSIFIED` (no positive finding and at least one unmanaged
-    /// footprint never arrived). Absence is never folded into `NONE`.
+    /// `UNCLASSIFIED` (no positive finding with incomplete enumeration,
+    /// membership or external footprint). Absence never becomes `NONE`.
     #[serde(rename = "unmanaged_pressure_state")]
     pub unmanaged_memory_state: String,
     #[serde(rename = "unmanaged_pressure_kib")]

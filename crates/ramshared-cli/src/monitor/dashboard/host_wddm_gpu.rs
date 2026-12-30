@@ -112,7 +112,7 @@ pub(in crate::monitor) struct HostWddmGpuSample {
     pub(super) luid_token: String,
     pub(super) vmmem_bytes: Option<u64>,
     pub(in crate::monitor) dedicated_used_bytes: u64,
-    pub(in crate::monitor) shared_used_bytes: u64,
+    pub(in crate::monitor) shared_used_bytes: Option<u64>,
     pub(in crate::monitor) busy_pct: u8,
     pub(in crate::monitor) engine_kind: String,
     pub(in crate::monitor) hardware_ids: Option<HostGpuHardwareIds>,
@@ -262,9 +262,9 @@ pub(super) fn parse_host_wddm_gpu_lines(
     let token_lc = luid_token.to_ascii_lowercase();
     let mut vmmem_bytes = None;
     let mut dedicated: Option<u64> = None;
-    let mut shared: u64 = 0;
-    let mut engines: BTreeMap<String, f64> = BTreeMap::new();
-    let mut pid_engines: BTreeMap<(u32, String), f64> = BTreeMap::new();
+    let mut shared = None;
+    let mut physical: BTreeMap<(String, u32), f64> = BTreeMap::new();
+    let mut pid_engines: BTreeMap<(u32, String, u32), f64> = BTreeMap::new();
     let mut proc_names: BTreeMap<u32, String> = BTreeMap::new();
 
     for raw_line in text.lines() {
@@ -315,21 +315,29 @@ pub(super) fn parse_host_wddm_gpu_lines(
                 return None;
             }
         } else if path_lc.ends_with("\\shared usage") {
-            shared = val.round() as u64;
+            if val >= u64::MAX as f64 || shared.replace(val.round() as u64).is_some() {
+                return None;
+            }
         } else if path_lc.ends_with("\\utilization percentage") {
-            let Some(kind) = extract_engine_kind(&path_lc) else {
-                continue;
-            };
-            let entry = engines.entry(kind.clone()).or_insert(0.0);
-            *entry += val;
+            let kind = extract_engine_kind(&path_lc)?;
+            let (_, tail) = path_lc.split_once("_eng_")?;
+            let (index, _) = tail.split_once("_engtype_")?;
+            let engine = index.parse::<u32>().ok()?;
+            *physical.entry((kind.clone(), engine)).or_default() += val;
             if let Some(pid) = extract_pid(&path_lc) {
-                let p_entry = pid_engines.entry((pid, kind)).or_insert(0.0);
-                *p_entry += val;
+                *pid_engines.entry((pid, kind, engine)).or_default() += val;
             }
         }
     }
 
     let dedicated_used_bytes = dedicated?;
+    // Sum clients sharing an engine, then select the busiest engine in
+    // each class. Multiple physical engines can share one display label.
+    let mut engines: BTreeMap<String, f64> = BTreeMap::new();
+    for ((kind, _), pct) in physical {
+        let peak = engines.entry(kind).or_default();
+        *peak = peak.max(pct);
+    }
     let charts = [
         "3D",
         "Copy",
@@ -350,26 +358,24 @@ pub(super) fn parse_host_wddm_gpu_lines(
         .map(|(kind, pct)| (kind, pct.round().clamp(0.0, 100.0) as u8))
         .unwrap_or_default();
 
-    let mut processes: Vec<HostWddmGpuProcess> = pid_engines
-        .into_iter()
-        .filter_map(|((pid, kind), pct)| {
-            let rounded = pct.round().clamp(0.0, 100.0) as u8;
-            (rounded > 0).then(|| HostWddmGpuProcess {
+    // Rank unrounded counters. A PID contributes only its busiest engine.
+    let mut ranked: Vec<_> = pid_engines.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut processes = Vec::with_capacity(4);
+    for ((pid, kind, _), pct) in ranked {
+        let busy_pct = pct.round().min(100.0) as u8;
+        if busy_pct == 0 || processes.len() == 4 {
+            break;
+        }
+        if !processes.iter().any(|p: &HostWddmGpuProcess| p.pid == pid) {
+            processes.push(HostWddmGpuProcess {
                 pid,
                 name: proc_names.get(&pid).cloned(),
                 engine_kind: kind,
-                busy_pct: rounded,
-            })
-        })
-        .collect();
-    // Deterministic ordering: highest busy_pct first, then lowest pid, then engine_kind (Audit L2).
-    processes.sort_by(|a, b| {
-        b.busy_pct
-            .cmp(&a.busy_pct)
-            .then_with(|| a.pid.cmp(&b.pid))
-            .then_with(|| a.engine_kind.cmp(&b.engine_kind))
-    });
-    processes.truncate(4);
+                busy_pct,
+            });
+        }
+    }
 
     Some(HostWddmGpuSample {
         luid_token: token_lc,
@@ -420,6 +426,42 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn busiest_physical_engine_is_distinct_from_engine_class_and_process_total() {
+        let raw = br"\gpu adapter memory(luid_a_phys_0)\dedicated usage|11
+\gpu engine(pid_8_luid_a_phys_0_eng_0_engtype_3d)\utilization percentage|36.3
+\gpu engine(pid_9_luid_a_phys_0_eng_0_engtype_3d)\utilization percentage|13.9
+\gpu engine(pid_8_luid_a_phys_0_eng_1_engtype_3d)\utilization percentage|29
+\gpu engine(pid_8_luid_a_phys_0_eng_2_engtype_copy)\utilization percentage|55.1
+\gpu engine(pid_9_luid_a_phys_1_eng_0_engtype_3d)\utilization percentage|99";
+        let sample = parse_host_wddm_gpu_lines(raw, "luid_a_phys_0", Instant::now()).unwrap();
+        assert_eq!(sample.busy_pct, 55);
+        assert_eq!(sample.engine_kind, "Copy");
+        assert_eq!(sample.charts["3D"].back(), Some(&50));
+        assert_eq!(sample.processes.len(), 2);
+        assert_eq!(sample.processes[0].pid, 8);
+        assert_eq!(sample.processes[0].busy_pct, 55);
+        assert_eq!(sample.processes[1].pid, 9);
+        assert_eq!(sample.processes[1].busy_pct, 14);
+    }
+
+    #[test]
+    fn ambiguous_shared_counters_and_missing_engine_ids_are_rejected() {
+        let prefix = r"\gpu adapter memory(luid_a_phys_0)\dedicated usage|11";
+        for bad in [
+            r"\gpu adapter memory(luid_a_phys_0)\shared usage|3
+\gpu adapter memory(luid_a_phys_0)\shared usage|5",
+            r"\gpu adapter memory(luid_a_phys_0)\shared usage|1e50",
+            r"\gpu engine(pid_8_luid_a_phys_0_eng_x_engtype_3d)\utilization percentage|42",
+        ] {
+            let text = format!("{prefix}\n{bad}");
+            assert!(
+                parse_host_wddm_gpu_lines(text.as_bytes(), "luid_a_phys_0", Instant::now())
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn compute_history_is_bounded_and_resets_after_a_gap() {
@@ -499,7 +541,7 @@ mod tests {
         let sample = parse_host_wddm_gpu_lines(raw, "luid_0x00000000_0x000110a0_phys_0", now)
             .expect("valid WDDM sample");
         assert_eq!(sample.dedicated_used_bytes, 758_284_288);
-        assert_eq!(sample.shared_used_bytes, 292_294_656);
+        assert_eq!(sample.shared_used_bytes, Some(292_294_656));
         assert_eq!(sample.engine_kind, "Compute");
         assert_eq!(sample.busy_pct, 19);
         assert_eq!(sample.processes.len(), 4);
@@ -556,6 +598,7 @@ mod tests {
         let idle = parse_host_wddm_gpu_lines(ded_only, "luid_0x00000000_0x000110a0_phys_0", now)
             .expect("dedicated-only sample");
         assert!(idle.engine_kind.is_empty());
+        assert_eq!(idle.shared_used_bytes, None);
         assert_eq!(idle.busy_pct, 0);
 
         // Adverse parser controls: negative, NaN, wrong LUID, empty, missing dedicated.

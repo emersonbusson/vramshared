@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rustix::process::geteuid;
 
 use super::install_apply::{
-    execute_verified_apply, verify_declared_payload_identity, verify_install,
+    can_start_stream, execute_verified_apply, verify_declared_payload_identity, verify_install,
 };
 use super::install_args::{
     AutoUpdateMode, InstallMode, InstallRequest, emit_auto_update_check, parse_install_args,
@@ -251,6 +252,13 @@ fn execute_request(
                 return Ok(());
             }
             let (verified, drain) = verify_install(req, env, unit_host, None)?;
+            if !can_start_stream(memory_obs) {
+                return Err(fs_error(
+                    CustomerReason::ObservationUnavailable,
+                    "NBD_INSTALL_REASON=PACKAGE_MEMORY_UNVERIFIED",
+                    CustomerState::UnknownBlocked,
+                ));
+            }
             let selector = env.selector_path();
             run_attended_apply_with(
                 req,
@@ -656,27 +664,31 @@ fn run_auto_update_apply<B: BootPolicyHost>(
         Some(validated.signature),
     )?;
     let custody = lock.map(|lock| (lock, drain.as_ref()));
-    let live = runtime
-        .lifecycle
-        .observe_live_state(runtime.unit_host, runtime.boot_host)?;
-    let (quiescence, predecessor) =
-        match prepare_auto_update_quiescence(live, runtime.lifecycle, custody)? {
-            AutoUpdateQuiescence::Deferred(reason) => {
-                append_auto_update_log(
-                    &env.auto_update_log,
-                    &format!(
-                        "DEFERRED reason={reason} running={current} candidate={}",
-                        validated.candidate
-                    ),
-                );
-                write_deferred_output(&validated.candidate, &reason, req.json, stdout);
-                return Ok(());
-            }
-            AutoUpdateQuiescence::Ready {
-                quiescence,
-                predecessor,
-            } => (quiescence, predecessor),
-        };
+    let preparation = if can_start_stream(runtime.memory_obs) {
+        let live = runtime
+            .lifecycle
+            .observe_live_state(runtime.unit_host, runtime.boot_host)?;
+        prepare_auto_update_quiescence(live, runtime.lifecycle, custody)?
+    } else {
+        AutoUpdateQuiescence::Deferred("package_memory_unverified".into())
+    };
+    let (quiescence, predecessor) = match preparation {
+        AutoUpdateQuiescence::Deferred(reason) => {
+            append_auto_update_log(
+                &env.auto_update_log,
+                &format!(
+                    "DEFERRED reason={reason} running={current} candidate={}",
+                    validated.candidate
+                ),
+            );
+            write_deferred_output(&validated.candidate, &reason, req.json, stdout);
+            return Ok(());
+        }
+        AutoUpdateQuiescence::Ready {
+            quiescence,
+            predecessor,
+        } => (quiescence, predecessor),
+    };
     append_auto_update_log(
         &env.auto_update_log,
         &format!("UPDATE from={current} to={}", validated.candidate),

@@ -30,7 +30,7 @@ fn client_update_notice_is_none_on_the_selected_release() {
 }
 
 /// A hint is display-only. The classification of a process comes from the
-/// executable the process actually runs, never from the hint (SPEC DT-4).
+/// executable the process actually runs, never from the hint.
 /// A forged hint may change a notice string and can never move a process
 /// onto a release.
 #[test]
@@ -160,7 +160,6 @@ fn install_entries_are_derived_from_the_declared_program() {
 
 /// A forged hint is an environment variable and nothing more. It is
 /// display-only: reading it back can only ever feed a notice string
-/// (SPEC DT-4 / NFR-6).
 #[test]
 fn previous_release_hint_is_only_a_display_value() {
     // Absent: a process that never re-exec'd has no hint.
@@ -406,7 +405,7 @@ fn recent_start_requires_observed_matching_executable() {
 
 #[test]
 fn changed_unit_observation_cannot_confirm_selected_image() {
-    struct Changed<'a>(&'a FakeView);
+    struct Changed<'a>(&'a FakeView, Option<&'a std::path::Path>);
     impl ProductProcessView for Changed<'_> {
         fn unit_is_active(&self, unit: &str) -> Option<bool> {
             self.0.unit_is_active(unit)
@@ -423,7 +422,14 @@ fn changed_unit_observation_cannot_confirm_selected_image() {
         fn selected_release_instant(&self) -> Option<SystemTime> {
             self.0.selected_release_instant()
         }
+        fn unit_uses_image(&self, unit: &str, image: &ObservedExecutable) -> bool {
+            self.0.unit_uses_image(unit, image)
+        }
         fn unit_observation_still_current(&self, _: &str) -> bool {
+            if let Some(selected) = self.1 {
+                std::fs::rename(selected.with_extension("new"), selected).unwrap();
+                return true;
+            }
             false
         }
     }
@@ -432,6 +438,8 @@ fn changed_unit_observation_cannot_confirm_selected_image() {
     std::fs::create_dir_all(root.join("bin")).unwrap();
     let executable = root.join("bin/ramshared");
     std::fs::write(&executable, b"image").unwrap();
+    let pinned = root.join("running");
+    std::fs::hard_link(&executable, &pinned).unwrap();
     write_unit(
         &root,
         "fixture.service",
@@ -442,13 +450,68 @@ fn changed_unit_observation_cannot_confirm_selected_image() {
             .into_iter()
             .collect(),
         pids: [("fixture.service".to_string(), 77)].into_iter().collect(),
-        executables: [(77, executable)].into_iter().collect(),
+        executables: [(77, pinned)].into_iter().collect(),
         ..FakeView::default()
     };
     let initial = observe_fleet(&root, Some("v1".into()), &view).unwrap();
     assert_eq!(initial.aggregate(), ReleaseCoherence::Coherent);
-    let changed = observe_fleet(&root, Some("v1".into()), &Changed(&view)).unwrap();
+    let changed = observe_fleet(&root, Some("v1".into()), &Changed(&view, None)).unwrap();
     assert_eq!(changed.aggregate(), ReleaseCoherence::Unknown);
+    // The manager and the running inode stay unchanged while the selected
+    // path begins to name another file, even with identical content.
+    std::fs::write(executable.with_extension("new"), b"image").unwrap();
+    let switched =
+        observe_fleet(&root, Some("v1".into()), &Changed(&view, Some(&executable))).unwrap();
+    assert_eq!(switched.aggregate(), ReleaseCoherence::Unknown);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn effective_main_must_remain_the_same_command_and_image() {
+    use super::super::systemd::SystemProductProcessView;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root =
+        std::env::temp_dir().join(format!("ramshared-effective-main-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let bin = root.join("systemctl");
+    std::fs::write(&bin, "#!/bin/sh\ncat \"$(dirname \"$0\")/state\"\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = root.join("state");
+    let image = ObservedExecutable::open("/usr/bin/sleep".into()).unwrap();
+    let unit = "fixture.service";
+    let header = "ActiveState=active\nInvocationID=11111111111111111111111111111111\nMainPID=123\nNeedDaemonReload=no\n";
+    let start = "ExecStart={ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 120 ; ignore_errors=no ; pid=123 ; code=(null) ; status=0/0 }\n";
+    let original = format!("{header}{start}");
+    let new_view = || SystemProductProcessView::with_systemctl(bin.to_str().unwrap());
+    std::fs::write(&state, &original).unwrap();
+    let before = new_view();
+    assert!(before.unit_uses_image(unit, &image));
+    assert!(before.unit_observation_still_current(unit));
+    std::fs::write(&state, original.replace("sleep 120", "sleep 60")).unwrap();
+    assert!(!before.unit_observation_still_current(unit));
+    for invalid in [
+        header.to_owned(),
+        format!("{original}{start}"),
+        format!("{original}NeedDaemonReload=no\n"),
+        original.replace("Reload=no", "Reload=yes"),
+        original.replace("pid=123", "pid=321"),
+        original.replace("pid=123", "pid=bad"),
+        original.replace(" ; pid=123", ""),
+        original.replace(" ; code=", " ; result="),
+        original.replace(" ; argv[]=", " ; args="),
+        format!("{original}InvocationID=22222222222222222222222222222222\n"),
+        format!("{original}MainPID=123\n"),
+        original.replace("/usr/bin/sleep", "/bin/sh"),
+        original.replace("/usr/bin/sleep", "relative"),
+        original.replace("path=/usr", "path=/missing"),
+        original.replace("path=/usr", "path=/odd path"),
+        original.replace(" }", " } { path=/bin/sh }"),
+        original.replace(" }", ""),
+    ] {
+        std::fs::write(&state, invalid).unwrap();
+        assert!(!new_view().unit_uses_image(unit, &image));
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

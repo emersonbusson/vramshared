@@ -149,19 +149,47 @@ pub(crate) fn current_daemon_instance_id() -> Option<String> {
     pid.and_then(daemon_instance_id_from_pid)
 }
 
-pub(super) fn status_timestamp() -> String {
-    // Prefer local ISO via `date -Is` when available; else unix epoch.
-    sh("date", &["-Is"]).unwrap_or_else(|_| {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("{secs}")
-    })
+const SECS_PER_DAY: u64 = 86_400;
+const MAX_ISO_UNIX_SECS: u64 = 253_402_300_799;
+
+pub(super) fn format_utc_iso_timestamp(unix_secs: u64) -> Option<String> {
+    if unix_secs > MAX_ISO_UNIX_SECS {
+        return None;
+    }
+    let days = (unix_secs / SECS_PER_DAY) as i64;
+    let rem = unix_secs % SECS_PER_DAY;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}+00:00"
+    ))
 }
 
-/// `ramshared status` / `status --json`. Read-only. design contract.
+pub(super) fn status_timestamp_for_secs(secs: u64) -> String {
+    format_utc_iso_timestamp(secs).unwrap_or_else(|| format!("{secs}"))
+}
+
+pub(super) fn status_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    status_timestamp_for_secs(secs)
+}
+
+/// `ramshared status` / `status --json`. Read-only.
 pub fn status(as_json: bool) -> Result<(), CascadeError> {
     if std::env::var("RAMSHARED_STATUS_LEGACY").ok().as_deref() == Some("1") {
         println!("{}", sh("swapon", &["--show"])?);

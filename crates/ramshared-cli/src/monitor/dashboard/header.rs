@@ -3,7 +3,7 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::super::classify::observation_sample_is_stale;
@@ -131,11 +131,18 @@ pub(super) fn draw_header(
         .uptime_seconds
         .map(format_uptime_seconds)
         .unwrap_or_else(|| text.not_measured.to_string());
-    let pressure = if observation.control_plane.memory_psi_available {
+    let (pressure, pressure_color) = if observation.control_plane.memory_psi_available {
         let class = pressure_class(observation.control_plane.memory_psi_full_avg10);
-        pressure_label(language, class).to_string()
+        let color = match class {
+            _ if stale_sample => Color::DarkGray,
+            "LOW" => Color::Green,
+            "ATTENTION" | "GUARDED" => Color::Yellow,
+            "CRITICAL" | "EMERGENCY" => Color::Red,
+            _ => Color::DarkGray,
+        };
+        (pressure_label(language, class), color)
     } else {
-        text.unavailable.to_string()
+        (text.unavailable, Color::DarkGray)
     };
     let title = if metadata.version_line.trim().is_empty() {
         format!("RamShared {}", env!("CARGO_PKG_VERSION"))
@@ -167,6 +174,15 @@ pub(super) fn draw_header(
     let header_gap = inner_width
         .saturating_sub(title.chars().count() + right_header.chars().count())
         .max(2);
+    let color = match overall.as_str() {
+        _ if refused || incident => Color::Red,
+        _ if lifecycle_verdict.is_some() => lifecycle_verdict.map_or(Color::Red, |(_, _, c)| c),
+        _ if standalone_zram => Color::Yellow,
+        "HEALTHY" if !stale_sample => Color::Green,
+        "HEALTHY" | "DEGRADED" | "UNKNOWN" => Color::Yellow,
+        "BLOCKED" if gpu_delay.is_some() && !stale_sample => Color::Yellow,
+        _ => Color::Red,
+    };
     let lines = vec![
         Line::from(format!("{title}{}{right_header}", " ".repeat(header_gap))),
         Line::from(format!(
@@ -177,25 +193,25 @@ pub(super) fn draw_header(
             } else {
                 text.cache_gpu
             }
-        )),
-        Line::from(format!(
-            "{}: {origin}   {}: {pressure} [p]{faults}",
-            text.origin, pressure_name
-        )),
+        ))
+        .style(Style::default().fg(color)),
+        Line::from(vec![
+            Span::raw(format!("{}: {origin}   {pressure_name}: ", text.origin)),
+            Span::styled(pressure, Style::default().fg(pressure_color)),
+            Span::raw(" [p]"),
+            Span::styled(
+                faults,
+                Style::default().fg(if incident { Color::Red } else { Color::Gray }),
+            ),
+        ]),
     ];
-    let color = match overall.as_str() {
-        _ if refused || incident => Color::Red,
-        _ if lifecycle_verdict.is_some() => lifecycle_verdict.map_or(Color::Red, |(_, _, c)| c),
-        _ if standalone_zram => Color::Yellow,
-        "HEALTHY" if !stale_sample => Color::Green,
-        "HEALTHY" | "DEGRADED" | "UNKNOWN" => Color::Yellow,
-        "BLOCKED" if gpu_delay.is_some() && !stale_sample => Color::Yellow,
-        _ => Color::Red,
-    };
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().fg(color))
-            .block(Block::default().borders(Borders::ALL).title("RamShared")),
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(color))
+                .title("RamShared"),
+        ),
         area,
     );
 }

@@ -326,14 +326,9 @@ pub(crate) fn recommendations_for(report: &CheckReport) -> Vec<&'static str> {
         );
     }
 
-    let needs_perf_sysctl = report
-        .sysctl
-        .min_free_kbytes
-        .is_some_and(|mfk| mfk < 262144)
-        || report.sysctl.page_cluster.is_some_and(|pc| pc > 0);
-    if needs_perf_sysctl {
+    if report.sysctl.page_cluster.is_some_and(|pc| pc > 0) {
         recommendations.push(
-            "Apply `packaging/systemd/99-ramshared-performance.conf` to set vm.min_free_kbytes=524288 and vm.page-cluster=0 for low-latency ZRAM swap-in and Hyper-V Direct Reclaim protection",
+            "If ZRAM is the primary swap device, compare vm.page-cluster=0 with the current value in an isolated workload before changing the host.",
         );
     }
 

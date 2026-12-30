@@ -32,7 +32,9 @@ use crate::installed_image::{
 };
 #[cfg(test)]
 use crate::release_coherence::PREVIOUS_RELEASE_HINT_ENV;
-use classify::{classify_unmanaged_memory_usage, detect_memory_scope, observation_sample_is_stale};
+#[cfg(test)]
+use classify::classify_unmanaged_memory_usage;
+use classify::{detect_memory_scope, observation_sample_is_stale};
 use dashboard::Screen;
 #[cfg(test)]
 use observations::{BENCHMARK_STATUS_PATH_NOT_FOUND, cache_telemetry_record};
@@ -76,14 +78,16 @@ pub use model::{
 pub use observations::parse_uptime_seconds;
 pub(crate) use observations::{ZramTierState, zram_tier_state_from};
 use observations::{
-    collect_cgroup_memory, collect_per_tier_io, collect_process_snapshot, count_scope_dirs,
-    gpu_observation_from_status, parse_hyperv_balloon, parse_meminfo, parse_memory_events,
-    parse_memory_pressure, parse_vmstat, parse_vmstat_value, query_unit_startup_ms,
-    read_benchmark_qualification, read_hyperv_balloon_file, read_optional_u64_file,
-    read_reservation_totals, unix_epoch_ms,
+    collect_cgroup_memory, collect_per_tier_io, gpu_observation_from_status,
+    observe_workload_groups, parse_hyperv_balloon, parse_meminfo, parse_memory_pressure,
+    parse_vmstat, parse_vmstat_value, query_unit_startup_ms, read_benchmark_qualification,
+    read_hyperv_balloon_file, read_reservation_totals, unix_epoch_ms,
 };
 #[cfg(test)]
-use observations::{parse_per_tier_diskstats, parse_swap_diskstats};
+use observations::{
+    collect_process_snapshot, count_scope_dirs, parse_memory_events, parse_per_tier_diskstats,
+    parse_swap_diskstats, read_optional_u64_file,
+};
 
 const DEFAULT_INTERVAL_MS: u64 = 1_000;
 const DEFAULT_HISTORY_SECONDS: u64 = 300;
@@ -305,8 +309,6 @@ fn collect_local(benchmark_evidence: &Path, status: Option<ExternalStatus>) -> O
     let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
     let (balloon_debugfs, balloon_debugfs_status) =
         read_hyperv_balloon_file(Path::new("/sys/kernel/debug/hv-balloon"));
-    let events = fs::read_to_string("/sys/fs/cgroup/ramshared-workloads.slice/memory.events")
-        .unwrap_or_default();
     let gpu = gpu_observation_from_status(&status_map);
     let mut control_plane = parse_memory_pressure(&pressure);
     let mem = parse_meminfo(&meminfo);
@@ -315,32 +317,27 @@ fn collect_local(benchmark_evidence: &Path, status: Option<ExternalStatus>) -> O
         errors.push("cascade_status_unavailable".into());
     }
     let (swap_in_pages, swap_out_pages, pgfault_total, pgmajfault_total) = parse_vmstat(&vmstat);
-    let (zram_io, vram_io, disk_io, swap_read_bytes, swap_write_bytes, tier_io_source) =
-        collect_per_tier_io(
-            Path::new("/sys/block"),
-            &swap_entries,
-            &diskstats,
-            &fallback_swap_names,
-            &dm_aliases,
-        );
+    let io = collect_per_tier_io(
+        Path::new("/sys/block"),
+        &swap_entries,
+        &diskstats,
+        &fallback_swap_names,
+        &dm_aliases,
+    );
     control_plane.swap_in_pages = swap_in_pages;
     control_plane.swap_out_pages = swap_out_pages;
-    control_plane.swap_read_bytes = swap_read_bytes;
-    control_plane.swap_write_bytes = swap_write_bytes;
-    control_plane.zram_io = zram_io;
-    control_plane.vram_io = vram_io;
-    control_plane.disk_io = disk_io;
-    control_plane.tier_io_source = tier_io_source.map(str::to_string);
+    control_plane.swap_read_bytes = io.swap_read_bytes;
+    control_plane.swap_write_bytes = io.swap_write_bytes;
+    control_plane.zram_io = io.zram;
+    control_plane.vram_io = io.vram;
+    control_plane.disk_io = io.disk;
+    control_plane.tier_io_source = io.source.map(str::to_string);
     control_plane.pgfault_total = pgfault_total;
     control_plane.pgmajfault_total = pgmajfault_total;
+    control_plane.workingset_refault_anon = parse_vmstat_value(&vmstat, "workingset_refault_anon");
     control_plane.uptime_seconds = parse_uptime_seconds(&uptime);
     control_plane.boot_tier_latency_ms = startup_ms;
-    control_plane.memory_events = parse_memory_events(&events);
-    control_plane.active_scopes =
-        count_scope_dirs(Path::new("/sys/fs/cgroup/ramshared-workloads.slice"));
-    control_plane.docker_memory_current_bytes = read_optional_u64_file(Path::new(
-        "/sys/fs/cgroup/ramshared-workloads.slice/ramshared-workloads-docker.slice/memory.current",
-    ));
+    observe_workload_groups(Path::new("/sys/fs/cgroup"), &mut control_plane);
     let (reservations, reserved_bytes) =
         read_reservation_totals(Path::new("/run/ramshared/admission/reservations.json"));
     control_plane.managed_reservations = reservations;
@@ -352,21 +349,13 @@ fn collect_local(benchmark_evidence: &Path, status: Option<ExternalStatus>) -> O
     control_plane.benchmark_p50_lat_ms = bench_p50;
     control_plane.benchmark_p99_lat_ms = bench_p99;
     control_plane.benchmark_status = bench_status;
-    let (top_processes, process_totals) = collect_process_snapshot(Path::new("/proc"), 10);
-    let (unmanaged_state, unmanaged_kib, unmanaged_count) =
-        classify_unmanaged_memory_usage(&top_processes);
-    control_plane.unmanaged_memory_state = unmanaged_state.into();
-    control_plane.unmanaged_memory_kib = unmanaged_kib;
-    control_plane.unmanaged_processes = unmanaged_count;
-
-    let zram_cpu =
-        observations::collect_zram_cpu_observation(Path::new("/sys/block"), &tier_devices.zram);
+    let (top_processes, process_totals) =
+        process_view(Path::new("/proc"), &mut control_plane, &mut errors);
 
     observations::publish_live_faults(&mut status_map, epoch_ms);
     Observation {
         status: status_map.into_iter().collect(),
         epoch_ms,
-        sample_age_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         memory_scope,
         mem,
         cgroup_memory: collect_cgroup_memory(Path::new("/sys/fs/cgroup")),
@@ -379,11 +368,28 @@ fn collect_local(benchmark_evidence: &Path, status: Option<ExternalStatus>) -> O
         control_plane,
         gpu,
         tier_devices,
-        zram_cpu,
+        zram_cpu: io.zram_cpu,
         operation_progress: crate::operation_progress::read_live_operation_progress(),
         top_processes,
         errors,
+        sample_age_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }
+}
+
+fn process_view(
+    root: &Path,
+    plane: &mut ControlPlaneObservation,
+    errors: &mut Vec<String>,
+) -> (Vec<model::ProcessObservation>, model::ProcessMemoryTotals) {
+    let scan = observations::scan_processes(root, 10);
+    if scan.incomplete {
+        errors.push("process_scan_incomplete".into());
+    }
+    let (state, kib, count) = scan.usage;
+    plane.unmanaged_memory_state = state.into();
+    plane.unmanaged_memory_kib = kib;
+    plane.unmanaged_processes = count;
+    (scan.top, scan.totals)
 }
 
 fn mark_observation_refresh_failed(observation: &mut Observation, age: Duration) {

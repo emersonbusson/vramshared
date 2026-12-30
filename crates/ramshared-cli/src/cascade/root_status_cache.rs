@@ -12,7 +12,7 @@
 //! `EACCES` on those three surfaces and would otherwise stay permanently `GUARDED`
 //! (`release=unknown`) even while the live root monitor reports `HEALTHY`.
 //!
-//! This module publishes ONLY non-secret status words into `/run/ramshared/root-status-view.json`
+//! This module publishes ONLY non-secret status words into `/run/ramshared-root-status-view.json`
 //! (`0644 root:root`) and verifies descriptor ownership (`uid == 0`, non-link, non-FIFO,
 //! not group/world writable), bounded size, freshness (`<= 10s`), current release selector,
 //! and current `ramsharedd` instance identity before admitting a fallback read. Root readers
@@ -34,7 +34,9 @@ use crate::cascade::{SWAP_DEV_FILE, current_daemon_instance_id, unix_time_ms};
 use crate::release_coherence::{ReleaseCoherence, selected_release_version};
 
 /// World-readable (`0644 root:root`) non-secret observation summary published by root monitor.
-pub(crate) const ROOT_STATUS_VIEW_FILE: &str = "/run/ramshared/root-status-view.json";
+/// Keep the summary next to the private runtime directory. Its 0700 mode
+/// prevents readers from reaching even a 0644 file inside that directory.
+pub(crate) const ROOT_STATUS_VIEW_FILE: &str = "/run/ramshared-root-status-view.json";
 
 /// Maximum accepted sample age before unprivileged readers fall back to fail-closed `Unknown`.
 pub(crate) const ROOT_STATUS_VIEW_MAX_AGE_MS: u64 = 10_000;
@@ -209,7 +211,7 @@ pub(crate) fn view_from_observation(
     Some(view)
 }
 
-/// Publish the live root-owned monitor observation to `/run/ramshared/root-status-view.json`.
+/// Publish the live root-owned monitor observation to `/run/ramshared-root-status-view.json`.
 /// No-op when not running as root (`uid != 0`).
 pub(crate) fn publish_from_observation(
     status: &BTreeMap<String, Value>,

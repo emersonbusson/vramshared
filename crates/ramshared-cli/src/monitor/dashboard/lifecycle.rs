@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -8,10 +9,10 @@
 //! Lifecycle presentation for `ramshared top` before, during and after install.
 //!
 //! The classifier is fail-closed: a calm, non-live view is chosen only when
-//! every tier is verifiably `OFF`, no daemon is alive, no managed swap or ghost
-//! exists and the sample is fresh. Anything uncertain stays
-//! [`LifecyclePresentation::Live`], whose rendering (including red `BLOCKED`)
-//! is untouched.
+//! calm, non-live view is chosen only when every tier is verifiably `OFF`, no
+//! daemon is alive, no managed swap or ghost exists and the sample is fresh.
+//! Anything uncertain stays [`LifecyclePresentation::Live`], whose rendering
+//! (including red `BLOCKED`) is untouched.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -87,8 +88,10 @@ pub(super) fn classify_lifecycle(
     {
         return LifecyclePresentation::Live;
     }
-    if !metadata.release_installed {
-        return LifecyclePresentation::NotInstalled;
+    match metadata.release_installed {
+        None => return LifecyclePresentation::Live,
+        Some(false) => return LifecyclePresentation::NotInstalled,
+        Some(true) => {}
     }
     match observation.memory_scope {
         MemoryScope::LinuxHost => LifecyclePresentation::Standby,

@@ -69,7 +69,7 @@ mkdir -p "$STAGE_DIR/DEBIAN" \
 } > "$STAGE_DIR/usr/share/doc/ramshared/BUILD-IDENTITY"
 chmod 0644 "$STAGE_DIR/usr/share/doc/ramshared/BUILD-IDENTITY"
 
-# One declaration, one inclusion list (customer-installation DT-8). This
+# One declaration, one inclusion list. This
 # builder maps each member's `kind` onto the Debian layout; it never
 # re-derives *which* product members exist. The table is the same one
 # build-linux-bundle.sh stages from, so a packaging difference is a declared
@@ -142,7 +142,7 @@ printf "Priority: optional\n" >> "$STAGE_DIR/DEBIAN/control"
 printf "Architecture: %s\n" "${ARCH}" >> "$STAGE_DIR/DEBIAN/control"
 # AUD-41: declare the runtime tools the staged helpers actually invoke.
 # Packaged helpers use bash; the identity reader validates UTF-8 with iconv;
-# and scheduled updates verify signatures with gpgv. DT-8 keeps the python
+# and scheduled updates verify signatures with gpgv. The bundle keeps the Python
 # pressure worker out of the payload. A Depends entry must name a tool the
 # payload actually uses.
 printf "Depends: libc6 (>= 2.31), libc-bin, bash, gpgv\n" >> "$STAGE_DIR/DEBIAN/control"
@@ -191,6 +191,11 @@ chmod 0755 "$STAGE_DIR/DEBIAN/prerm"
 
 # Build the .deb archive
 mkdir -p "$OUT_DIR"
+
+# dpkg rejects a 0700 control directory. Normalize only staged directories
+# and the generated control record. Preserve declared file and workspace modes.
+find "$STAGE_DIR" -type d -exec chmod 0755 {} +
+chmod 0644 "$STAGE_DIR/DEBIAN/control"
 
 # Clamp timestamps for all staged files to ensure 100% reproducibility
 if command -v find >/dev/null 2>&1 && command -v xargs >/dev/null 2>&1; then

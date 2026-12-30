@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Author: Emerson Busson
+# Email: emersonbusson@gmail.com
+# GitHub: https://github.com/emersonbusson
+# LinkedIn: https://www.linkedin.com/in/emersonbusson
+# Source: https://github.com/emersonbusson/vramshared
+# File: scripts/safety/optional/ramsharedbuild.slice
+[Unit]
+Description=RamShared foreground Docker build budget
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=16%
+MemoryMax=24%
+MemorySwapMax=1G
+CPUQuota=100%
+IOWeight=10
+
+[Install]
+WantedBy=multi-user.target

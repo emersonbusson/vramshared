@@ -93,26 +93,15 @@ pub(in crate::monitor) fn parse_zram_cpu_stat(
     })
 }
 
-/// Collect cumulative ZRAM CPU time and throughput counters across all active
-/// ZRAM swap devices under `sys_block_root` (read-only, zero privileges).
-pub(in crate::monitor) fn collect_zram_cpu_observation(
-    sys_block_root: &Path,
-    zram_devices: &[String],
+/// Block counters and CPU diagnostics must describe the same device reads.
+/// Withhold CPU diagnostics if any active device lacks complete timing fields.
+fn aggregate_zram_cpu(
+    devices: &[String],
+    readings: &BTreeMap<String, ZramCpuObservation>,
 ) -> Option<ZramCpuObservation> {
-    let cpu_count = std::thread::available_parallelism()
-        .map(|n| n.get().min(u32::MAX as usize) as u32)
-        .unwrap_or(1);
     let mut aggregate: Option<ZramCpuObservation> = None;
-    for raw_dev in zram_devices {
-        let Some(name) = Path::new(raw_dev).file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Ok(text) = fs::read_to_string(sys_block_root.join(name).join("stat")) else {
-            continue;
-        };
-        let Some(sample) = parse_zram_cpu_stat(name, &text, cpu_count) else {
-            continue;
-        };
+    for name in devices {
+        let sample = readings.get(name)?.clone();
         aggregate = Some(match aggregate {
             None => sample,
             Some(mut acc) => {
@@ -208,6 +197,16 @@ fn device_counter_candidates(
     candidates
 }
 
+pub(in crate::monitor) struct TierIoSnapshot {
+    pub(in crate::monitor) zram: TierIoStats,
+    pub(in crate::monitor) vram: TierIoStats,
+    pub(in crate::monitor) disk: TierIoStats,
+    pub(in crate::monitor) zram_cpu: Option<ZramCpuObservation>,
+    pub(in crate::monitor) source: Option<&'static str>,
+    pub(in crate::monitor) swap_read_bytes: u64,
+    pub(in crate::monitor) swap_write_bytes: u64,
+}
+
 /// Measures per-tier and total swap I/O from `/sys/block/<dev>/stat` first and
 /// uses `/proc/diskstats` as a cross-check fallback when sysfs is missing
 /// (`topology-aware-observability` contract requirement). Reads are bounded to the devices
@@ -218,14 +217,12 @@ pub(in crate::monitor) fn collect_per_tier_io(
     diskstats_text: &str,
     fallback: &BTreeSet<String>,
     dm_aliases: &BTreeMap<String, String>,
-) -> (
-    TierIoStats,
-    TierIoStats,
-    TierIoStats,
-    u64,
-    u64,
-    Option<&'static str>,
-) {
+) -> TierIoSnapshot {
+    let active_zram = super::swap_tier_device_names(entries).zram;
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get().min(u32::MAX as usize) as u32)
+        .unwrap_or(0);
+    let mut cpu_readings = BTreeMap::new();
     let diskstats_devs = parse_diskstats_map(diskstats_text, fallback, dm_aliases);
     let mut zram = TierIoStats::default();
     let mut vram = TierIoStats::default();
@@ -238,9 +235,17 @@ pub(in crate::monitor) fn collect_per_tier_io(
         if matches!(tier, DiskstatsTier::Other) {
             continue;
         }
-        let sysfs_reading = fs::read_to_string(sys_block.join(&dev).join("stat"))
-            .ok()
-            .and_then(|text| parse_sysfs_block_stat(&text));
+        if matches!(tier, DiskstatsTier::Zram) && !active_zram.contains(&dev) {
+            continue;
+        }
+        let stat = fs::read_to_string(sys_block.join(&dev).join("stat")).ok();
+        if matches!(tier, DiskstatsTier::Zram)
+            && let Some(row) = stat.as_deref()
+            && let Some(sample) = parse_zram_cpu_stat(&dev, row, cpu_count)
+        {
+            cpu_readings.insert(dev.clone(), sample);
+        }
+        let sysfs_reading = stat.as_deref().and_then(parse_sysfs_block_stat);
         let counters = if let Some((rb, wb)) = sysfs_reading {
             used_sysfs = true;
             Some((rb, wb))
@@ -276,7 +281,15 @@ pub(in crate::monitor) fn collect_per_tier_io(
         (false, true) => Some("diskstats_crosscheck"),
         (false, false) => None,
     };
-    (zram, vram, disk, swap_read_bytes, swap_write_bytes, source)
+    TierIoSnapshot {
+        zram,
+        vram,
+        disk,
+        swap_read_bytes,
+        swap_write_bytes,
+        source,
+        zram_cpu: aggregate_zram_cpu(&active_zram, &cpu_readings),
+    }
 }
 
 #[cfg(test)]

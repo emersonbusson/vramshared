@@ -58,6 +58,19 @@ impl<T: Send + 'static> Lane<T> {
 
 pub(super) struct Probe<T>(Lane<(Instant, mpsc::SyncSender<T>)>);
 
+struct Pending<T> {
+    deadline: Instant,
+    reply: mpsc::Receiver<T>,
+}
+
+impl<T> Pending<T> {
+    fn receive(self) -> Option<T> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let result = self.reply.recv_timeout(remaining).ok()?;
+        (Instant::now() < self.deadline).then_some(result)
+    }
+}
+
 impl<T: Send + 'static> Probe<T> {
     pub(super) fn start(mut read: impl FnMut() -> T + Send + 'static) -> std::io::Result<Self> {
         Lane::start(
@@ -76,17 +89,62 @@ impl<T: Send + 'static> Probe<T> {
     }
 
     pub(super) fn sample(&self, budget: Duration) -> Option<T> {
-        let deadline = Instant::now().checked_add(budget)?;
+        self.request(Instant::now().checked_add(budget)?)?.receive()
+    }
+
+    fn request(&self, deadline: Instant) -> Option<Pending<T>> {
         // Each request has a private reply channel. An old completion can
         // never be mistaken for the next sample, even after a long stall.
         let (tx, rx) = mpsc::sync_channel(1);
         if !self.0.submit((deadline, tx)) {
             return None;
         }
-        let result = rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()?;
-        (Instant::now() < deadline).then_some(result)
+        Some(Pending {
+            deadline,
+            reply: rx,
+        })
+    }
+}
+
+/// Start one external read while the terminal is waiting for its next frame.
+/// Local counters remain independent even if the shared filesystem blocks.
+pub(super) struct FrameProbe<T> {
+    owner: Option<Probe<T>>,
+    pending: Option<Pending<T>>,
+    read: fn() -> T,
+}
+
+impl<T: Send + 'static> FrameProbe<T> {
+    pub(super) fn new(read: fn() -> T) -> Self {
+        Self {
+            owner: None,
+            pending: None,
+            read,
+        }
+    }
+
+    pub(super) fn prepare(&mut self, tick: Instant) {
+        if self.pending.is_some()
+            || tick.saturating_duration_since(Instant::now()) > Duration::from_millis(800)
+        {
+            return;
+        }
+        if self.owner.as_ref().is_none_or(Probe::finished) {
+            self.owner = Probe::start(self.read).ok();
+        }
+        // At most one input polling interval past the target frame time.
+        self.pending = self
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.request(tick.checked_add(Duration::from_millis(100))?));
+    }
+
+    pub(super) fn take(&mut self) -> Option<T> {
+        let now = Instant::now();
+        self.prepare(now);
+        let mut pending = self.pending.take()?;
+        pending.deadline = pending.deadline.min(now + Duration::from_millis(100));
+        pending.receive()
     }
 }
 
@@ -95,6 +153,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     const WAIT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn terminal_prefetch_keeps_one_owner_and_discards_late_status() -> std::io::Result<()> {
+        let (started, ready) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let mut n = 0;
+        let mut probe = FrameProbe::new(|| 0);
+        probe.owner = Some(Probe::start(move || {
+            n += 1;
+            if n == 1 {
+                let _ = started.send(());
+                let _ = hold.recv_timeout(WAIT);
+            }
+            n
+        })?);
+        probe.prepare(Instant::now() + WAIT);
+        assert!(probe.pending.is_none());
+        let tick = Instant::now() + Duration::from_millis(150);
+        probe.prepare(tick);
+        ready.recv_timeout(WAIT).unwrap();
+        let deadline = probe.pending.as_ref().unwrap().deadline;
+        probe.prepare(Instant::now());
+        assert_eq!(probe.pending.as_ref().unwrap().deadline, deadline);
+        assert_eq!(probe.take(), None);
+        release.send(()).unwrap();
+        assert_eq!(probe.take(), Some(2));
+        Ok(())
+    }
 
     #[test]
     fn stalled_publisher_retains_only_latest_and_never_blocks_drop() -> std::io::Result<()> {

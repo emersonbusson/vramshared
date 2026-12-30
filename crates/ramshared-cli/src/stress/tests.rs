@@ -255,3 +255,28 @@ mod ramp_and_rate_metrics;
 mod stress_extra;
 #[path = "tests/tier_folds_and_budget.rs"]
 mod tier_folds_and_budget;
+
+#[test]
+fn default_stress_environment_read_only_methods_and_buffer_helpers() {
+    struct DefaultEnv;
+    impl StressEnvironment for DefaultEnv {}
+
+    let env = DefaultEnv;
+    let _ = env.is_wsl2();
+    let _ = env.read_mem_info();
+    let _ = env.read_swap_tiers();
+    let _ = env.read_swap_tier_capacities();
+    let _ = env.read_cache_status_sample();
+    let _ = env.current_kernel_faults();
+    let _ = env.read_psi_full();
+    let _ = env.read_sysctl_min_free_kib();
+    let _ = env.read_buddyinfo_reading();
+    let _ = env.read_tier_disk_io();
+    assert!(env.read_gpu_cache_telemetry().is_none());
+    let _ = env.read_zram_compression();
+    let _ = env.count_kernel_hung_tasks();
+    let mut buf = env.allocate_buffer(16);
+    assert_eq!(buf.len(), 16);
+    env.pageout_buffer(&mut buf);
+    env.report_progress("verify", None, 1, 1, 16, 16);
+}

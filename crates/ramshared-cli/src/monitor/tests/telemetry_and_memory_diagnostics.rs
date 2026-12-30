@@ -1,4 +1,5 @@
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -6,6 +7,119 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use super::*;
+
+#[test]
+fn process_scan_round_trips_partial_and_complete_frames() {
+    #[derive(serde::Deserialize)]
+    struct ProcessFrame {
+        schema_version: u32,
+        control_plane: ControlPlaneObservation,
+        process_totals: ProcessMemoryTotals,
+        errors: Vec<String>,
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("proc");
+    let frame = || {
+        let mut current = observation(true, false);
+        current.errors.clear();
+        (current.top_processes, current.process_totals) =
+            process_view(&root, &mut current.control_plane, &mut current.errors);
+        let [compat, live] = [4_u32, 5].map(|version| {
+            current
+                .status
+                .insert("schema_version".into(), version.into());
+            let bytes = serde_json::to_vec(&current).unwrap();
+            let wire: Value = serde_json::from_slice(&bytes).unwrap();
+            let decoded: ProcessFrame = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded.schema_version, version);
+            let plane = &decoded.control_plane;
+            let fields = &wire["control_plane"];
+            assert_eq!(
+                fields["unmanaged_pressure_state"],
+                plane.unmanaged_memory_state
+            );
+            assert_eq!(fields["unmanaged_pressure_kib"], plane.unmanaged_memory_kib);
+            assert_eq!(fields["unmanaged_processes"], plane.unmanaged_processes);
+            decoded
+        });
+        assert_eq!(compat.errors, live.errors);
+        assert_eq!(compat.process_totals.rss_kib, live.process_totals.rss_kib);
+        assert_eq!(
+            compat.control_plane.unmanaged_memory_state,
+            live.control_plane.unmanaged_memory_state
+        );
+        live
+    };
+    let missing = frame();
+    assert_eq!(missing.control_plane.unmanaged_memory_state, "UNCLASSIFIED");
+    assert_eq!(missing.process_totals.rss_kib, None);
+    assert_eq!(missing.errors, ["process_scan_incomplete"]);
+    fs::create_dir(&root).unwrap();
+    let empty = frame();
+    assert_eq!(empty.process_totals.rss_kib, Some(0));
+    assert_eq!(empty.control_plane.unmanaged_memory_state, "NONE");
+    assert!(empty.errors.is_empty());
+    let dir = root.join("123");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("comm"), "process\n").unwrap();
+    fs::write(dir.join("status"), "VmRSS: 524288 kB\nVmSwap: 0 kB\n").unwrap();
+    fs::write(dir.join("cgroup"), "0::/external\n0::/other\n").unwrap();
+    let unknown = frame();
+    assert_eq!(unknown.control_plane.unmanaged_memory_state, "UNCLASSIFIED");
+    assert_eq!(unknown.process_totals.rss_kib, Some(524288));
+    fs::write(dir.join("cgroup"), "0::/external\n").unwrap();
+    let external = frame();
+    assert_eq!(
+        external.control_plane.unmanaged_memory_state,
+        "UNMANAGED_MEMORY"
+    );
+    assert_eq!(external.control_plane.unmanaged_memory_kib, 524288);
+    assert!(external.errors.is_empty());
+    fs::write(dir.join("status"), vec![b'a'; 16385]).unwrap();
+    let oversized = frame();
+    assert_eq!(oversized.process_totals.rss_kib, None);
+    assert_eq!(
+        oversized.control_plane.unmanaged_memory_state,
+        "UNCLASSIFIED"
+    );
+    assert_eq!(oversized.errors, ["process_scan_incomplete"]);
+}
+
+#[test]
+fn external_usage_includes_a_hidden_eleventh_row() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let managed = "0::/ramshared.slice/ramshared-workloads.slice/build.scope\n";
+    for i in 0..11 {
+        let dir = root.join(i.to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("comm"), format!("worker{i}")).unwrap();
+        fs::write(dir.join("cgroup"), managed).unwrap();
+        let rss = if i == 10 { 524288 } else { 1048576 };
+        fs::write(
+            dir.join("status"),
+            format!("VmRSS: {rss} kB\nVmSwap: 0 kB\n"),
+        )
+        .unwrap();
+    }
+    for (group, expected, kib) in [
+        (managed, "NONE", 0),
+        ("0::/external\n", "UNMANAGED_MEMORY", 524288),
+    ] {
+        fs::write(root.join("10/cgroup"), group).unwrap();
+        let mut plane = ControlPlaneObservation::default();
+        let mut errors = vec![];
+        let (top, totals) = process_view(root, &mut plane, &mut errors);
+        assert!(errors.is_empty());
+        assert_eq!(top.len(), 10);
+        assert!(top.iter().all(|row| row.managed));
+        assert_eq!(totals.visible_processes, 11);
+        assert_eq!(totals.rss_kib, Some(11010048));
+        assert_eq!(plane.unmanaged_memory_state, expected);
+        assert_eq!(plane.unmanaged_memory_kib, kib);
+        assert_eq!(plane.unmanaged_processes, u64::from(kib > 0));
+    }
+}
 
 /// The running revision and the host install time answer different
 /// questions and are rendered as separate facts, never merged into one
@@ -39,7 +153,7 @@ fn dashboard_displays_build_revision_and_host_install_time_separately() {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
-        release_installed: false,
+        release_installed: Some(false),
         detected_gpu: None,
         host_wddm_gpu: None,
     };
@@ -104,6 +218,24 @@ fn benchmark_evidence_comes_from_the_flag_or_the_install_root_and_never_from_the
         (12.0, 22.0, 0.3, 1.2, "PASS".to_string())
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_matching_median_cannot_qualify_a_duration_in_the_wrong_unit() {
+    let mut evidence = benchmark_evidence_fixture();
+    let duration = &mut evidence["metrics"]["reclaim_duration_ms"];
+    duration["samples"] = serde_json::json!([25.0, 20.0, 23.0, 21.0]);
+    duration["n"] = serde_json::json!(4);
+    let (root, path) = monitor_benchmark_path("duration-unit", &evidence.to_string());
+    assert_eq!(
+        read_benchmark_qualification(&path),
+        (12.0, 22.0, 0.3, 1.2, "PASS".to_string())
+    );
+    evidence["metrics"]["reclaim_duration_ms"]["unit"] = serde_json::json!("s");
+    fs::write(&path, evidence.to_string()).unwrap();
+    let result = read_benchmark_qualification(&path);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(result.4, "AWAITING_QUALIFICATION");
 }
 
 /// "There is no evidence here" and "there is evidence here and it does not

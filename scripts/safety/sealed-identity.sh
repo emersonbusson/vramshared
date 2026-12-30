@@ -52,27 +52,23 @@ sealed_identity_has_unicode_boundary_whitespace() {
 
 # Prints the accepted line on stdout and returns 1 with no output on refusal.
 sealed_identity_read_line() {
-  local path=$1 line stripped probe LC_ALL=C
+  local path=$1 line stripped probe='' LC_ALL=C
   sealed_identity_is_regular_file "$path" || return 1
   # Bash normally discards NUL bytes while reading into a variable. A NUL
   # delimiter makes it visible; the byte limit also bounds this probe.
   if IFS= read -r -d '' -n 4097 probe <"$path"; then
     return 1
   fi
-  line=
-  IFS= read -r line <"$path" || [[ -n $line ]] || return 1
-  [[ -n $line ]] || return 1
+  # Parse only the bounded bytes already captured. Reopening the path for
+  # the first line or the line count could combine different files.
+  line=${probe%$'\n'}
+  [[ -n $line && $line != *$'\n'* ]] || return 1
   # The installed packages declare the provider of this validator. Refuse if
   # it is absent or if any byte sequence is not valid UTF-8; never normalize.
   command -v iconv >/dev/null 2>&1 || return 1
   if ! printf '%s' "$line" | LC_ALL=C iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
     return 1
   fi
-  # Exactly one line: a second record must not exist, not even an empty one.
-  # `wc -l` counts newlines (so a file with no final newline is 0 and
-  # "0.15.0\n\n" is 2); `sed -n '2p'` catches a trailing record `wc` undercounts.
-  [[ $(wc -l <"$path") -le 1 ]] || return 1
-  [[ -z $(sed -n '2p' "$path") ]] || return 1
   # `line.trim() == line` — refuse surrounding whitespace instead of stripping.
   stripped=$line
   stripped=${stripped#"${stripped%%[![:space:]]*}"}

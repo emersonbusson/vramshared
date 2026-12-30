@@ -127,9 +127,8 @@ impl Sample {
     }
 
     pub(crate) fn verified_mib_per_sec(&self) -> Option<f64> {
-        let work = self.work?;
-        (work.latency_ms > 0.0)
-            .then(|| work.verified_bytes as f64 * 1_000.0 / (MIB as f64 * work.latency_ms))
+        let work = self.work.filter(|work| work.latency_ms > 0.0)?;
+        Some(work.verified_bytes as f64 * 1_000.0 / (MIB as f64 * work.latency_ms))
     }
 
     fn rate(

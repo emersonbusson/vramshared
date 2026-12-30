@@ -7,7 +7,7 @@
 # File: scripts/safety/test-release-update-cases.sh
 # Sourced release update and installer cases; the preflight suite owns fixtures.
 
-# SPEC control-plane-and-release-resilience T6 (RF-7/DT-6): a candidate that
+# A candidate that
 # is older or equal is refused; the ordering uses the monotonic commit count.
 release_is_newer_refuses_older_or_equal() {
   # shellcheck source=scripts/safety/release-identity.sh
@@ -23,7 +23,7 @@ release_is_newer_refuses_older_or_equal() {
   return 0
 }
 
-# SPEC T7 (RF-7/DT-6): a strictly newer candidate on the same tag base is
+# A strictly newer candidate on the same tag base is
 # allowed, including when the running base carries a dirty mark.
 release_is_newer_accepts_strictly_newer_same_base() {
   # shellcheck source=scripts/safety/release-identity.sh
@@ -39,7 +39,7 @@ release_is_newer_accepts_strictly_newer_same_base() {
   return 0
 }
 
-# SPEC T8 (RF-7/DT-6): a dirty candidate or unparseable identity has no sound
+# A dirty candidate or unparseable identity has no sound
 # ordering and is refused; strict SemVer cross-base progression (v0.14.1 -> v1.0.0 -> v1.0.1) is ordered.
 release_is_newer_refuses_cross_base_and_dirty() {
   # shellcheck source=scripts/safety/release-identity.sh
@@ -480,6 +480,43 @@ test_sealed_identity_refuses_embedded_nul() {
   pass sealed_identity_refuses_embedded_nul
 }
 
+test_sealed_identity_uses_one_bounded_sample() {
+  local root output
+  root=$(mktemp -d "$TEST_ROOT/identity-single-read.XXXXXX")
+  source "$REPO_ROOT/scripts/safety/sealed-identity.sh"
+  printf 'first\nsecond\n' >"$root/identity"
+  # Replace the pathname immediately after the first read. Later reads must
+  # never turn the rejected two-record sample into a valid identity.
+  if output=$(
+    read() {
+      local status=0
+      builtin read "$@" || status=$?
+      printf 'replacement\n' >"$root/new"
+      mv -- "$root/new" "$root/identity"
+      return "$status"
+    }
+    sealed_identity_read_line "$root/identity"
+  ); then
+    fail "sealed identity combined two different file observations: $output"
+    return
+  fi
+  [[ -z $output && $(<"$root/identity") == replacement ]] || {
+    fail 'identity replacement fixture did not run or leaked rejected bytes'
+    return
+  }
+  printf '%04095d\n' 0 >"$root/identity"
+  sealed_identity_read_line "$root/identity" >/dev/null || {
+    fail 'sealed identity rejected a newline at the byte limit'
+    return
+  }
+  printf '%04096d\n' 0 >"$root/identity"
+  if sealed_identity_read_line "$root/identity" >/dev/null; then
+    fail 'sealed identity did not count the trailing newline in its limit'
+    return
+  fi
+  pass sealed_identity_uses_one_bounded_sample
+}
+
 test_sealed_identity_matches_rust_utf8_and_trim_boundaries() {
   local root whitespace output
   local -a unicode_whitespace=(
@@ -549,7 +586,7 @@ test_sealed_identity_fails_closed_without_iconv() {
   pass sealed_identity_fails_closed_without_iconv
 }
 
-# SPEC control-plane-and-release-resilience adapter checks for `install-release.sh`
+# Release adapter checks for `install-release.sh`
 # and `auto-update.sh`: native `ramshared install` owns signature trust,
 # bundle selection, downgrade guards, and execution without running unverified
 # candidate binaries.

@@ -23,8 +23,11 @@ impl HostMemorySnapshot {
         self.commit_limit_bytes.checked_sub(self.commit_total_bytes)
     }
 
-    pub(super) fn age_ms(&self, now_unix_ms: u64) -> Option<u64> {
-        now_unix_ms.checked_sub(self.sampled_at_unix_ms)
+    pub(super) fn age_ms(&self, observation: &Observation) -> Option<u64> {
+        observation
+            .epoch_ms
+            .checked_sub(self.sampled_at_unix_ms)?
+            .checked_add(observation.sample_age_ms)
     }
 }
 
@@ -56,10 +59,7 @@ pub(super) fn host_memory_line(observation: &Observation, language: Language) ->
     let Some(host) = host_memory_snapshot(observation) else {
         return format!(" {}: {}", text.host_windows, text.not_measured);
     };
-    if host
-        .age_ms(observation.epoch_ms)
-        .is_none_or(|age| age > 15_000)
-    {
+    if host.age_ms(observation).is_none_or(|age| age > 15_000) {
         return format!(" {}: {}", text.host_windows, text.stale);
     }
     format!(

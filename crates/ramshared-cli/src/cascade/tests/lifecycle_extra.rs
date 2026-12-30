@@ -138,12 +138,26 @@ fn demote_reader_rejects_links_fifos_and_oversized_files() {
 }
 
 #[test]
-fn status_timestamp_falls_back_to_a_numeric_epoch() {
-    clear_test_seams();
-    push_sh("date", Err("fixture unavailable"));
-    let stamp = super::super::status_view::status_timestamp();
-    clear_test_seams();
-    assert!(stamp.parse::<u64>().is_ok());
+fn status_timestamp_formats_utc_iso_and_falls_back_to_numeric_epoch() {
+    assert_eq!(
+        super::super::status_view::status_timestamp_for_secs(0),
+        "1970-01-01T00:00:00+00:00"
+    );
+    assert_eq!(
+        super::super::status_view::status_timestamp_for_secs(1_709_251_199),
+        "2024-02-29T23:59:59+00:00"
+    );
+    let current = super::super::status_view::status_timestamp();
+    assert_eq!(
+        current.len(),
+        25,
+        "expected YYYY-MM-DDTHH:MM:SS+00:00: {current}"
+    );
+    assert!(current.ends_with("+00:00"), "{current}");
+    let overflow = 253_402_300_800u64;
+    let fallback = super::super::status_view::status_timestamp_for_secs(overflow);
+    assert_eq!(fallback, overflow.to_string());
+    assert!(fallback.parse::<u64>().is_ok());
 }
 
 #[test]
@@ -348,4 +362,82 @@ fn pressure_refusals_and_snapshot_helpers_report_each_structural_fault() {
     set_test_swaps(Some("Filename Type Size Used Priority\n"));
     assert!(stress_readiness().is_err());
     assert!(stress_continuation().is_err());
+}
+
+#[test]
+fn sh_executes_real_command_and_reports_nonzero_or_missing_binary() {
+    clear_test_seams();
+    assert_eq!(sh("/bin/true", &[]).unwrap(), "");
+    assert!(sh("/bin/false", &[]).is_err());
+    assert!(sh("/nonexistent/ramshared-missing-command", &[]).is_err());
+}
+
+#[test]
+fn guardian_proof_retries_transient_ntfs_permission_denied_and_recovers() {
+    let mut attempts = 0usize;
+    let now = std::time::SystemTime::now();
+    let result = sealed_origin::read_current_guardian_proof(|| {
+        attempts += 1;
+        if attempts <= 2 {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            Ok(("{\"state\":\"HEALTHY\"}".to_string(), now))
+        }
+    });
+    assert_eq!(attempts, 3);
+    assert_eq!(result.unwrap().0, "{\"state\":\"HEALTHY\"}");
+}
+
+#[test]
+fn guardian_proof_fails_closed_after_persistent_permission_denied() {
+    let mut attempts = 0usize;
+    let err = sealed_origin::read_current_guardian_proof(|| {
+        attempts += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    })
+    .unwrap_err();
+    assert_eq!(attempts, 4);
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn guardian_proof_does_not_retry_permanent_invalid_data() {
+    let mut attempts = 0usize;
+    let err = sealed_origin::read_current_guardian_proof(|| {
+        attempts += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+    })
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[cfg(unix)]
+#[test]
+fn guardian_proof_retries_would_block_and_estale_and_recovers() {
+    let mut attempts = 0usize;
+    let now = std::time::SystemTime::now();
+    let result = sealed_origin::read_current_guardian_proof(|| {
+        attempts += 1;
+        match attempts {
+            1 => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            2 => Err(std::io::Error::from_raw_os_error(libc::ESTALE)),
+            _ => Ok(("{\"state\":\"HEALTHY\"}".to_string(), now)),
+        }
+    });
+    assert_eq!(attempts, 3);
+    assert_eq!(result.unwrap().0, "{\"state\":\"HEALTHY\"}");
+}
+
+#[test]
+fn guardian_proof_stops_retrying_when_deadline_is_exhausted() {
+    let mut attempts = 0usize;
+    let err = sealed_origin::read_current_guardian_proof(|| {
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    })
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 }

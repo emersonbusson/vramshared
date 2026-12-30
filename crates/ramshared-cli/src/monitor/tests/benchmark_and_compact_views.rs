@@ -136,6 +136,45 @@ fn helper_failures_are_explicit() {
 }
 
 #[test]
+fn managed_docker_observation_follows_the_systemd_slice_tree() {
+    let root = std::env::temp_dir().join(format!("ramshared-docker-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let mut cp = ControlPlaneObservation::default();
+    observe_workload_groups(&root, &mut cp);
+    assert_eq!(cp.docker_slice_populated, None);
+    fs::write(root.join("cgroup.controllers"), "cpu memory io\n").unwrap();
+    let old = root.join("ramshared-workloads.slice/ramshared-workloads-docker.slice");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("memory.current"), "1234\n").unwrap();
+    observe_workload_groups(&root, &mut cp);
+    assert_eq!(cp.docker_slice_populated, Some(false));
+    assert_eq!(cp.docker_memory_current_bytes, None);
+    let parent = root.join("ramshared.slice/ramshared-workloads.slice");
+    let docker = parent.join("ramshared-workloads-docker.slice");
+    fs::create_dir_all(&docker).unwrap();
+    fs::create_dir(parent.join("ramshared-job.scope")).unwrap();
+    fs::write(parent.join("fake.scope"), "").unwrap();
+    fs::write(parent.join("memory.events"), "oom 5\noom_kill 1\n").unwrap();
+    fs::write(docker.join("memory.current"), "0\n").unwrap();
+    for (raw, expected) in [
+        ("populated 1\nfrozen 0\n", Some(true)),
+        ("populated 0\n", Some(false)),
+        ("populated 2\n", None),
+        ("populated 1\npopulated 0\n", None),
+        ("populated 1 extra\n", None),
+        ("", None),
+    ] {
+        fs::write(docker.join("cgroup.events"), raw).unwrap();
+        observe_workload_groups(&root, &mut cp);
+        assert_eq!(cp.docker_slice_populated, expected);
+        assert_eq!(cp.docker_memory_current_bytes, Some(0));
+        assert_eq!(cp.active_scopes, 1);
+        assert_eq!(cp.memory_events.oom_kill, Some(1));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn monitor_v4_records_full_pressure_and_sanitized_topn() {
     let root = std::env::temp_dir().join(format!("ramshared-monitor-proc-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -144,7 +183,7 @@ fn monitor_v4_records_full_pressure_and_sanitized_topn() {
     fs::write(process.join("comm"), "build worker\n").unwrap();
     fs::write(
         process.join("cgroup"),
-        "0::/ramshared-workloads.slice/ramshared-build-fixture.scope\n",
+        "0::/ramshared.slice/ramshared-workloads.slice/ramshared-build-fixture.scope\n",
     )
     .unwrap();
     fs::write(process.join("status"), "VmRSS:\t2048 kB\nVmSwap:\t64 kB\n").unwrap();
@@ -156,6 +195,16 @@ fn monitor_v4_records_full_pressure_and_sanitized_topn() {
     fs::write(process.join("io"), "read_bytes: 10\nwrite_bytes: 20\n").unwrap();
     fs::write(process.join("cmdline"), "--token=do-not-persist").unwrap();
     let (top, totals) = collect_process_snapshot(&root, 10);
+    assert!(top[0].managed);
+    for other in [
+        "/system.slice/ramshared-workloads-fake.scope",
+        "/ramshared.slice/ramshared-workloads.slice.backup",
+        "/ramshared.slice/ramshared-workloads!.slice/foo",
+        "/ramshared-workloads.slice/job.scope",
+    ] {
+        fs::write(process.join("cgroup"), format!("0::{other}\n")).unwrap();
+        assert!(!collect_process_snapshot(&root, 10).0[0].managed);
+    }
     let serialized = serde_json::to_string(&top).unwrap();
     assert_eq!(top.len(), 1);
     assert_eq!(top[0].comm, "buildworker");
@@ -325,7 +374,7 @@ fn monitor_keeps_an_estimate_budget_record_and_marks_it() {
     );
 }
 
-/// An aged budget is a **record**, not an absence (DT-8). The worker
+/// An aged budget is a **record**, not an absence. The worker
 /// spoke; only the reading went cold. Collapsing it to the absence
 /// wording told an operator the driver never published a budget at all.
 #[test]

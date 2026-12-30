@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -456,7 +457,7 @@ mod tests {
             restart_executable: None,
             runtime_notice: None,
             update_notice: None,
-            release_installed: true,
+            release_installed: Some(true),
             detected_gpu: None,
             host_wddm_gpu: None,
         };

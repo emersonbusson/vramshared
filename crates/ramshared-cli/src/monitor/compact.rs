@@ -15,49 +15,68 @@ use super::*;
 /// suggest otherwise: the logical figure is always rendered as "VRAM cache
 /// logical", never as memory available to the host.
 ///
-/// The two store counters name **cache residency**, not a compression
-/// mechanism. When compression is off by default this tier stores raw
-/// pages at 1:1, so "compressed payload" named a mechanism the tier does not
-/// use — the same false noun `huge_pages` used before it was renamed to
-/// `incompressible`. The wire keys stay `compressed_payload_bytes` /
-/// `raw_payload_bytes` (they live in `ramshared-vram`); the operator-facing
-/// noun names what the counter actually is: how many cached bytes are
-/// resident in the encoded store versus the raw store. No compression ratio
-/// is derivable from these two figures alone and none is printed.
+/// The wire keys `compressed_payload_bytes` and `raw_payload_bytes` measure
+/// cache residency. Even with compression off, both stores may hold data.
+/// Their sizes alone cannot establish a compression ratio.
 ///
 /// Byte counts go through [`format_volume_bytes`], the monitor's one renderer
 /// for a byte figure. An ad-hoc whole-MiB division collapsed a real 512 KiB
 /// workspace to `0 MiB` — a present measurement printed as if the cache were
 /// empty — and a second byte renderer is how that kind of drift gets in.
-pub(super) fn format_cache_telemetry_labels(cache: &WorkerCacheTelemetry) -> String {
+pub(super) fn format_cache_telemetry_labels(
+    language: Language,
+    cache: &WorkerCacheTelemetry,
+) -> String {
     let refusal = cache
         .codec
         .refusal_reason
         .as_deref()
         .map(|reason| format!(" ({reason})"))
         .unwrap_or_default();
-    format!(
-        "VRAM cache logical: {} | VRAM cache slabs: {} | codec workspace: {} | encoded cached: {} | raw cached: {} | raw bypass: {} | metadata: {} | codec: {}/{}{} | codec errors: integrity={} decode={} timeout={}",
-        format_volume_bytes(cache.logical_cached_bytes).trim(),
-        format_volume_bytes(cache.physical_cache_slab_bytes).trim(),
-        format_volume_bytes(cache.codec_workspace_bytes).trim(),
-        format_volume_bytes(cache.compressed_payload_bytes).trim(),
-        format_volume_bytes(cache.raw_payload_bytes).trim(),
-        format_volume_bytes(cache.raw_bypass_bytes).trim(),
-        cache
-            .metadata_bytes
-            .map(|bytes| format_volume_bytes(bytes).trim().to_owned())
-            .or_else(|| cache
-                .device_metadata_lower_bound_bytes
-                .map(|bytes| format!("at least {} (partial)", format_volume_bytes(bytes).trim())))
-            .unwrap_or_else(|| "unavailable".into()),
-        cache.codec.capability.as_str(),
-        cache.codec.state.as_str(),
-        refusal,
-        cache.codec_integrity_errors,
-        cache.codec_decode_errors,
-        cache.codec_timeouts,
-    )
+    let volume = |bytes| format_volume_bytes(bytes).trim().to_owned();
+    let logical = volume(cache.logical_cached_bytes);
+    let slabs = volume(cache.physical_cache_slab_bytes);
+    let workspace = volume(cache.codec_workspace_bytes);
+    let encoded = volume(cache.compressed_payload_bytes);
+    let raw = volume(cache.raw_payload_bytes);
+    let bypass = volume(cache.raw_bypass_bytes);
+    let metadata = match (
+        cache.metadata_bytes,
+        cache.device_metadata_lower_bound_bytes,
+    ) {
+        (Some(bytes), _) => volume(bytes),
+        (_, Some(bytes)) => match language {
+            Language::En => format!("at least {} (partial)", volume(bytes)),
+            Language::PtBr => format!("pelo menos {} (parcial)", volume(bytes)),
+        },
+        _ => unavailable_label(language).to_owned(),
+    };
+    let capability = cache.codec.capability.as_str();
+    let state = cache.codec.state.as_str();
+    let integrity = cache.codec_integrity_errors;
+    let decode = cache.codec_decode_errors;
+    let timeout = cache.codec_timeouts;
+    match language {
+        Language::En => format!(
+            "VRAM cache logical: {logical} | VRAM cache slabs: {slabs} | codec workspace: {workspace} | encoded cached: {encoded} | raw cached: {raw} | raw bypass: {bypass} | metadata: {metadata} | codec: {capability}/{state}{refusal} | codec errors: integrity={integrity} decode={decode} timeout={timeout}"
+        ),
+        Language::PtBr => {
+            use i18n::pt_br::{
+                CACHE_BYPASS, CACHE_ENCODED, CACHE_LOGICAL, CACHE_METADATA, CACHE_RAW, CACHE_SLABS,
+                CACHE_WORKSPACE, CODEC_DECODE, CODEC_ERRORS, CODEC_INTEGRITY, CODEC_TIMEOUT,
+            };
+            format!(
+                "{CACHE_LOGICAL}: {logical} | {CACHE_SLABS}: {slabs} | {CACHE_WORKSPACE}: {workspace} | {CACHE_ENCODED}: {encoded} | {CACHE_RAW}: {raw} | {CACHE_BYPASS}: {bypass} | {CACHE_METADATA}: {metadata} | Codec: {capability}/{state}{refusal} | {CODEC_ERRORS}: {CODEC_INTEGRITY}={integrity} {CODEC_DECODE}={decode} {CODEC_TIMEOUT}={timeout}"
+            )
+        }
+    }
+}
+
+fn unavailable_label(language: Language) -> &'static str {
+    match language {
+        Language::En => "unavailable",
+        Language::PtBr => "indisponível",
+    }
 }
 
 /// Bytes in one KiB. The capacity document reports KiB; the one byte renderer
@@ -75,9 +94,15 @@ const BYTES_PER_KIB: u64 = 1024;
 ///
 /// `None` is "the capacity document did not carry this key" — not a measured
 /// zero — and prints `unknown`.
-pub(super) fn compact_capacity_cell(kib: Option<u64>) -> String {
+pub(super) fn compact_capacity_cell(language: Language, kib: Option<u64>) -> String {
     kib.map_or_else(
-        || "unknown".to_string(),
+        || {
+            match language {
+                Language::En => "unknown",
+                Language::PtBr => "sem leitura",
+            }
+            .to_owned()
+        },
         |kib| {
             format_volume_bytes(kib.saturating_mul(BYTES_PER_KIB))
                 .trim()
@@ -94,10 +119,11 @@ pub(super) fn compact_capacity_cell(kib: Option<u64>) -> String {
 /// read at print time: one frame carries one clock, and the dashboard's GPU
 /// rows already age at that stamp. Asking the same question at two instants
 /// is how the compact line and the panel could disagree about one sample.
-pub(super) fn compact_report(observation: &Observation) -> String {
+pub(super) fn compact_report(language: Language, observation: &Observation) -> String {
     let capacity = observation.value("capacity").and_then(Value::as_object);
     let number = |key: &str| {
         compact_capacity_cell(
+            language,
             capacity
                 .and_then(|value| value.get(key))
                 .and_then(Value::as_u64),
@@ -106,12 +132,13 @@ pub(super) fn compact_report(observation: &Observation) -> String {
     let memory_pressure = if observation.control_plane.memory_psi_available {
         format!("{:.2}%", observation.control_plane.memory_psi_full_avg10)
     } else {
-        "unavailable".to_string()
+        unavailable_label(language).to_owned()
     };
     // Cache occupancy is rendered on its own line with explicit
     // VRAM-cache labels, never merged into the guest/host memory figures.
     // The row owns its two refusals; see [`cache_telemetry_row`].
     let cache_line = cache_telemetry_row(
+        language,
         observation.value("gpu_cache"),
         observation_sample_is_stale(observation),
         observation.epoch_ms,
@@ -121,22 +148,32 @@ pub(super) fn compact_report(observation: &Observation) -> String {
     // vocabulary the reserve is the untouchable floor the admission path
     // enforces (`vram_reserve_enforced_mib` on the GPU panel), and two faces
     // of one monitor must not use one name for two different quantities.
-    format!(
-        "VRAM cached: {} | GPU headroom: {} | SSD authoritative: {} | memory pressure: {} | state: {}\n{}",
-        number("vram_cached_kib"),
-        number("gpu_headroom_kib"),
-        number("ssd_origin_written_kib"),
-        memory_pressure,
-        observation.string("overall_state"),
-        cache_line
-    )
+    let cached = number("vram_cached_kib");
+    let headroom = number("gpu_headroom_kib");
+    let origin = number("ssd_origin_written_kib");
+    let state = observation.string("overall_state");
+    match language {
+        Language::En => format!(
+            "VRAM cached: {cached} | GPU headroom: {headroom} | SSD authoritative: {origin} | memory pressure: {memory_pressure} | state: {state}\n{cache_line}"
+        ),
+        Language::PtBr => {
+            let state = if state == "unknown" {
+                "sem leitura".to_owned()
+            } else {
+                i18n::status_label(language, state)
+            };
+            format!(
+                "Cache na VRAM: {cached} | Margem disponível na GPU: {headroom} | Dados gravados no SSD de origem: {origin} | Pressão de memória: {memory_pressure} | Estado: {state}\n{cache_line}"
+            )
+        }
+    }
 }
 
 pub(super) fn run_compact(options: &MonitorOptions) -> Result<(), MonitorError> {
     let benchmark_evidence = options.benchmark_evidence_path();
     loop {
         let observation = collect_observation(&benchmark_evidence)?;
-        println!("{}", compact_report(&observation));
+        println!("{}", compact_report(options.language, &observation));
         if options.once {
             return Ok(());
         }
@@ -241,10 +278,29 @@ fn guardian_writer() -> std::io::Result<continuity::Lane<(u64, String)>> {
     })
 }
 
+const PROBE_BUDGET: Duration = Duration::from_millis(200);
+
+// A slow resident read can start during the previous tick's idle time.
+// Keep the first observation immediate and allow no extra wait after the
+// next tick. A fast read returns to the normal schedule on the next cycle.
+fn probe_lead(interval: Duration, completed_in: Option<Duration>) -> Duration {
+    if completed_in.is_some_and(|elapsed| elapsed <= PROBE_BUDGET) {
+        Duration::ZERO
+    } else {
+        interval.min(Duration::from_millis(600))
+    }
+}
+
+fn control_sample_fresh(complete: bool, probe_age: Duration, age_ms: u64) -> bool {
+    complete && probe_age <= PROBE_BUDGET && age_ms < 1000
+}
+
 pub(super) fn run_jsonl(options: &MonitorOptions) -> Result<(), MonitorError> {
     let benchmark_evidence = options.benchmark_evidence_path();
     let resident =
         !options.once && options.heartbeat.as_deref() == Some(Path::new(GUARDIAN_HEARTBEAT));
+    let interval = Duration::from_millis(options.interval_ms);
+    let mut lead = Duration::ZERO;
     let mut probe = None;
     let mut writer = None;
     loop {
@@ -256,17 +312,57 @@ pub(super) fn run_jsonl(options: &MonitorOptions) -> Result<(), MonitorError> {
         if resident && writer.as_ref().is_none_or(continuity::Lane::finished) {
             writer = guardian_writer().ok();
         }
-        let status = if resident {
-            probe
-                .as_ref()
-                .and_then(|reader| reader.sample(Duration::from_millis(200)))
-                .and_then(Result::ok)
+        let started = Instant::now();
+        let budget = lead + PROBE_BUDGET;
+        let (mut status, mut outcome) = if resident {
+            match probe.as_ref() {
+                None => (None, "worker_unavailable"),
+                Some(reader) => match reader.sample(budget) {
+                    Some(Ok(status)) => (Some(status), "complete"),
+                    Some(Err(MonitorError::Json(_))) => (None, "invalid_json"),
+                    Some(Err(_)) => (None, "read_failed"),
+                    None => (None, "deadline_or_busy"),
+                },
+            }
         } else {
-            Some(read_external_status()?)
+            (Some(read_external_status()?), "complete")
         };
+        let latency = started.elapsed();
+        if resident {
+            // A quick reply or a busy lane must not speed up local sampling.
+            if let Some(wait) = lead.checked_sub(latency) {
+                std::thread::sleep(wait);
+            }
+        }
+        let probe_age = started.elapsed();
+        if resident && status.is_some() && probe_age > budget {
+            // A host pause after receipt can also expire this observation.
+            status = None;
+            outcome = "expired";
+        }
         let complete = status.is_some();
-        let observation = collect_local(&benchmark_evidence, status);
-        if complete && options.output.is_some() && observation.sample_age_ms < 1000 {
+        let mut observation = collect_local(&benchmark_evidence, status);
+        if resident {
+            lead = probe_lead(interval, complete.then_some(latency));
+            let ms = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            observation
+                .status
+                .insert("cascade_probe_outcome".into(), outcome.into());
+            observation
+                .status
+                .insert("cascade_probe_wait_ms".into(), ms(latency).into());
+            observation
+                .status
+                .insert("cascade_probe_budget_ms".into(), ms(budget).into());
+            if complete {
+                observation.sample_age_ms = observation.sample_age_ms.saturating_add(ms(probe_age));
+            }
+        }
+        // Never lend the extra observation window to privileged consumers.
+        let control_age = if resident { probe_age } else { Duration::ZERO };
+        if options.output.is_some()
+            && control_sample_fresh(complete, control_age, observation.sample_age_ms)
+        {
             crate::cascade::root_status_cache::publish_from_observation(
                 &observation.status,
                 observation.epoch_ms,
@@ -290,7 +386,7 @@ pub(super) fn run_jsonl(options: &MonitorOptions) -> Result<(), MonitorError> {
         if options.once {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(options.interval_ms));
+        std::thread::sleep(interval - lead);
     }
 }
 
@@ -510,6 +606,34 @@ mod compact_continuity_tests {
     }
 
     #[test]
+    fn slow_status_uses_idle_time_without_extending_control_freshness() {
+        let interval = Duration::from_secs(1);
+        let slow = probe_lead(interval, None);
+        assert_eq!(slow, Duration::from_millis(600));
+        assert_eq!(
+            interval - slow + slow + PROBE_BUDGET,
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            probe_lead(Duration::from_millis(50), None),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            probe_lead(interval, Some(Duration::from_millis(120))),
+            Duration::ZERO
+        );
+        assert_eq!(probe_lead(interval, Some(Duration::from_millis(450))), slow);
+        assert!(control_sample_fresh(true, PROBE_BUDGET, 999));
+        assert!(!control_sample_fresh(
+            true,
+            PROBE_BUDGET + Duration::from_nanos(1),
+            1
+        ));
+        assert!(!control_sample_fresh(true, Duration::ZERO, 1000));
+        assert!(!control_sample_fresh(false, Duration::ZERO, 0));
+    }
+
+    #[test]
     fn missing_host_status_preserves_local_evidence_without_a_cached_healthy_state() {
         let sample = collect_local(Path::new("/nonexistent/ramshared-bench"), None);
         assert!(
@@ -540,8 +664,8 @@ mod compact_continuity_tests {
     -> std::io::Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        assert_eq!(compact_capacity_cell(None), "unknown");
-        assert_eq!(compact_capacity_cell(Some(512)), "512 KB");
+        assert_eq!(compact_capacity_cell(Language::En, None), "unknown");
+        assert_eq!(compact_capacity_cell(Language::En, Some(512)), "512 KB");
         assert!(max_log_bytes() > 0);
 
         let mut obs = collect_local(Path::new("/nonexistent/ramshared-bench"), None);
@@ -556,7 +680,7 @@ mod compact_continuity_tests {
         );
         obs.status
             .insert("overall_state".into(), Value::String("ready".into()));
-        let rendered = compact_report(&obs);
+        let rendered = compact_report(Language::En, &obs);
         assert!(rendered.contains("VRAM cached: 2.0 MB"), "{rendered}");
         assert!(
             rendered.contains("SSD authoritative: unknown"),
@@ -565,7 +689,7 @@ mod compact_continuity_tests {
         assert!(rendered.contains("memory pressure: 1.25%"), "{rendered}");
 
         obs.control_plane.memory_psi_available = false;
-        let rendered_no_psi = compact_report(&obs);
+        let rendered_no_psi = compact_report(Language::En, &obs);
         assert!(
             rendered_no_psi.contains("memory pressure: unavailable"),
             "{rendered_no_psi}"
@@ -620,6 +744,54 @@ mod compact_continuity_tests {
 
         let _ = publish_sample(&root.join("custom-hb.json"), "{\"hb\":1}", 500, false)
             .expect("non-guardian heartbeat succeeds");
+
+        // Probe lead and freshness helpers cover fast, slow, and boundary states.
+        assert_eq!(
+            probe_lead(Duration::from_secs(1), Some(Duration::from_millis(50))),
+            Duration::ZERO
+        );
+        assert_eq!(
+            probe_lead(Duration::from_secs(1), Some(Duration::from_millis(300))),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            probe_lead(Duration::from_millis(400), None),
+            Duration::from_millis(400)
+        );
+        assert!(control_sample_fresh(true, Duration::from_millis(100), 250));
+        assert!(!control_sample_fresh(false, Duration::from_millis(10), 10));
+        assert!(!control_sample_fresh(true, Duration::from_millis(500), 10));
+        assert!(!control_sample_fresh(true, Duration::from_millis(10), 1000));
+
+        // Non-resident one-shot JSONL writes both rotating output and heartbeat.
+        let opts = MonitorOptions {
+            once: true,
+            jsonl: true,
+            output: Some(root.join("once.jsonl")),
+            heartbeat: Some(root.join("once-hb.json")),
+            ..MonitorOptions::default()
+        };
+        run_jsonl(&opts).expect("once jsonl run succeeds");
+        assert!(root.join("once.jsonl").is_file());
+        assert!(root.join("once-hb.json").is_file());
+
+        // One-shot compact mode and atomic write failure cleanup on directory targets.
+        run_compact(&MonitorOptions {
+            once: true,
+            ..MonitorOptions::default()
+        })
+        .expect("once compact run succeeds");
+        let dir_target = root.join("nonempty-dir");
+        fs::create_dir_all(&dir_target)?;
+        fs::write(dir_target.join("keep"), "x")?;
+        assert!(write_atomic(&dir_target, "{\"fail\":1}").is_err());
+        assert!(
+            !root
+                .join(format!(".nonempty-dir.{}.tmp", std::process::id()))
+                .exists()
+        );
+        assert!(append_rotating(&dir_target, "fail", u64::MAX).is_err());
+
         fs::remove_dir_all(&root)
     }
 }

@@ -411,10 +411,11 @@ pub(super) fn host_wddm_gpu_lines(
     };
     let busy_bar = make_bar(u64::from(sample.busy_pct), bar_len);
     let busy_line = format!(
-        " {} {} {busy_bar} {}%",
+        " {} {} {busy_bar} {}% · {} s",
         pick(language, "Host GPU", "GPU host"),
         sample.engine_kind,
         sample.busy_pct,
+        sample.observed_at.elapsed().as_secs(),
     );
     let mut lines = Vec::with_capacity(3);
     if let Some(ids) = sample.hardware_ids {

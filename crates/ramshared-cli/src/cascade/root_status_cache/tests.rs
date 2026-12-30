@@ -11,6 +11,13 @@ use std::path::PathBuf;
 
 use super::*;
 
+#[test]
+fn public_view_is_reachable_without_traversing_private_runtime_state() {
+    let summary = Path::new(ROOT_STATUS_VIEW_FILE);
+    assert_eq!(summary.parent(), Some(Path::new("/run")));
+    assert_ne!(summary.parent(), Path::new(SWAP_DEV_FILE).parent());
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "ramshared-root-status-cache-{}-{name}",

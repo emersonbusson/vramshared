@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Emerson Busson. All rights reserved.
 // Author: Emerson Busson
+// Email: emersonbusson@gmail.com
 // GitHub: https://github.com/emersonbusson
 // LinkedIn: https://www.linkedin.com/in/emersonbusson
 // Source: https://github.com/emersonbusson/vramshared
@@ -96,7 +97,7 @@ fn metadata() -> DashboardMetadata {
         restart_executable: None,
         runtime_notice: None,
         update_notice: None,
-        release_installed: true,
+        release_installed: Some(true),
         detected_gpu: None,
         host_wddm_gpu: None,
     }
@@ -218,6 +219,29 @@ fn live_panel_matches_host_identity_and_uses_one_engine_snapshot() {
         parse_host_wddm_gpu_lines(&[raw.as_slice(), b"\nVMMEM|1"].concat(), token, now).is_none()
     );
     meta.host_wddm_gpu = Some(sample);
+    let pressure = |meta: &DashboardMetadata| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &active_cache_observation(),
+                    &DashHistory::default(),
+                    meta,
+                    Language::En,
+                    Screen::Pressure,
+                )
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    assert!(pressure(&meta).contains("vmmemWSL 1.0 MiB"));
     let screen = draw_screen(&obs, &meta, Language::En);
     for part in ["WDDM Free 768 B", "WDDM 3D", "3D   9% ▃", "pid 123"] {
         assert!(screen.contains(part), "{part}: {screen}");
@@ -228,10 +252,83 @@ fn live_panel_matches_host_identity_and_uses_one_engine_snapshot() {
     assert!(!other.contains("pid 123") && !other.contains("WDDM Free"));
     obs.gpu.as_mut().unwrap().adapter.node_mask = Some(1);
     meta.host_wddm_gpu.as_mut().unwrap().observed_at -= HOST_WDDM_MAX_AGE;
+    assert!(!pressure(&meta).contains("vmmemWSL 1.0 MiB"));
     let expired = draw_screen(&obs, &meta, Language::En);
     assert!(!expired.contains("pid 123") && expired.contains("VideoEncode"));
     assert_ne!(gpu_status::engine_glyph(0), gpu_status::engine_glyph(1));
     assert_ne!(gpu_status::engine_glyph(3), gpu_status::engine_glyph(9));
+}
+
+#[test]
+fn pressure_separates_guest_totals_from_cgroup_limits_and_cumulative_kills() {
+    let mut obs = active_cache_observation();
+    let render = |obs: &Observation, language| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    obs,
+                    &DashHistory::default(),
+                    &metadata(),
+                    language,
+                    Screen::Pressure,
+                )
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    assert!(draw_screen(&obs, &metadata(), Language::En).contains("WSL2 guest total"));
+    let absent = render(&obs, Language::En);
+    assert!(absent.contains("A container can reach its own limit"));
+    assert!(absent.contains("RamShared Docker group: not measured"));
+    assert!(absent.contains("Anonymous refaults not measured"));
+    obs.control_plane.pgmajfault_per_sec = Some(120);
+    obs.control_plane.workingset_refault_anon_per_sec = Some(0);
+    obs.control_plane.docker_slice_populated = Some(false);
+    obs.status.insert("control_state".into(), json!("CRITICAL"));
+    obs.status.insert("overall_state".into(), json!("DEGRADED"));
+    let empty = render(&obs, Language::En);
+    assert!(empty.contains("RamShared Docker group: no tasks"));
+    assert!(empty.contains("supervisor: CRITICAL"));
+    assert!(empty.contains("Major faults 120/s · Anonymous refaults 0/s"));
+    obs.control_plane.docker_slice_populated = Some(true);
+    obs.control_plane.docker_memory_current_bytes = Some(1024 * 1024);
+    assert!(render(&obs, Language::En).contains("group: has tasks · 1.0 MiB"));
+    assert!(render(&obs, Language::PtBr).contains("Docker do RamShared: com tarefas"));
+    assert!(absent.contains(&format!(
+        "OOM kills (cgroup total): {}",
+        text(Language::En).not_measured
+    )));
+    for count in [None, Some(0), Some(1)] {
+        obs.cgroup_memory.events = Some(crate::monitor::model::MemoryEvents {
+            oom: Some(5),
+            oom_kill: count,
+            ..Default::default()
+        });
+        let pt = render(&obs, Language::PtBr);
+        let value = count.map_or_else(
+            || text(Language::PtBr).not_measured.to_owned(),
+            |n| n.to_string(),
+        );
+        let labels = text(Language::PtBr);
+        assert!(pt.contains(labels.memory_limits));
+        assert!(
+            pt.contains(&format!("{}: {value}", labels.cgroup_kills)),
+            "{pt}"
+        );
+        assert!(!pt.contains("OOM kills"));
+    }
+    obs.memory_scope = MemoryScope::LinuxHost;
+    let linux = render(&obs, Language::En);
+    assert!(linux.contains("OOM kills (cgroup total): 1"));
+    assert!(!linux.contains("WSL"));
 }
 
 #[test]
@@ -312,4 +409,28 @@ fn hardware_refusal_remains_visible_above_a_calm_dashboard() {
     }
     obs.status.insert("hardware_health".into(), json!("clean"));
     assert!(!draw_screen(&obs, &metadata(), Language::En).contains("refused_mce"));
+}
+
+#[test]
+fn historical_refusal_does_not_color_the_title_or_current_pressure_red() {
+    let mut obs = active_cache_observation();
+    obs.status
+        .insert("hardware_health".into(), json!("refused_mce"));
+    obs.control_plane.memory_psi_available = true;
+    obs.control_plane.memory_psi_full_avg10 = 0.0;
+    let mut terminal = Terminal::new(TestBackend::new(200, 5)).unwrap();
+    terminal
+        .draw(|frame| {
+            super::header::draw_header(frame, frame.area(), &obs, &metadata(), Language::En);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let color = |word: &str, row: u16| {
+        let text: String = (0..200).map(|x| buffer[(x, row)].symbol()).collect();
+        let offset = text.find(word).expect("missing header text");
+        buffer[(text[..offset].chars().count() as u16, row)].fg
+    };
+    assert_ne!(buffer[(1, 1)].fg, ratatui::style::Color::Red);
+    assert_eq!(color("refused_mce", 2), ratatui::style::Color::Red);
+    assert_eq!(color("LOW", 3), ratatui::style::Color::Green);
 }

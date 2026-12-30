@@ -677,6 +677,13 @@ impl ProductProcessView for FakeView {
         ObservedExecutable::open(self.executables.get(&pid)?.clone())
     }
 
+    fn unit_uses_image(&self, unit: &str, image: &ObservedExecutable) -> bool {
+        self.pids
+            .get(unit)
+            .and_then(|pid| self.executables.get(pid))
+            == Some(&image.path)
+    }
+
     fn unit_observation_still_current(&self, _: &str) -> bool {
         true
     }
@@ -715,6 +722,130 @@ impl ReleaseCoherenceEffect for RecordingEffect {
     fn observed_state(&mut self, _unit: &str) -> String {
         self.observed.clone()
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn batched_unit_query_parses_valid_stanzas_and_refuses_malformed_batches() {
+    let units = ["a.service", "b.service"];
+    assert_eq!(parse_batch_unit_observations(&[], ""), Some(Vec::new()));
+    let valid = "Id=a.service\nActiveState=active\nMainPID=101\nInvocationID=11111111111111111111111111111111\n\nId=b.service\nActiveState=inactive\nMainPID=0\nInvocationID=\n";
+    let parsed = parse_batch_unit_observations(&units, valid).expect("valid batch");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, "a.service");
+    assert_eq!(parsed[0].1.active, Some(true));
+    assert_eq!(parsed[0].1.main_pid, Some(101));
+    assert_eq!(parsed[1].0, "b.service");
+    assert_eq!(parsed[1].1.active, Some(false));
+    assert_eq!(parsed[1].1.main_pid, Some(0));
+
+    for invalid in [
+        "Id=a.service\nActiveState=active\nMainPID=101\n",
+        "Id=b.service\nActiveState=active\nMainPID=101\n\nId=a.service\nActiveState=inactive\nMainPID=0\n",
+        "ActiveState=active\nMainPID=101\n\nId=b.service\nActiveState=inactive\nMainPID=0\n",
+        "Id=a.service\nId=a.service\nActiveState=active\nMainPID=101\n\nId=b.service\nActiveState=inactive\nMainPID=0\n",
+    ] {
+        assert!(
+            parse_batch_unit_observations(&units, invalid).is_none(),
+            "expected refusal for {invalid:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn batched_systemd_prefetch_and_revalidation_minimize_calls_and_fail_closed() {
+    use super::systemd::SystemProductProcessView;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("ramshared-batch-systemd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let count_file = root.join("calls");
+    let state_file = root.join("state");
+    let bin = root.join("systemctl");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho x >> \"{}\"\ncat \"{}\"\n",
+            count_file.display(),
+            state_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let good = "Id=a.service\nActiveState=active\nMainPID=11\nInvocationID=11111111111111111111111111111111\n\nId=b.service\nActiveState=active\nMainPID=22\nInvocationID=22222222222222222222222222222222\n";
+    std::fs::write(&state_file, good).unwrap();
+
+    let view = SystemProductProcessView::with_systemctl(bin.to_str().unwrap());
+    view.prefetch_units(&["a.service", "b.service"]);
+    assert_eq!(view.unit_is_active("a.service"), Some(true));
+    assert_eq!(view.unit_main_pid("a.service"), Some(11));
+    assert_eq!(view.unit_is_active("b.service"), Some(true));
+    assert_eq!(view.unit_main_pid("b.service"), Some(22));
+    assert_eq!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "prefetch must populate both units in one systemctl invocation"
+    );
+
+    assert_eq!(
+        view.units_observations_still_current(&["a.service", "b.service"]),
+        vec![true, true]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "batch revalidation must check both units in one systemctl invocation"
+    );
+
+    let changed_b = "Id=a.service\nActiveState=active\nMainPID=11\nInvocationID=11111111111111111111111111111111\n\nId=b.service\nActiveState=active\nMainPID=22\nInvocationID=33333333333333333333333333333333\n";
+    std::fs::write(&state_file, changed_b).unwrap();
+    assert_eq!(
+        view.units_observations_still_current(&["a.service", "b.service"]),
+        vec![true, false]
+    );
+
+    std::fs::write(&state_file, "truncated").unwrap();
+    assert_eq!(
+        view.units_observations_still_current(&["a.service", "b.service"]),
+        vec![false, false]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_selected_release_with_progress_handles_absent_and_isolated_selected_root() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!("ramshared-sync-progress-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let paths = crate::customer::transition::TransitionPaths::under(&root.join("state"));
+    let view = systemd::SystemProductProcessView::with_systemctl("/bin/false");
+
+    assert!(
+        sync::sync_selected_release_with_progress(&root, &paths, &view, "/bin/false").is_none()
+    );
+
+    let release_dir = root.join("releases/v1.0.99-test");
+    std::fs::create_dir_all(release_dir.join("bin")).unwrap();
+    std::fs::write(release_dir.join("bin/ramshared"), b"cli").unwrap();
+    std::fs::write(release_dir.join("RELEASE_VERSION"), "v1.0.99-test\n").unwrap();
+    symlink("releases/v1.0.99-test", root.join("current")).unwrap();
+
+    let report = sync::sync_selected_release_with_progress(&root, &paths, &view, "/bin/false")
+        .expect("selected release produces sync report");
+    assert!(report.0.is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[path = "tests/fleet_and_systemd.rs"]

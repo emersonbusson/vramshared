@@ -591,7 +591,7 @@ fn monitor_labels_enforced_reserve_floor_as_vram() {
     assert_eq!(percent, 20);
     assert_eq!(runtime_mib, 256);
 
-    // The label is `vram_reserve_*` on every field (DT-10). The driver
+    // The label is `vram_reserve_*` on every field. The driver
     // figures are bytes, as the telemetry carries them.
     let encoded = serde_json::to_value(GpuObservation {
         adapter: ramshared_vram::GpuAdapterIdentity {
@@ -683,16 +683,54 @@ fn the_per_tier_io_comes_from_the_device_counters_when_the_kernel_omits_the_devi
     // `nbd0` in diskstats has stale smaller values; `sdc` relies on diskstats cross-check.
     let diskstats = "\
   43   0 nbd0 1 0 10 0 1 0 20 0 0 0 0 0\n\
+ 252   7 zram7 9 0 9999 0 9 0 9999 0 0 0 0 0\n\
    8  32 sdc 2 0 50 0 4 0 90 0 0 0 0 0\n\
    8  48 sdd 9 0 9999 0 9 0 9999 0 0 0 0 0\n";
 
-    let (zram, vram, disk, tot_r, tot_w, source) = collect_per_tier_io(
+    let snapshot = collect_per_tier_io(
         &sys_block,
         &entries,
         diskstats,
         &fallback,
         &std::collections::BTreeMap::new(),
     );
+    let (zram, vram, disk) = (snapshot.zram, snapshot.vram, snapshot.disk);
+    let (tot_r, tot_w) = (snapshot.swap_read_bytes, snapshot.swap_write_bytes);
+    let source = snapshot.source;
+    assert!(snapshot.zram_cpu.is_none(), "active zram9 has no counters");
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| entry.filename != "/dev/zram9")
+        .collect();
+    let complete = collect_per_tier_io(
+        &sys_block,
+        &entries,
+        diskstats,
+        &fallback,
+        &std::collections::BTreeMap::new(),
+    );
+    let cpu = complete.zram_cpu.expect("complete active ZRAM counters");
+    assert_eq!((cpu.read_ios, cpu.write_ios), (10, 20));
+    assert_eq!(
+        (cpu.read_bytes, cpu.write_bytes),
+        (complete.zram.read_bytes, complete.zram.write_bytes)
+    );
+
+    // A malformed timing field cannot erase valid sector counts or imply idle CPU.
+    fs::write(
+        sys_block.join("zram6/stat"),
+        "10 0 2000 ? 20 0 4000 2 0 1 2\n",
+    )
+    .unwrap();
+    let partial = collect_per_tier_io(
+        &sys_block,
+        &entries,
+        diskstats,
+        &fallback,
+        &std::collections::BTreeMap::new(),
+    );
+    assert!(partial.zram_cpu.is_none());
+    assert_eq!(partial.zram.read_bytes, zram.read_bytes);
     let _ = fs::remove_dir_all(&root);
 
     assert_eq!(zram.read_bytes, 2000 * 512);

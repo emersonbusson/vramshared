@@ -68,7 +68,7 @@ Configuration & State Files
 +------------------------------------------+------------------+-------------------------------------------+
 | ``/run/ramshared/hardware-health.json``  | host gate        | Boot-clean hardware classifier verdict & MCE/SIGBUS counts |
 +------------------------------------------+------------------+-------------------------------------------+
-| ``/run/ramshared/root-status-view.json`` | health service   | Verified unprivileged status projection for ``ramshared top`` |
+| ``/run/ramshared-root-status-view.json`` | health service   | Verified unprivileged status projection for ``ramshared top`` |
 +------------------------------------------+------------------+-------------------------------------------+
 | ``/run/ramshared/lifecycle-binding.json``| cascade boot     | Sealed release/device identity binding for active swap |
 +------------------------------------------+------------------+-------------------------------------------+
